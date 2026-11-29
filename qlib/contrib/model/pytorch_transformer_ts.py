@@ -55,7 +55,12 @@ class TransformerModel(Model):
         self.optimizer = optimizer.lower()
         self.loss = loss
         self.n_jobs = n_jobs
-        self.device = torch.device("cuda:%d" % GPU if torch.cuda.is_available() and GPU >= 0 else "cpu")
+        if torch.cuda.is_available() and GPU >= 0:
+            self.device = torch.device("cuda:%d" % GPU)
+        elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available() and GPU >= 0:
+            self.device = torch.device("mps")
+        else:
+            self.device = torch.device("cpu")
         self.seed = seed
         self.logger = get_module_logger("TransformerModel")
         self.logger.info("Naive Transformer:" "\nbatch_size : {}" "\ndevice : {}".format(self.batch_size, self.device))
@@ -103,8 +108,8 @@ class TransformerModel(Model):
         self.model.train()
 
         for data in data_loader:
-            feature = data[:, :, 0:-1].to(self.device)
-            label = data[:, -1, -1].to(self.device)
+            feature = data[:, :, 0:-1].float().to(self.device)
+            label = data[:, -1, -1].float().to(self.device)
 
             pred = self.model(feature.float())  # .float()
             loss = self.loss_fn(pred, label)
@@ -121,8 +126,8 @@ class TransformerModel(Model):
         losses = []
 
         for data in data_loader:
-            feature = data[:, :, 0:-1].to(self.device)
-            label = data[:, -1, -1].to(self.device)
+            feature = data[:, :, 0:-1].float().to(self.device)
+            label = data[:, -1, -1].float().to(self.device)
 
             with torch.no_grad():
                 pred = self.model(feature.float())  # .float()
@@ -195,8 +200,10 @@ class TransformerModel(Model):
         self.model.load_state_dict(best_param)
         torch.save(best_param, save_path)
 
-        if self.use_gpu:
+        if self.device.type == "cuda":
             torch.cuda.empty_cache()
+        elif self.device.type == "mps":
+            torch.mps.empty_cache()
 
     def predict(self, dataset):
         if not self.fitted:
@@ -209,7 +216,7 @@ class TransformerModel(Model):
         preds = []
 
         for data in test_loader:
-            feature = data[:, :, 0:-1].to(self.device)
+            feature = data[:, :, 0:-1].float().to(self.device)
 
             with torch.no_grad():
                 pred = self.model(feature.float()).detach().cpu().numpy()
