@@ -53,5 +53,5 @@ node_modules/
 .idea/
 .aider*
 
-# Local generated dashboards
-dashboard*.html
+# Local generated outputs (dashboards, exported trades)
+outputs/

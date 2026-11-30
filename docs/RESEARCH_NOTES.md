@@ -70,6 +70,6 @@
 # 跑回测
 ssh win-gpu "cd ~/code/qlib && .venv/bin/python -m qlib.cli.run <config.yaml>"
 
-# 生成看板并查看
-.venv/bin/python scripts/build_dashboard.py --out dashboard.html && open dashboard.html
+# 生成看板并查看（默认输出至 outputs/dashboard.html）
+.venv/bin/python scripts/build_dashboard.py && open outputs/dashboard.html
 ```

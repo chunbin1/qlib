@@ -70,12 +70,13 @@ def extract_trades(pkl_path: Path) -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--pkl", type=Path, default=None, help="Path to positions_normal_1day.pkl")
-    parser.add_argument("--out", type=Path, default=Path("trades_export.csv"), help="Output CSV path")
+    parser.add_argument("--out", type=Path, default=Path("outputs/trades_export.csv"), help="Output CSV path")
     parser.add_argument("--head", type=int, default=20, help="Rows to preview")
     args = parser.parse_args()
 
     pkl_path = args.pkl or find_latest_positions_pkl(Path("mlruns"))
     df = extract_trades(pkl_path)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(args.out, index=False)
 
     print(f"Source: {pkl_path}")

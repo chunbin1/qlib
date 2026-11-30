@@ -427,7 +427,7 @@ def main() -> None:
     parser.add_argument("--mlruns", type=Path, default=Path("mlruns"))
     parser.add_argument("--run-id", type=str, default=None)
     parser.add_argument("--names", type=Path, default=None)
-    parser.add_argument("--out", type=Path, default=Path("dashboard.html"))
+    parser.add_argument("--out", type=Path, default=Path("outputs/dashboard.html"))
     args = parser.parse_args()
 
     if args.run_id:
@@ -441,6 +441,7 @@ def main() -> None:
     names = load_stock_names(args.names)
     data = build_data(artifacts_dir, names)
     html = HTML_TEMPLATE.replace("__DATA_JSON__", json.dumps(data, ensure_ascii=False))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(html, encoding="utf-8")
     print(f"Dashboard generated: {args.out.resolve()}")
     print(f"Summary: {data['summary']}")
