@@ -395,6 +395,38 @@ class CPUUnpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
+def load_model_meta(models_dir: Path) -> dict:
+    """Load model_meta.json (if present) for exact RobustZScoreNorm fit bounds and report metadata."""
+    fallback = {
+        "version": "static-2021",
+        "trained_at": None,
+        "data_latest_date": None,
+        "train_start": "2015-01-01",
+        "train_end": "2021-12-31",
+        "valid_start": "2022-01-01",
+        "valid_end": "2022-12-31",
+        "fit_start_time": "2015-01-01",
+        "fit_end_time": "2021-12-31",
+        "device": "local",
+        "is_fallback": True,
+    }
+    candidates = [
+        models_dir / "model_meta.json",
+        Path("~/.qlib/models/model_meta.json").expanduser(),
+    ]
+    for p in candidates:
+        if p.exists():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                merged = {**fallback, **raw, "is_fallback": False}
+                merged["fit_start_time"] = str(merged.get("fit_start_time") or merged["train_start"])
+                merged["fit_end_time"] = str(merged.get("fit_end_time") or merged["train_end"])
+                return merged
+            except Exception as exc:
+                print(f"[警告] 读取 {p} 失败，回退默认静态拟合窗口：{exc}", file=sys.stderr)
+    return fallback
+
+
 def resolve_model_path(models_dir: Path, subdir: str) -> Path:
     candidates = [
         models_dir / subdir / "params.pkl",
@@ -426,16 +458,27 @@ def run_models(
     prev_date: str,
     models_root: Path,
     model_mode: str,
+    model_meta: dict | None = None,
 ) -> dict[str, pd.Series]:
     import qlib
     from qlib.constant import REG_CN
     from qlib.utils import init_instance_by_config
+
+    meta = model_meta if model_meta is not None else load_model_meta(models_root)
+    fit_start_time = str(meta.get("fit_start_time") or "2015-01-01")
+    fit_end_time = str(meta.get("fit_end_time") or "2021-12-31")
+    handler_end_time = max(eval_date, fit_end_time)
 
     qlib.init(provider_uri=str(qlib_dir), region=REG_CN)
     preds: dict[str, pd.Series] = {}
 
     if model_mode in ("both", "transformer"):
         tr_path = resolve_model_path(models_root, "csi300_transformer")
+        print(
+            f"      Transformer 权重={tr_path} | 版本={meta.get('version')} | "
+            f"RobustZScoreNorm 拟合区间={fit_start_time}~{fit_end_time}",
+            file=sys.stderr,
+        )
         tr_model = load_transformer_model(tr_path)
         tr_ds = init_instance_by_config(
             {
@@ -446,10 +489,10 @@ def run_models(
                         "class": "Alpha158",
                         "module_path": "qlib.contrib.data.handler",
                         "kwargs": {
-                            "start_time": "2015-01-01",
-                            "end_time": eval_date,
-                            "fit_start_time": "2015-01-01",
-                            "fit_end_time": "2021-12-31",
+                            "start_time": fit_start_time,
+                            "end_time": handler_end_time,
+                            "fit_start_time": fit_start_time,
+                            "fit_end_time": fit_end_time,
                             "instruments": "csi300",
                             "infer_processors": [
                                 {
@@ -657,21 +700,40 @@ def compute_topk_dropout_orders(
     n_drop: int = 5,
     rank_col: str = "transformer_rank",
 ) -> tuple[list[str], list[str]]:
-    """Mirror Qlib TopkDropoutStrategy(topk, n_drop) sell/buy suggestions given current holdings."""
+    """Mirror Qlib TopkDropoutStrategy(topk, n_drop) sell/buy suggestions given current holdings.
+
+    Never sells a held stock that ranks higher than every available unheld buy candidate.
+    """
     ordered = df.sort_values(rank_col)["code"].tolist()
     rank_map = {c: i for i, c in enumerate(ordered, start=1)}
+    held_set = set(holdings)
     held_valid = sorted([c for c in holdings if c in rank_map], key=lambda c: rank_map[c])
     held_delisted = [c for c in holdings if c not in rank_map]
+    unheld = [c for c in ordered if c not in held_set]
 
-    unheld = [c for c in ordered if c not in set(holdings)]
-    sell_budget = max(0, len(held_valid) + len(held_delisted) - topk + n_drop)
+    # 1. Delisted / removed from universe always sold first
     sells = list(held_delisted)
-    if len(sells) < sell_budget:
-        need_more = min(n_drop, sell_budget - len(sells), len(held_valid))
-        worst_held = list(reversed(held_valid))[:need_more]
-        sells.extend(worst_held)
 
-    remaining_count = len(holdings) - len(sells)
+    # 2. If valid holdings exceed topk, trim worst-ranked excess first
+    if len(held_valid) > topk:
+        excess = len(held_valid) - topk
+        sells.extend(list(reversed(held_valid))[:excess])
+        held_pool = held_valid[:topk]
+    else:
+        held_pool = list(held_valid)
+
+    # 3. Swap remaining valid holdings only against better-ranked unheld candidates, capped by n_drop
+    remaining_swap_cap = max(0, n_drop - len(sells))
+    if remaining_swap_cap > 0 and held_pool and unheld:
+        n_cand = max(0, remaining_swap_cap + topk - len(held_pool))
+        today_cands = unheld[:n_cand]
+        comb = sorted([*held_pool, *today_cands], key=lambda c: rank_map[c])
+        drop_n = min(remaining_swap_cap, max(0, len(comb) - topk))
+        if drop_n > 0:
+            drop_zone = set(comb[-drop_n:])
+            sells.extend(c for c in reversed(held_pool) if c in drop_zone)
+
+    remaining_count = max(0, len(holdings) - len(sells))
     buy_slots = max(0, topk - remaining_count)
     buys = unheld[:buy_slots]
     return sells, buys
@@ -697,6 +759,7 @@ def format_markdown_report(
     holdings: list[str],
     primary_col: str,
     primary_score_col: str,
+    model_meta: dict | None = None,
 ) -> str:
     lines: list[str] = []
     if fetch_info.get("skipped"):
@@ -715,6 +778,13 @@ def format_markdown_report(
     lines.append(f"# A股沪深300 Qlib 每日选股推荐（{eval_date}）\n")
     lines.append(f"- **信号基准日**：`{eval_date}`（适用于下一交易日尾盘参考）")
     lines.append(f"- **数据口径**：{data_src}")
+    if model_meta:
+        lines.append(
+            f"- **模型版本**：`{model_meta.get('version', 'static-2021')}`"
+            f"（训练区间 `{model_meta.get('train_start', '2015-01-01')} ~ {model_meta.get('train_end', '2021-12-31')}`"
+            f" · 验证区间 `{model_meta.get('valid_start', '2022-01-01')} ~ {model_meta.get('valid_end', '2022-12-31')}`"
+            f" · 设备 `{model_meta.get('device', 'local')}`）"
+        )
     if idx_stat:
         lines.append(
             f"- **沪深300（SH000300）**：收盘 `{idx_stat['price']:.2f}` | 今日 `{idx_stat['ret_1d']:+.2f}%` | 近5日 `{idx_stat['ret_5d']:+.2f}%` | 成交额 `{idx_stat['amount_yi']:.1f}` 亿元"
@@ -881,13 +951,15 @@ def main() -> None:
     eval_date = cal_dates[-1]
     prev_date = cal_dates[-2]
 
-    print(f"[2/3] 正在运行 Qlib 模型推理（{args.model}，信号日={eval_date}）...", file=sys.stderr)
+    model_meta = load_model_meta(models_dir)
+    print(f"[2/3] 正在运行 Qlib 模型推理（{args.model}，信号日={eval_date}，模型={model_meta.get('version')}）...", file=sys.stderr)
     preds = run_models(
         qlib_dir=qlib_dir,
         eval_date=eval_date,
         prev_date=prev_date,
         models_root=models_dir,
         model_mode=args.model,
+        model_meta=model_meta,
     )
 
     names = json.loads((qlib_dir / "stock_names.json").read_text(encoding="utf-8"))
@@ -910,6 +982,7 @@ def main() -> None:
         holdings=holdings,
         primary_col=primary_col,
         primary_score_col=primary_score_col,
+        model_meta=model_meta,
     )
 
     md_path = out_dir / f"picks_{eval_date}.md"

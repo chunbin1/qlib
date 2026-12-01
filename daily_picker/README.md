@@ -9,11 +9,16 @@
 ```text
 daily_picker/
 ├── README.md              # 本说明文档
-├── run.sh                 # 一键运行入口（自动配置 macOS OpenMP 环境变量与 .venv）
+├── run.sh                 # 每日选股一键运行入口（自动配置 macOS OpenMP 环境变量与 .venv）
+├── retrain.sh             # 每半年滚动重训一键入口（优先调用 win-gpu，不可达自动降级本地）
+├── retrain.py             # 严格防泄露滚动重训脚本（自动归档旧权重、写入 model_meta.json 并刷新推荐）
 ├── csi300_recommend.py    # 增量数据更新 + 双模型综合评分推理 + 报告生成
-├── backtest_ensemble.py   # 双模型综合评分回测对比脚本（2023–2026 & 2020–2022）
+├── backtest_ensemble.py   # 静态双模型综合评分回测对比脚本（2023–2026 & 2020–2022）
+├── backtest_rolling.py    # 8 折每半年滚动重训 vs 静态训练严格无泄露对比回测脚本
 ├── holdings.example.txt   # 当前持仓模板（复制为 holdings.txt 即可开启调仓对比）
-└── models/                # 本地固化的已训练模型权重（*.pkl 已忽略，不进 git）
+└── models/                # 本地固化的已训练模型权重与元数据（目录已忽略，不进 git）
+    ├── model_meta.json
+    ├── archive/
     ├── csi300_transformer/params.pkl
     └── csi300_lightgbm/params.pkl
 ```
@@ -50,6 +55,30 @@ daily_picker/
 # 指定自定义持仓文件并调整策略参数
 ./daily_picker/run.sh --holdings daily_picker/holdings.txt --topk 50 --n-drop 5
 ```
+
+---
+
+## 每半年一键滚动重训（防止长期模型衰减）
+
+基于严格防未来泄露（8 折 Expanding Window，每折保留 ≥7 自然日且 ≥3 交易日标签 Purge Gap）的 2023–2026 回测对比，定期重训可显著消除树模型在 3–4 年后的 Alpha 衰减（2026 年滚动 `LightGBM` 收益 `+3.81%` vs 静态 `-13.54%`，滚动 `ZScore 70/30` 年化超额 `+28.76%` / IR `2.20` vs 静态 `+18.54%` / IR `1.44`）。
+
+推荐每半年执行一次：
+
+```bash
+# 默认优先探测 win-gpu（RTX 4070 Ti SUPER）训练 Transformer，本地训练 LightGBM，自动备份旧权重并刷新当日推荐
+./daily_picker/retrain.sh
+
+# 强制全部在本地 Mac 运行（不连接远程 GPU）
+./daily_picker/retrain.sh --local
+
+# 仅更新权重与 model_meta.json，不自动刷新当日推荐
+./daily_picker/retrain.sh --no-refresh-picks
+```
+
+重训完成后会自动：
+1. 归档旧权重到 `daily_picker/models/archive/<YYYYMMDD_HHMMSS>/`；
+2. 写入新权重到 `daily_picker/models/csi300_{transformer,lightgbm}/params.pkl`（并同步备份到 `~/.qlib/models/`）；
+3. 写入 `daily_picker/models/model_meta.json`（`csi300_recommend.py` 推理时自动读取其中的 `fit_start_time` / `fit_end_time` 保证 `RobustZScoreNorm` 100% 严格对齐）。
 
 ---
 
