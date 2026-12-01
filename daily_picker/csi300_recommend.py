@@ -534,7 +534,7 @@ def compute_market_stats(csv_dir: Path, qcodes: list[str], eval_date: str, lates
             raw_close = q["close"]
             amount_yi = q["amount"] / 1e8
         else:
-            raw_close = vwap
+            raw_close = close_hfq if qcode == "SH000300" else vwap
 
         limit_pct = 19.5 if (qcode.startswith("SH688") or qcode.startswith("SZ300") or qcode.startswith("SZ301")) else 9.5
         is_limit_up = bool(pd.notna(ret_1d) and ret_1d >= limit_pct)
