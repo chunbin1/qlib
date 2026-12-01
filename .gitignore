@@ -55,3 +55,6 @@ node_modules/
 
 # Local generated outputs (dashboards, exported trades)
 outputs/
+daily_picker/holdings.txt
+daily_picker/models/
+daily_picker/holdings/
