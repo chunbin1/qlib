@@ -80,6 +80,15 @@ class RollingFold:
     test_end: str
 
 
+ROLLING_FOLDS_2020_2022: tuple[RollingFold, ...] = (
+    RollingFold(-5, "2020H1", "2015-01-01", "2018-12-20", "2019-01-01", "2019-12-20", "2020-01-01", "2020-06-30"),
+    RollingFold(-4, "2020H2", "2015-01-01", "2019-06-20", "2019-07-01", "2020-06-20", "2020-07-01", "2020-12-31"),
+    RollingFold(-3, "2021H1", "2015-01-01", "2019-12-20", "2020-01-01", "2020-12-20", "2021-01-01", "2021-06-30"),
+    RollingFold(-2, "2021H2", "2015-01-01", "2020-06-20", "2020-07-01", "2021-06-20", "2021-07-01", "2021-12-31"),
+    RollingFold(-1, "2022H1", "2015-01-01", "2020-12-20", "2021-01-01", "2021-12-20", "2022-01-01", "2022-06-30"),
+    RollingFold(0, "2022H2", "2015-01-01", "2021-06-20", "2021-07-01", "2022-06-20", "2022-07-01", "2022-12-31"),
+)
+
 ROLLING_FOLDS: tuple[RollingFold, ...] = (
     RollingFold(1, "2023H1", "2015-01-01", "2021-12-20", "2022-01-01", "2022-12-20", "2023-01-01", "2023-06-30"),
     RollingFold(2, "2023H2", "2015-01-01", "2022-06-20", "2022-07-01", "2023-06-20", "2023-07-01", "2023-12-31"),
@@ -90,6 +99,14 @@ ROLLING_FOLDS: tuple[RollingFold, ...] = (
     RollingFold(7, "2026H1", "2015-01-01", "2024-12-20", "2025-01-01", "2025-12-20", "2026-01-01", "2026-06-30"),
     RollingFold(8, "2026H2", "2015-01-01", "2025-06-20", "2025-07-01", "2026-06-20", "2026-07-01", "2026-11-26"),
 )
+
+ROLLING_FOLDS_2020_2026: tuple[RollingFold, ...] = ROLLING_FOLDS_2020_2022 + ROLLING_FOLDS
+
+FOLD_SETS: dict[str, tuple[RollingFold, ...]] = {
+    "2020-2022": ROLLING_FOLDS_2020_2022,
+    "2023-2026": ROLLING_FOLDS,
+    "2020-2026": ROLLING_FOLDS_2020_2026,
+}
 
 # Hyperparameters strictly matching:
 # - examples/benchmarks/LightGBM/workflow_config_lightgbm_Alpha158_2023_2026.yaml
@@ -146,10 +163,10 @@ def assert_fold_schedule_no_leakage(
     cal: pd.DatetimeIndex,
     cal_map: dict[pd.Timestamp, int],
 ) -> list[dict[str, Any]]:
-    """Explicitly assert all schedule-level anti-leakage redlines across the 8 folds."""
-    assert len(folds) == 8, f"Expected 8 semi-annual folds, got {len(folds)}"
-    assert folds[0].test_start == OOS_START, f"First fold test_start must be {OOS_START}"
-    assert folds[-1].test_end == OOS_END, f"Last fold test_end must be {OOS_END}"
+    """Explicitly assert all schedule-level anti-leakage redlines across the given semi-annual folds."""
+    assert len(folds) >= 1, "Fold schedule must not be empty"
+    oos_start = folds[0].test_start
+    oos_end = folds[-1].test_end
 
     audit_rows: list[dict[str, Any]] = []
     covered_dates: list[pd.Timestamp] = []
@@ -214,7 +231,7 @@ def assert_fold_schedule_no_leakage(
             }
         )
 
-    expected_oos_dates = cal[(cal >= pd.Timestamp(OOS_START)) & (cal <= pd.Timestamp(OOS_END))]
+    expected_oos_dates = cal[(cal >= pd.Timestamp(oos_start)) & (cal <= pd.Timestamp(oos_end))]
     covered_idx = pd.DatetimeIndex(covered_dates)
     assert not covered_idx.has_duplicates, "Duplicate trading dates across rolling fold test windows!"
     assert covered_idx.equals(expected_oos_dates), (
@@ -316,8 +333,13 @@ def assert_stitched_predictions(
     fold_audits: list[dict[str, Any]],
     cal: pd.DatetimeIndex,
     model_name: str,
+    folds: tuple[RollingFold, ...] = ROLLING_FOLDS,
 ) -> dict[str, Any]:
-    """Assert stitched OOS predictions have zero duplicates, zero NaNs, and exact 8-fold coverage."""
+    """Assert stitched OOS predictions have zero duplicates, zero NaNs, and exact fold coverage."""
+    oos_start = folds[0].test_start
+    oos_end = folds[-1].test_end
+    expected_folds = len(folds)
+
     assert isinstance(pred_df, pd.DataFrame), f"{model_name}: pred must be a DataFrame"
     assert list(pred_df.columns) == ["score"], f"{model_name}: expected ['score'], got {list(pred_df.columns)}"
     assert list(pred_df.index.names) == ["datetime", "instrument"], (
@@ -328,16 +350,18 @@ def assert_stitched_predictions(
     assert np.isfinite(pred_df["score"].to_numpy()).all(), f"{model_name}: non-finite scores found!"
 
     dts = pd.DatetimeIndex(pred_df.index.get_level_values("datetime").unique()).sort_values()
-    assert dts.min() >= pd.Timestamp(OOS_START), f"{model_name}: min date {dts.min()} < {OOS_START}"
-    assert dts.max() <= pd.Timestamp(OOS_END), f"{model_name}: max date {dts.max()} > {OOS_END}"
+    assert dts.min() >= pd.Timestamp(oos_start), f"{model_name}: min date {dts.min()} < {oos_start}"
+    assert dts.max() <= pd.Timestamp(oos_end), f"{model_name}: max date {dts.max()} > {oos_end}"
 
-    expected_oos_dates = cal[(cal >= pd.Timestamp(OOS_START)) & (cal <= pd.Timestamp(OOS_END))]
+    expected_oos_dates = cal[(cal >= pd.Timestamp(oos_start)) & (cal <= pd.Timestamp(oos_end))]
     assert dts.equals(expected_oos_dates), (
         f"{model_name}: prediction dates ({len(dts)}) != expected OOS dates ({len(expected_oos_dates)})"
     )
 
     if fold_audits:
-        assert len(fold_audits) == 8, f"{model_name}: expected 8 fold audits, got {len(fold_audits)}"
+        assert len(fold_audits) == expected_folds, (
+            f"{model_name}: expected {expected_folds} fold audits, got {len(fold_audits)}"
+        )
         fold_row_sum = sum(int(r["test_rows"]) for r in fold_audits)
         assert fold_row_sum == len(pred_df), (
             f"{model_name}: sum of fold rows ({fold_row_sum}) != stitched rows ({len(pred_df)})"
@@ -349,7 +373,7 @@ def assert_stitched_predictions(
         "unique_dates": int(len(dts)),
         "min_date": str(dts.min().date()),
         "max_date": str(dts.max().date()),
-        "folds_covered": len(fold_audits) if fold_audits else 8,
+        "folds_covered": len(fold_audits) if fold_audits else expected_folds,
         "has_duplicates": False,
         "has_nans": False,
     }
@@ -433,19 +457,23 @@ def build_transformer_dataset_config(fold: RollingFold) -> dict[str, Any]:
     }
 
 
-def train_rolling_lightgbm(output_dir: Path) -> Path:
+def train_rolling_lightgbm(
+    output_dir: Path,
+    folds: tuple[RollingFold, ...] = ROLLING_FOLDS,
+) -> Path:
     cal, cal_map = get_trading_calendar()
-    schedule_audit = assert_fold_schedule_no_leakage(ROLLING_FOLDS, cal, cal_map)
+    schedule_audit = assert_fold_schedule_no_leakage(folds, cal, cal_map)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     fold_preds: list[pd.Series] = []
     fold_audits: list[dict[str, Any]] = []
 
     t_total = time.time()
-    for fold, sched in zip(ROLLING_FOLDS, schedule_audit):
+    n_folds = len(folds)
+    for idx, (fold, sched) in enumerate(zip(folds, schedule_audit), start=1):
         t0 = time.time()
         print(
-            f"[LightGBM][Fold {fold.fold_id}/8 {fold.name}] "
+            f"[LightGBM][Fold {idx}/{n_folds} (id={fold.fold_id}) {fold.name}] "
             f"train={fold.train_start}~{fold.train_end}, "
             f"valid={fold.valid_start}~{fold.valid_end}, "
             f"test={fold.test_start}~{fold.test_end}"
@@ -500,7 +528,7 @@ def train_rolling_lightgbm(output_dir: Path) -> Path:
 
     stitched = pd.concat(fold_preds).sort_index().to_frame("score")
     stitched.index.names = ["datetime", "instrument"]
-    stitch_audit = assert_stitched_predictions(stitched, fold_audits, cal, "rolling_lightgbm")
+    stitch_audit = assert_stitched_predictions(stitched, fold_audits, cal, "rolling_lightgbm", folds=folds)
 
     out_pkl = output_dir / "pred_lightgbm.pkl"
     stitched.to_pickle(out_pkl)
@@ -522,11 +550,16 @@ def train_rolling_lightgbm(output_dir: Path) -> Path:
     return out_pkl
 
 
-def train_rolling_transformer(output_dir: Path, filename: str = "pred_transformer.pkl", n_jobs: int = 8) -> Path:
+def train_rolling_transformer(
+    output_dir: Path,
+    filename: str = "pred_transformer.pkl",
+    n_jobs: int = 8,
+    folds: tuple[RollingFold, ...] = ROLLING_FOLDS,
+) -> Path:
     import torch
 
     cal, cal_map = get_trading_calendar()
-    schedule_audit = assert_fold_schedule_no_leakage(ROLLING_FOLDS, cal, cal_map)
+    schedule_audit = assert_fold_schedule_no_leakage(folds, cal, cal_map)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     fold_preds: list[pd.Series] = []
@@ -535,10 +568,11 @@ def train_rolling_transformer(output_dir: Path, filename: str = "pred_transforme
     t_total = time.time()
     print(f"[Transformer] torch={torch.__version__}, cuda_available={torch.cuda.is_available()}, n_jobs={n_jobs}")
 
-    for fold, sched in zip(ROLLING_FOLDS, schedule_audit):
+    n_folds = len(folds)
+    for idx, (fold, sched) in enumerate(zip(folds, schedule_audit), start=1):
         t0 = time.time()
         print(
-            f"[Transformer][Fold {fold.fold_id}/8 {fold.name}] "
+            f"[Transformer][Fold {idx}/{n_folds} (id={fold.fold_id}) {fold.name}] "
             f"train={fold.train_start}~{fold.train_end}, "
             f"valid={fold.valid_start}~{fold.valid_end}, "
             f"test={fold.test_start}~{fold.test_end}"
@@ -608,7 +642,7 @@ def train_rolling_transformer(output_dir: Path, filename: str = "pred_transforme
 
     stitched = pd.concat(fold_preds).sort_index().to_frame("score")
     stitched.index.names = ["datetime", "instrument"]
-    stitch_audit = assert_stitched_predictions(stitched, fold_audits, cal, "rolling_transformer")
+    stitch_audit = assert_stitched_predictions(stitched, fold_audits, cal, "rolling_transformer", folds=folds)
 
     out_pkl = output_dir / filename
     stitched.to_pickle(out_pkl)
@@ -897,19 +931,99 @@ def print_summary_tables(summary: dict[str, Any]) -> None:
         print()
 
 
+def stitch_14fold_predictions(dir_early: Path, dir_late: Path, out_dir: Path) -> dict[str, Any]:
+    """Seamlessly stitch 2020-2022 (6 folds) + 2023-2026 (8 folds) into 14-fold 2020-2026 predictions."""
+    cal, cal_map = get_trading_calendar()
+    assert_fold_schedule_no_leakage(ROLLING_FOLDS_2020_2026, cal, cal_map)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    results: dict[str, Any] = {}
+    stitched_dfs: dict[str, pd.DataFrame] = {}
+
+    for model_key, pkl_name, audit_name in (
+        ("lightgbm", "pred_lightgbm.pkl", "audit_lightgbm.json"),
+        ("transformer", "pred_transformer.pkl", "audit_transformer.json"),
+    ):
+        df_early = load_pred_df(dir_early / pkl_name)
+        df_late = load_pred_df(dir_late / pkl_name)
+
+        audit_early = json.loads((dir_early / audit_name).read_text(encoding="utf-8"))
+        audit_late = json.loads((dir_late / audit_name).read_text(encoding="utf-8"))
+        folds_early = audit_early.get("folds", [])
+        folds_late = audit_late.get("folds", [])
+
+        assert_stitched_predictions(df_early, folds_early, cal, f"{model_key}_2020_2022", folds=ROLLING_FOLDS_2020_2022)
+        assert_stitched_predictions(df_late, folds_late, cal, f"{model_key}_2023_2026", folds=ROLLING_FOLDS)
+
+        # Ensure strict chronological non-overlap at the 2022/2023 seam
+        early_max = df_early.index.get_level_values("datetime").max()
+        late_min = df_late.index.get_level_values("datetime").min()
+        assert early_max < late_min, f"{model_key}: seam overlap {early_max} >= {late_min}"
+
+        combined = pd.concat([df_early, df_late]).sort_index()
+        combined.index.names = ["datetime", "instrument"]
+        combined_folds = list(folds_early) + list(folds_late)
+        ver = assert_stitched_predictions(
+            combined, combined_folds, cal, f"rolling_{model_key}_2020_2026", folds=ROLLING_FOLDS_2020_2026
+        )
+
+        out_pkl = out_dir / pkl_name
+        combined.to_pickle(out_pkl)
+        stitched_dfs[model_key] = combined
+
+        out_audit = {
+            "model": audit_late.get("model", model_key),
+            "hyperparameters": audit_late.get("hyperparameters", {}),
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "source_dirs": [str(dir_early), str(dir_late)],
+            "stitched_verification": ver,
+            "folds": combined_folds,
+        }
+        (out_dir / audit_name).write_text(json.dumps(out_audit, ensure_ascii=False, indent=2), encoding="utf-8")
+        results[model_key] = ver
+        print(
+            f"[Stitch-14Fold][{model_key}] Saved {out_pkl} | rows={ver['total_rows']}, "
+            f"dates={ver['unique_dates']} ({ver['min_date']} ~ {ver['max_date']}), folds={ver['folds_covered']}"
+        )
+
+    assert stitched_dfs["lightgbm"].index.equals(stitched_dfs["transformer"].index), (
+        "14-fold LightGBM and Transformer indices do not match identically!"
+    )
+    print("[Stitch-14Fold] All 14-fold anti-leakage, continuity, and cross-model index assertions PASSED.")
+    return results
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Semi-annual rolling retrain vs static training backtest.")
     parser.add_argument(
         "--mode",
-        choices=["train-lgb", "train-transformer", "backtest", "verify-schedule"],
+        choices=["train-lgb", "train-transformer", "backtest", "verify-schedule", "stitch-14fold"],
         required=True,
         help="Execution mode.",
+    )
+    parser.add_argument(
+        "--folds-set",
+        choices=["2020-2022", "2023-2026", "2020-2026"],
+        default="2023-2026",
+        help="Which fold set to verify or train (default: 2023-2026).",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_ROLLING_DIR,
         help="Directory for rolling predictions and fold audit JSONs.",
+    )
+    parser.add_argument(
+        "--early-dir",
+        type=Path,
+        default=Path("~/.qlib/models/rolling_2020_2022"),
+        help="Directory containing 2020-2022 (6-fold) predictions for stitch-14fold.",
+    )
+    parser.add_argument(
+        "--late-dir",
+        type=Path,
+        default=Path("~/.qlib/models/rolling_2023_2026"),
+        help="Directory containing 2023-2026 (8-fold) predictions for stitch-14fold.",
     )
     parser.add_argument(
         "--transformer-filename",
@@ -935,18 +1049,26 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN)
+    folds = FOLD_SETS[args.folds_set]
 
     if args.mode == "verify-schedule":
         cal, cal_map = get_trading_calendar()
-        rows = assert_fold_schedule_no_leakage(ROLLING_FOLDS, cal, cal_map)
+        rows = assert_fold_schedule_no_leakage(folds, cal, cal_map)
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     elif args.mode == "train-lgb":
-        train_rolling_lightgbm(args.output_dir.expanduser())
+        train_rolling_lightgbm(args.output_dir.expanduser(), folds=folds)
     elif args.mode == "train-transformer":
         train_rolling_transformer(
             args.output_dir.expanduser(),
             filename=args.transformer_filename,
             n_jobs=args.n_jobs,
+            folds=folds,
+        )
+    elif args.mode == "stitch-14fold":
+        stitch_14fold_predictions(
+            dir_early=args.early_dir.expanduser(),
+            dir_late=args.late_dir.expanduser(),
+            out_dir=args.output_dir.expanduser(),
         )
     elif args.mode == "backtest":
         run_comparison_backtest(args.output_dir.expanduser(), args.summary_json.expanduser())
