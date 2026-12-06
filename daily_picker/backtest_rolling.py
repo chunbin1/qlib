@@ -379,7 +379,41 @@ def assert_stitched_predictions(
     }
 
 
-def build_lgb_dataset_config(fold: RollingFold) -> dict[str, Any]:
+def load_feature_list_json(path: Path) -> list[str]:
+    """Load a list of feature names from either a JSON list or a factor_eval_*.json report."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, dict) and isinstance(raw.get("factors"), list):
+        keep = [
+            str(f["name"])
+            for f in raw["factors"]
+            if f.get("status") == "effective" and f.get("redundant_of") is None
+        ]
+        if not keep:
+            raise ValueError(f"No recommended effective non-redundant factors found in {path}")
+        return keep
+    raise ValueError(f"Unsupported feature JSON format in {path}")
+
+
+def build_lgb_dataset_config(fold: RollingFold, feature_list: list[str] | None = None) -> dict[str, Any]:
+    handler_kwargs: dict[str, Any] = {
+        "start_time": fold.train_start,
+        "end_time": fold.test_end,
+        "fit_start_time": fold.train_start,
+        "fit_end_time": fold.train_end,
+        "instruments": "csi300",
+    }
+    if feature_list:
+        handler_kwargs["infer_processors"] = [
+            {
+                "class": "FilterCol",
+                "kwargs": {
+                    "fields_group": "feature",
+                    "col_list": list(feature_list),
+                },
+            }
+        ]
     return {
         "class": "DatasetH",
         "module_path": "qlib.data.dataset",
@@ -387,13 +421,7 @@ def build_lgb_dataset_config(fold: RollingFold) -> dict[str, Any]:
             "handler": {
                 "class": "Alpha158",
                 "module_path": "qlib.contrib.data.handler",
-                "kwargs": {
-                    "start_time": fold.train_start,
-                    "end_time": fold.test_end,
-                    "fit_start_time": fold.train_start,
-                    "fit_end_time": fold.train_end,
-                    "instruments": "csi300",
-                },
+                "kwargs": handler_kwargs,
             },
             "segments": {
                 "train": [fold.train_start, fold.train_end],
@@ -460,6 +488,7 @@ def build_transformer_dataset_config(fold: RollingFold) -> dict[str, Any]:
 def train_rolling_lightgbm(
     output_dir: Path,
     folds: tuple[RollingFold, ...] = ROLLING_FOLDS,
+    feature_list: list[str] | None = None,
 ) -> Path:
     cal, cal_map = get_trading_calendar()
     schedule_audit = assert_fold_schedule_no_leakage(folds, cal, cal_map)
@@ -478,7 +507,7 @@ def train_rolling_lightgbm(
             f"valid={fold.valid_start}~{fold.valid_end}, "
             f"test={fold.test_start}~{fold.test_end}"
         )
-        dataset = init_instance_by_config(build_lgb_dataset_config(fold))
+        dataset = init_instance_by_config(build_lgb_dataset_config(fold, feature_list=feature_list))
         handler_audit = assert_handler_no_leakage(dataset, fold, expect_robust_norm=False)
 
         tr_df = dataset.prepare("train", col_set=["feature", "label"], data_key=DataHandlerLP.DK_L)
@@ -1043,6 +1072,12 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_SUMMARY_JSON,
         help="Output path for rolling comparison summary JSON.",
     )
+    parser.add_argument(
+        "--lgb-features-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file (list of factor names or factor_eval_*.json) to filter Alpha158 features for LightGBM.",
+    )
     return parser.parse_args()
 
 
@@ -1056,7 +1091,10 @@ def main() -> None:
         rows = assert_fold_schedule_no_leakage(folds, cal, cal_map)
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     elif args.mode == "train-lgb":
-        train_rolling_lightgbm(args.output_dir.expanduser(), folds=folds)
+        feat_list = load_feature_list_json(args.lgb_features_json.expanduser()) if args.lgb_features_json else None
+        if feat_list is not None:
+            print(f"[train-lgb] Filtering Alpha158 to {len(feat_list)} features: {feat_list}", flush=True)
+        train_rolling_lightgbm(args.output_dir.expanduser(), folds=folds, feature_list=feat_list)
     elif args.mode == "train-transformer":
         train_rolling_transformer(
             args.output_dir.expanduser(),
