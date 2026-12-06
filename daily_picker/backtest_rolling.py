@@ -878,15 +878,24 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
     if STATIC_LABEL_PKL.is_file():
         lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:OOS_END].dropna()
     else:
+        print(
+            f"[backtest] STATIC_LABEL_PKL not found at {STATIC_LABEL_PKL}; "
+            "computing 1d label from current qlib provider...",
+            flush=True,
+        )
+        cal_full = D.calendar(start_time=OOS_START, end_time=None)
+        oos_ts = pd.Timestamp(OOS_END)
+        after_oos = cal_full[cal_full > oos_ts]
+        fetch_end = str(pd.Timestamp(after_oos[min(MIN_PURGE_TRADING_DAYS - 1, len(after_oos) - 1)]).date()) if len(after_oos) > 0 else OOS_END
         lbl_df = D.features(
             D.instruments("csi300"),
             ["Ref($close, -2)/Ref($close, -1) - 1"],
             start_time=OOS_START,
-            end_time=OOS_END,
+            end_time=fetch_end,
         )
         lbl_s = lbl_df.swaplevel().sort_index().squeeze()
         lbl_s.index.names = ["datetime", "instrument"]
-        lbl_s = lbl_s.dropna()
+        lbl_s = lbl_s.loc[OOS_START:OOS_END].dropna()
     lbl_s.index.names = ["datetime", "instrument"]
 
     # Assert exact index alignment across all 4 prediction series
@@ -1141,12 +1150,12 @@ def parse_args() -> argparse.Namespace:
         "--lgb-features-json",
         type=Path,
         default=None,
-        help="Optional JSON file (list of factor names or factor_eval_*.json) to filter Alpha158 features for LightGBM.",
+        help="Optional factor_eval_1d.json report (with meta.horizon=1 and meta.end_date purged before test_start) to filter Alpha158 features for LightGBM.",
     )
     parser.add_argument(
         "--allow-unsafe-feature-eval",
         action="store_true",
-        help="Allow using a feature evaluation report whose horizon!=1 or end_date>=test_start (exploratory only).",
+        help="Allow using a plain factor list, missing meta, horizon!=1, or end_date within MIN_PURGE_TRADING_DAYS of test_start (exploratory only).",
     )
     return parser.parse_args()
 
