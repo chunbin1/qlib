@@ -44,15 +44,16 @@ from qlib.data import D
 from qlib.data.dataset.handler import DataHandlerLP
 from qlib.utils import init_instance_by_config
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_csi300").expanduser()
 DEFAULT_ROLLING_DIR = Path("~/.qlib/models/rolling_2023_2026").expanduser()
-DEFAULT_SUMMARY_JSON = Path("/Users/lee/code/qlib/outputs/daily_picks/rolling_semi_annual_summary.json")
+DEFAULT_SUMMARY_JSON = REPO_ROOT / "outputs" / "daily_picks" / "rolling_semi_annual_summary.json"
 
 STATIC_TRANSFORMER_PRED = Path("~/.qlib/models/csi300_transformer/ref_pred.pkl").expanduser()
 STATIC_LIGHTGBM_PRED = Path("~/.qlib/models/csi300_lightgbm/ref_pred.pkl").expanduser()
-STATIC_LABEL_PKL = Path(
-    "~/code/qlib/mlruns/800841511939606181/1e06e7f599e04a088081c7bc2cce8296/artifacts/label.pkl"
-).expanduser()
+STATIC_LABEL_PKL = (
+    REPO_ROOT / "mlruns" / "800841511939606181" / "1e06e7f599e04a088081c7bc2cce8296" / "artifacts" / "label.pkl"
+)
 
 OOS_START = "2023-01-01"
 OOS_END = "2026-11-26"
@@ -379,12 +380,33 @@ def assert_stitched_predictions(
     }
 
 
-def load_feature_list_json(path: Path) -> list[str]:
-    """Load a list of feature names from either a JSON list or a factor_eval_*.json report."""
+def load_feature_list_json(
+    path: Path,
+    folds: tuple[RollingFold, ...],
+    allow_unsafe: bool = False,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Load feature names and validate anti-leakage / horizon alignment against rolling folds."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(raw, list):
-        return [str(x) for x in raw]
+        return [str(x) for x in raw], None
     if isinstance(raw, dict) and isinstance(raw.get("factors"), list):
+        meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+        horizon = meta.get("horizon")
+        end_date = meta.get("end_date")
+        earliest_test_start = min(pd.Timestamp(f.test_start) for f in folds)
+
+        if not allow_unsafe:
+            if horizon is not None and int(horizon) != 1:
+                raise ValueError(
+                    f"Feature report {path} uses horizon={horizon}d, which mismatches LightGBM 1d label. "
+                    "Pass a 1d report or --allow-unsafe-feature-eval to override."
+                )
+            if end_date is not None and pd.Timestamp(end_date) >= earliest_test_start:
+                raise ValueError(
+                    f"Feature report {path} end_date={end_date} overlaps rolling test_start={earliest_test_start.date()}. "
+                    "Generate report strictly before test_start or pass --allow-unsafe-feature-eval for exploratory runs."
+                )
+
         keep = [
             str(f["name"])
             for f in raw["factors"]
@@ -392,7 +414,7 @@ def load_feature_list_json(path: Path) -> list[str]:
         ]
         if not keep:
             raise ValueError(f"No recommended effective non-redundant factors found in {path}")
-        return keep
+        return keep, meta
     raise ValueError(f"Unsupported feature JSON format in {path}")
 
 
@@ -489,6 +511,7 @@ def train_rolling_lightgbm(
     output_dir: Path,
     folds: tuple[RollingFold, ...] = ROLLING_FOLDS,
     feature_list: list[str] | None = None,
+    feature_report_meta: dict[str, Any] | None = None,
 ) -> Path:
     cal, cal_map = get_trading_calendar()
     schedule_audit = assert_fold_schedule_no_leakage(folds, cal, cal_map)
@@ -566,6 +589,9 @@ def train_rolling_lightgbm(
     audit_payload = {
         "model": "LightGBM",
         "hyperparameters": LGB_MODEL_KWARGS,
+        "feature_count": len(feature_list) if feature_list else 158,
+        "feature_list": feature_list,
+        "feature_report_meta": feature_report_meta,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "total_elapsed_sec": round(time.time() - t_total, 2),
         "stitched_verification": stitch_audit,
@@ -1078,6 +1104,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional JSON file (list of factor names or factor_eval_*.json) to filter Alpha158 features for LightGBM.",
     )
+    parser.add_argument(
+        "--allow-unsafe-feature-eval",
+        action="store_true",
+        help="Allow using a feature evaluation report whose horizon!=1 or end_date>=test_start (exploratory only).",
+    )
     return parser.parse_args()
 
 
@@ -1091,10 +1122,21 @@ def main() -> None:
         rows = assert_fold_schedule_no_leakage(folds, cal, cal_map)
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     elif args.mode == "train-lgb":
-        feat_list = load_feature_list_json(args.lgb_features_json.expanduser()) if args.lgb_features_json else None
-        if feat_list is not None:
+        feat_list: list[str] | None = None
+        feat_meta: dict[str, Any] | None = None
+        if args.lgb_features_json:
+            feat_list, feat_meta = load_feature_list_json(
+                args.lgb_features_json.expanduser(),
+                folds=folds,
+                allow_unsafe=args.allow_unsafe_feature_eval,
+            )
             print(f"[train-lgb] Filtering Alpha158 to {len(feat_list)} features: {feat_list}", flush=True)
-        train_rolling_lightgbm(args.output_dir.expanduser(), folds=folds, feature_list=feat_list)
+        train_rolling_lightgbm(
+            args.output_dir.expanduser(),
+            folds=folds,
+            feature_list=feat_list,
+            feature_report_meta=feat_meta,
+        )
     elif args.mode == "train-transformer":
         train_rolling_transformer(
             args.output_dir.expanduser(),
