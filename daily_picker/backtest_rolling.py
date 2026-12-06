@@ -44,15 +44,16 @@ from qlib.data import D
 from qlib.data.dataset.handler import DataHandlerLP
 from qlib.utils import init_instance_by_config
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_csi300").expanduser()
 DEFAULT_ROLLING_DIR = Path("~/.qlib/models/rolling_2023_2026").expanduser()
-DEFAULT_SUMMARY_JSON = Path("/Users/lee/code/qlib/outputs/daily_picks/rolling_semi_annual_summary.json")
+DEFAULT_SUMMARY_JSON = REPO_ROOT / "outputs" / "daily_picks" / "rolling_semi_annual_summary.json"
 
 STATIC_TRANSFORMER_PRED = Path("~/.qlib/models/csi300_transformer/ref_pred.pkl").expanduser()
 STATIC_LIGHTGBM_PRED = Path("~/.qlib/models/csi300_lightgbm/ref_pred.pkl").expanduser()
-STATIC_LABEL_PKL = Path(
-    "~/code/qlib/mlruns/800841511939606181/1e06e7f599e04a088081c7bc2cce8296/artifacts/label.pkl"
-).expanduser()
+STATIC_LABEL_PKL = (
+    REPO_ROOT / "mlruns" / "800841511939606181" / "1e06e7f599e04a088081c7bc2cce8296" / "artifacts" / "label.pkl"
+)
 
 OOS_START = "2023-01-01"
 OOS_END = "2026-11-26"
@@ -379,12 +380,61 @@ def assert_stitched_predictions(
     }
 
 
-def load_feature_list_json(path: Path) -> list[str]:
-    """Load a list of feature names from either a JSON list or a factor_eval_*.json report."""
+def load_feature_list_json(
+    path: Path,
+    folds: tuple[RollingFold, ...],
+    cal_map: dict[pd.Timestamp, int],
+    allow_unsafe: bool = False,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Load feature names and enforce fail-closed anti-leakage / horizon alignment."""
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if allow_unsafe:
+        print(
+            f"[WARNING] --allow-unsafe-feature-eval is enabled for {path}. "
+            "Results may suffer from feature selection bias or horizon mismatch!",
+            flush=True,
+        )
+
     if isinstance(raw, list):
-        return [str(x) for x in raw]
+        if not allow_unsafe:
+            raise ValueError(
+                f"Plain factor list {path} lacks evaluation metadata (horizon/end_date). "
+                "Pass a factor_eval_1d.json report or --allow-unsafe-feature-eval for exploratory runs."
+            )
+        return [str(x) for x in raw], None
+
     if isinstance(raw, dict) and isinstance(raw.get("factors"), list):
+        meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+        horizon = meta.get("horizon")
+        end_date = meta.get("end_date")
+        earliest_test_start = min(pd.Timestamp(f.test_start) for f in folds)
+
+        if not allow_unsafe:
+            if horizon is None or end_date is None:
+                raise ValueError(
+                    f"Feature report {path} is missing required meta.horizon or meta.end_date (fail-closed). "
+                    "Pass --allow-unsafe-feature-eval to override."
+                )
+            if int(horizon) != 1:
+                raise ValueError(
+                    f"Feature report {path} uses horizon={horizon}d, which mismatches LightGBM 1d label. "
+                    "Pass a 1d report or --allow-unsafe-feature-eval to override."
+                )
+            end_ts = pd.Timestamp(end_date)
+            # Enforce purge gap of MIN_PURGE_TRADING_DAYS (1d label Ref($close,-2)/Ref($close,-1)-1 uses T+1, T+2)
+            cal_dates = sorted(cal_map.keys())
+            end_candidates = [d for d in cal_dates if d <= end_ts]
+            test_candidates = [d for d in cal_dates if d >= earliest_test_start]
+            if not end_candidates or not test_candidates:
+                raise ValueError(f"Cannot align end_date={end_date} or test_start={earliest_test_start.date()} to calendar.")
+            td_gap = cal_map[test_candidates[0]] - cal_map[end_candidates[-1]]
+            if td_gap < MIN_PURGE_TRADING_DAYS:
+                raise ValueError(
+                    f"Feature report {path} end_date={end_date} leaves only {td_gap} trading days before "
+                    f"test_start={earliest_test_start.date()} (requires >= {MIN_PURGE_TRADING_DAYS} for 1d label purge). "
+                    "Pass --allow-unsafe-feature-eval for exploratory runs."
+                )
+
         keep = [
             str(f["name"])
             for f in raw["factors"]
@@ -392,7 +442,7 @@ def load_feature_list_json(path: Path) -> list[str]:
         ]
         if not keep:
             raise ValueError(f"No recommended effective non-redundant factors found in {path}")
-        return keep
+        return keep, meta
     raise ValueError(f"Unsupported feature JSON format in {path}")
 
 
@@ -489,6 +539,7 @@ def train_rolling_lightgbm(
     output_dir: Path,
     folds: tuple[RollingFold, ...] = ROLLING_FOLDS,
     feature_list: list[str] | None = None,
+    feature_report_meta: dict[str, Any] | None = None,
 ) -> Path:
     cal, cal_map = get_trading_calendar()
     schedule_audit = assert_fold_schedule_no_leakage(folds, cal, cal_map)
@@ -566,6 +617,9 @@ def train_rolling_lightgbm(
     audit_payload = {
         "model": "LightGBM",
         "hyperparameters": LGB_MODEL_KWARGS,
+        "feature_count": len(feature_list) if feature_list else 158,
+        "feature_list": feature_list,
+        "feature_report_meta": feature_report_meta,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "total_elapsed_sec": round(time.time() - t_total, 2),
         "stitched_verification": stitch_audit,
@@ -821,7 +875,37 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
     # Load static baseline predictions & labels, restricted to exact same OOS range [2023-01-01, 2026-11-26]
     stat_tr_df = load_pred_df(STATIC_TRANSFORMER_PRED).loc[OOS_START:OOS_END]
     stat_lgb_df = load_pred_df(STATIC_LIGHTGBM_PRED).loc[OOS_START:OOS_END]
-    lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:OOS_END].dropna()
+    if STATIC_LABEL_PKL.is_file():
+        lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:OOS_END].dropna()
+    else:
+        print(
+            f"[backtest] STATIC_LABEL_PKL not found at {STATIC_LABEL_PKL}; "
+            "computing 1d label from current qlib provider...",
+            flush=True,
+        )
+        cal_full = pd.DatetimeIndex(D.calendar(start_time=OOS_START, end_time=None))
+        oos_ts = pd.Timestamp(OOS_END)
+        after_oos = cal_full[cal_full > oos_ts]
+        if len(after_oos) < 2:
+            print(
+                f"[WARNING] Only {len(after_oos)} trading day(s) available after OOS_END={OOS_END}; "
+                "tail 1-2 days of fallback label may be NaN.",
+                flush=True,
+            )
+        fetch_end = (
+            str(after_oos[min(MIN_PURGE_TRADING_DAYS - 1, len(after_oos) - 1)].date())
+            if len(after_oos) > 0
+            else OOS_END
+        )
+        lbl_df = D.features(
+            D.instruments("csi300"),
+            ["Ref($close, -2)/Ref($close, -1) - 1"],
+            start_time=OOS_START,
+            end_time=fetch_end,
+        )
+        lbl_s = lbl_df.swaplevel().sort_index().squeeze()
+        lbl_s.index.names = ["datetime", "instrument"]
+        lbl_s = lbl_s.loc[OOS_START:OOS_END].dropna()
     lbl_s.index.names = ["datetime", "instrument"]
 
     # Assert exact index alignment across all 4 prediction series
@@ -1076,7 +1160,12 @@ def parse_args() -> argparse.Namespace:
         "--lgb-features-json",
         type=Path,
         default=None,
-        help="Optional JSON file (list of factor names or factor_eval_*.json) to filter Alpha158 features for LightGBM.",
+        help="Optional factor_eval_1d.json report (with meta.horizon=1 and meta.end_date purged before test_start) to filter Alpha158 features for LightGBM.",
+    )
+    parser.add_argument(
+        "--allow-unsafe-feature-eval",
+        action="store_true",
+        help="Allow using a plain factor list, missing meta, horizon!=1, or end_date within MIN_PURGE_TRADING_DAYS of test_start (exploratory only).",
     )
     return parser.parse_args()
 
@@ -1091,10 +1180,23 @@ def main() -> None:
         rows = assert_fold_schedule_no_leakage(folds, cal, cal_map)
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     elif args.mode == "train-lgb":
-        feat_list = load_feature_list_json(args.lgb_features_json.expanduser()) if args.lgb_features_json else None
-        if feat_list is not None:
+        feat_list: list[str] | None = None
+        feat_meta: dict[str, Any] | None = None
+        if args.lgb_features_json:
+            _, cal_map = get_trading_calendar()
+            feat_list, feat_meta = load_feature_list_json(
+                args.lgb_features_json.expanduser(),
+                folds=folds,
+                cal_map=cal_map,
+                allow_unsafe=args.allow_unsafe_feature_eval,
+            )
             print(f"[train-lgb] Filtering Alpha158 to {len(feat_list)} features: {feat_list}", flush=True)
-        train_rolling_lightgbm(args.output_dir.expanduser(), folds=folds, feature_list=feat_list)
+        train_rolling_lightgbm(
+            args.output_dir.expanduser(),
+            folds=folds,
+            feature_list=feat_list,
+            feature_report_meta=feat_meta,
+        )
     elif args.mode == "train-transformer":
         train_rolling_transformer(
             args.output_dir.expanduser(),

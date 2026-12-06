@@ -72,11 +72,10 @@ def infer_factor_group(name: str) -> str:
 
 
 def _fast_cross_sectional_rank_ic(factor_df: pd.DataFrame, label_s: pd.Series) -> pd.DataFrame:
-    """Compute daily cross-sectional Spearman Rank IC for all factor columns at once.
+    """Compute daily cross-sectional pairwise-complete Spearman Rank IC for all factor columns.
 
     Returns DataFrame indexed by datetime with columns = factor_df.columns.
     """
-    # Align index
     common_idx = factor_df.index.intersection(label_s.index)
     f_df = factor_df.loc[common_idx]
     y = label_s.loc[common_idx]
@@ -84,21 +83,46 @@ def _fast_cross_sectional_rank_ic(factor_df: pd.DataFrame, label_s: pd.Series) -
     f_df = f_df.loc[valid_y]
     y = y.loc[valid_y]
 
-    # Rank within each date
-    y_rank = y.groupby(level="datetime").rank(pct=False)
-    f_rank = f_df.groupby(level="datetime").rank(pct=False)
+    # Fast vectorized path for columns with no missing values
+    has_nan = f_df.isna().any(axis=0)
+    complete_cols = list(has_nan[~has_nan].index)
+    nan_cols = list(has_nan[has_nan].index)
 
-    # Demean within each date
-    y_dm = y_rank - y_rank.groupby(level="datetime").transform("mean")
-    f_dm = f_rank - f_rank.groupby(level="datetime").transform("mean")
+    parts: list[pd.DataFrame] = []
+    if complete_cols:
+        sub_f = f_df[complete_cols]
+        y_rank = y.groupby(level="datetime").rank(pct=False)
+        f_rank = sub_f.groupby(level="datetime").rank(pct=False)
+        y_dm = y_rank - y_rank.groupby(level="datetime").transform("mean")
+        f_dm = f_rank - f_rank.groupby(level="datetime").transform("mean")
+        cov = f_dm.mul(y_dm, axis=0).groupby(level="datetime").sum()
+        y_ss = (y_dm ** 2).groupby(level="datetime").sum()
+        f_ss = (f_dm ** 2).groupby(level="datetime").sum()
+        denom = np.sqrt(f_ss.mul(y_ss, axis=0))
+        parts.append(cov.div(denom).replace([np.inf, -np.inf], np.nan))
 
-    # Pearson correlation of ranks per date
-    cov = f_dm.mul(y_dm, axis=0).groupby(level="datetime").sum()
-    y_ss = (y_dm ** 2).groupby(level="datetime").sum()
-    f_ss = (f_dm ** 2).groupby(level="datetime").sum()
-    denom = np.sqrt(f_ss.mul(y_ss, axis=0))
-    ic_df = cov.div(denom).replace([np.inf, -np.inf], np.nan)
-    return ic_df
+    # Exact pairwise-complete path for columns containing NaNs (e.g., ROC60/STD60 warm-up)
+    if nan_cols:
+        nan_ics: dict[str, pd.Series] = {}
+        for col in nan_cols:
+            s = f_df[col]
+            mask = s.notna()
+            if not mask.any():
+                nan_ics[col] = pd.Series(dtype=float)
+                continue
+            sc = s.loc[mask]
+            yc = y.loc[mask]
+            yr = yc.groupby(level="datetime").rank(pct=False)
+            fr = sc.groupby(level="datetime").rank(pct=False)
+            yd = yr - yr.groupby(level="datetime").transform("mean")
+            fd = fr - fr.groupby(level="datetime").transform("mean")
+            cov_c = (fd * yd).groupby(level="datetime").sum()
+            denom_c = np.sqrt((fd ** 2).groupby(level="datetime").sum() * (yd ** 2).groupby(level="datetime").sum())
+            nan_ics[col] = cov_c.div(denom_c).replace([np.inf, -np.inf], np.nan)
+        parts.append(pd.DataFrame(nan_ics))
+
+    ic_df = pd.concat(parts, axis=1) if len(parts) > 1 else parts[0]
+    return ic_df.reindex(columns=factor_df.columns)
 
 
 def _compute_quantile_returns(
@@ -199,10 +223,11 @@ def _build_redundancy_clusters(
 def _compute_lgb_permutation_importance(
     factor_df: pd.DataFrame,
     label_s: pd.Series,
+    horizon: int = 5,
     split_date: str = "2024-01-01",
     seed: int = 42,
 ) -> tuple[dict[str, float], float]:
-    """Train LightGBM before split_date, compute OOS Rank IC drop per shuffled column after split_date."""
+    """Train LightGBM before split_date (with purge gap), compute within-day OOS Rank IC drop."""
     common_idx = factor_df.index.intersection(label_s.index)
     X = factor_df.loc[common_idx]
     y = label_s.loc[common_idx]
@@ -211,16 +236,21 @@ def _compute_lgb_permutation_importance(
     y = y.loc[valid]
 
     dt_vals = X.index.get_level_values("datetime")
+    unique_dts = dt_vals.unique().sort_values()
     split_ts = pd.Timestamp(split_date)
-    train_mask = dt_vals < split_ts
-    test_mask = dt_vals >= split_ts
+    test_dts = unique_dts[unique_dts >= split_ts]
+    pre_dts = unique_dts[unique_dts < split_ts]
 
-    # Fallback to 70/30 split if date split yields too few rows
-    if train_mask.sum() < 5000 or test_mask.sum() < 2000:
-        unique_dts = dt_vals.unique().sort_values()
-        cutoff = unique_dts[int(len(unique_dts) * 0.7)]
-        train_mask = dt_vals < cutoff
-        test_mask = dt_vals >= cutoff
+    purge_td = horizon + 1
+    if len(pre_dts) <= purge_td + 60 or len(test_dts) < 60:
+        cutoff_idx = int(len(unique_dts) * 0.7)
+        train_cutoff_idx = max(1, cutoff_idx - purge_td)
+        train_mask = dt_vals <= unique_dts[train_cutoff_idx - 1]
+        test_mask = dt_vals >= unique_dts[cutoff_idx]
+    else:
+        train_end_dt = pre_dts[-(purge_td + 1)]
+        train_mask = dt_vals <= train_end_dt
+        test_mask = dt_vals >= split_ts
 
     X_train, y_train = X.loc[train_mask], y.loc[train_mask]
     X_test, y_test = X.loc[test_mask], y.loc[test_mask]
@@ -243,14 +273,23 @@ def _compute_lgb_permutation_importance(
     base_pred = pd.Series(model.predict(X_test), index=X_test.index)
     base_ic = float(_fast_cross_sectional_rank_ic(base_pred.to_frame("pred"), y_test)["pred"].mean())
 
+    # Pre-compute contiguous date slices (X_test is sorted by datetime) for fast within-day permutation
+    test_dt_codes = X_test.index.get_level_values("datetime").to_numpy()
+    _, group_starts = np.unique(test_dt_codes, return_index=True)
+    group_slices = [
+        slice(int(group_starts[i]), int(group_starts[i + 1]) if i + 1 < len(group_starts) else len(test_dt_codes))
+        for i in range(len(group_starts))
+    ]
+
     rng = np.random.default_rng(seed)
     X_perm = X_test.copy()
     perm_drops: dict[str, float] = {}
 
     for col in X_test.columns:
-        orig_col = X_perm[col].values.copy()
+        orig_col = X_perm[col].to_numpy().copy()
         shuffled = orig_col.copy()
-        rng.shuffle(shuffled)
+        for sl in group_slices:
+            rng.shuffle(shuffled[sl])
         X_perm[col] = shuffled
         perm_pred = pd.Series(model.predict(X_perm), index=X_test.index)
         perm_ic = float(_fast_cross_sectional_rank_ic(perm_pred.to_frame("pred"), y_test)["pred"].mean())
@@ -271,22 +310,29 @@ def evaluate_alpha158(
     t0 = time.time()
     qlib.init(provider_uri=str(data_dir), region=REG_CN)
 
+    cal_full = D.calendar(start_time=start_date, end_time=None)
     cal = D.calendar(start_time=start_date, end_time=end_date)
     if len(cal) == 0:
         raise RuntimeError(f"No trading calendar found for {start_date} ~ {end_date}")
     actual_start = str(pd.Timestamp(cal[0]).date())
     actual_end = str(pd.Timestamp(cal[-1]).date())
 
+    # Extend fetch window by horizon + 2 trading days so Ref($close, -(horizon+1)) isn't truncated at actual_end
+    end_idx = int(np.searchsorted(cal_full, cal[-1]))
+    fetch_end_idx = min(end_idx + horizon + 2, len(cal_full) - 1)
+    fetch_end = str(pd.Timestamp(cal_full[fetch_end_idx]).date())
+
     print(f"[evaluate_factors] Loading Alpha158 for {instruments} ({actual_start} ~ {actual_end}), horizon={horizon}d...", flush=True)
     fields, names = Alpha158DL.get_feature_config()
     label_expr = f"Ref($close, -{horizon + 1}) / Ref($close, -1) - 1"
 
     inst_list = D.instruments(instruments)
-    raw_df = D.features(inst_list, fields + [label_expr], start_time=actual_start, end_time=actual_end)
+    raw_df = D.features(inst_list, fields + [label_expr], start_time=actual_start, end_time=fetch_end)
     # D.features returns MultiIndex (instrument, datetime); swap to (datetime, instrument)
     raw_df = raw_df.swaplevel().sort_index()
     raw_df.index.names = ["datetime", "instrument"]
     raw_df.columns = list(names) + ["__label__"]
+    raw_df = raw_df.loc[raw_df.index.get_level_values("datetime") <= pd.Timestamp(actual_end)]
 
     label_s = raw_df["__label__"]
     factor_df = raw_df[list(names)]
@@ -310,7 +356,7 @@ def evaluate_alpha158(
     clusters, cluster_info = _build_redundancy_clusters(factor_df, icir_map, threshold=corr_threshold)
 
     print("[evaluate_factors] Computing LightGBM OOS permutation importance...", flush=True)
-    perm_drops, lgb_oos_ic = _compute_lgb_permutation_importance(factor_df, label_s)
+    perm_drops, lgb_oos_ic = _compute_lgb_permutation_importance(factor_df, label_s, horizon=horizon)
 
     ann_scale = 252.0 / float(horizon)
     recent_years = [y for y in ic_years if y >= max(ic_years) - 1]
