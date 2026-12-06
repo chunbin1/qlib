@@ -383,12 +383,26 @@ def assert_stitched_predictions(
 def load_feature_list_json(
     path: Path,
     folds: tuple[RollingFold, ...],
+    cal_map: dict[pd.Timestamp, int],
     allow_unsafe: bool = False,
 ) -> tuple[list[str], dict[str, Any] | None]:
-    """Load feature names and validate anti-leakage / horizon alignment against rolling folds."""
+    """Load feature names and enforce fail-closed anti-leakage / horizon alignment."""
     raw = json.loads(path.read_text(encoding="utf-8"))
+    if allow_unsafe:
+        print(
+            f"[WARNING] --allow-unsafe-feature-eval is enabled for {path}. "
+            "Results may suffer from feature selection bias or horizon mismatch!",
+            flush=True,
+        )
+
     if isinstance(raw, list):
+        if not allow_unsafe:
+            raise ValueError(
+                f"Plain factor list {path} lacks evaluation metadata (horizon/end_date). "
+                "Pass a factor_eval_1d.json report or --allow-unsafe-feature-eval for exploratory runs."
+            )
         return [str(x) for x in raw], None
+
     if isinstance(raw, dict) and isinstance(raw.get("factors"), list):
         meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
         horizon = meta.get("horizon")
@@ -396,15 +410,29 @@ def load_feature_list_json(
         earliest_test_start = min(pd.Timestamp(f.test_start) for f in folds)
 
         if not allow_unsafe:
-            if horizon is not None and int(horizon) != 1:
+            if horizon is None or end_date is None:
+                raise ValueError(
+                    f"Feature report {path} is missing required meta.horizon or meta.end_date (fail-closed). "
+                    "Pass --allow-unsafe-feature-eval to override."
+                )
+            if int(horizon) != 1:
                 raise ValueError(
                     f"Feature report {path} uses horizon={horizon}d, which mismatches LightGBM 1d label. "
                     "Pass a 1d report or --allow-unsafe-feature-eval to override."
                 )
-            if end_date is not None and pd.Timestamp(end_date) >= earliest_test_start:
+            end_ts = pd.Timestamp(end_date)
+            # Enforce purge gap of MIN_PURGE_TRADING_DAYS (1d label Ref($close,-2)/Ref($close,-1)-1 uses T+1, T+2)
+            cal_dates = sorted(cal_map.keys())
+            end_candidates = [d for d in cal_dates if d <= end_ts]
+            test_candidates = [d for d in cal_dates if d >= earliest_test_start]
+            if not end_candidates or not test_candidates:
+                raise ValueError(f"Cannot align end_date={end_date} or test_start={earliest_test_start.date()} to calendar.")
+            td_gap = cal_map[test_candidates[0]] - cal_map[end_candidates[-1]]
+            if td_gap < MIN_PURGE_TRADING_DAYS:
                 raise ValueError(
-                    f"Feature report {path} end_date={end_date} overlaps rolling test_start={earliest_test_start.date()}. "
-                    "Generate report strictly before test_start or pass --allow-unsafe-feature-eval for exploratory runs."
+                    f"Feature report {path} end_date={end_date} leaves only {td_gap} trading days before "
+                    f"test_start={earliest_test_start.date()} (requires >= {MIN_PURGE_TRADING_DAYS} for 1d label purge). "
+                    "Pass --allow-unsafe-feature-eval for exploratory runs."
                 )
 
         keep = [
@@ -847,7 +875,18 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
     # Load static baseline predictions & labels, restricted to exact same OOS range [2023-01-01, 2026-11-26]
     stat_tr_df = load_pred_df(STATIC_TRANSFORMER_PRED).loc[OOS_START:OOS_END]
     stat_lgb_df = load_pred_df(STATIC_LIGHTGBM_PRED).loc[OOS_START:OOS_END]
-    lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:OOS_END].dropna()
+    if STATIC_LABEL_PKL.is_file():
+        lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:OOS_END].dropna()
+    else:
+        lbl_df = D.features(
+            D.instruments("csi300"),
+            ["Ref($close, -2)/Ref($close, -1) - 1"],
+            start_time=OOS_START,
+            end_time=OOS_END,
+        )
+        lbl_s = lbl_df.swaplevel().sort_index().squeeze()
+        lbl_s.index.names = ["datetime", "instrument"]
+        lbl_s = lbl_s.dropna()
     lbl_s.index.names = ["datetime", "instrument"]
 
     # Assert exact index alignment across all 4 prediction series
@@ -1125,9 +1164,11 @@ def main() -> None:
         feat_list: list[str] | None = None
         feat_meta: dict[str, Any] | None = None
         if args.lgb_features_json:
+            _, cal_map = get_trading_calendar()
             feat_list, feat_meta = load_feature_list_json(
                 args.lgb_features_json.expanduser(),
                 folds=folds,
+                cal_map=cal_map,
                 allow_unsafe=args.allow_unsafe_feature_eval,
             )
             print(f"[train-lgb] Filtering Alpha158 to {len(feat_list)} features: {feat_list}", flush=True)
