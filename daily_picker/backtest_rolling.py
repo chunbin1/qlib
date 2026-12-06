@@ -883,10 +883,20 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
             "computing 1d label from current qlib provider...",
             flush=True,
         )
-        cal_full = D.calendar(start_time=OOS_START, end_time=None)
+        cal_full = pd.DatetimeIndex(D.calendar(start_time=OOS_START, end_time=None))
         oos_ts = pd.Timestamp(OOS_END)
         after_oos = cal_full[cal_full > oos_ts]
-        fetch_end = str(pd.Timestamp(after_oos[min(MIN_PURGE_TRADING_DAYS - 1, len(after_oos) - 1)]).date()) if len(after_oos) > 0 else OOS_END
+        if len(after_oos) < 2:
+            print(
+                f"[WARNING] Only {len(after_oos)} trading day(s) available after OOS_END={OOS_END}; "
+                "tail 1-2 days of fallback label may be NaN.",
+                flush=True,
+            )
+        fetch_end = (
+            str(after_oos[min(MIN_PURGE_TRADING_DAYS - 1, len(after_oos) - 1)].date())
+            if len(after_oos) > 0
+            else OOS_END
+        )
         lbl_df = D.features(
             D.instruments("csi300"),
             ["Ref($close, -2)/Ref($close, -1) - 1"],
