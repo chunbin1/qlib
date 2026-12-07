@@ -24,10 +24,13 @@ m04 = _load_mod("hk_m04", "04_train_and_backtest.py")
 
 
 def test_non_dec31_annual_report_lag_is_95_days() -> None:
-    # HK March-31 annual report (code 001) MUST get +95 days, NOT +65 days!
+    # HK March-31 annual report (code 001 or unpadded '1'/1) MUST get +95 days, NOT +65 days!
     assert m02.compute_report_lag_days("001", "2026年年报") == 95
+    assert m02.compute_report_lag_days("1", "") == 95
+    assert m02.compute_report_lag_days(1, None) == 95
     assert m02.compute_report_lag_days(None, "2026年年报") == 95
     assert m02.compute_report_lag_days("002", "2026年中报") == 65
+    assert m02.compute_report_lag_days("2", "") == 65
     assert m02.compute_report_lag_days("003", "2026年一季报") == 65
     assert m02.compute_report_lag_days("999", "") == 95
 
@@ -64,13 +67,15 @@ def test_pit_shortable_sfc_and_suspended_early_exit() -> None:
     # Becomes shortable on day 15
     short_trans = {"09999": [(dates[15], 1)]}
 
-    # Valid SFC week disclosed on day 10 (+7d lag already applied in avail_date); missing after day 25
+    # Valid SFC week W1 disclosed on day 10 (stock reported 500k shares),
+    # Valid SFC week W2 disclosed on day 15 (stock dropped below threshold -> NO row in W2 CSV!),
+    # After day 25 (stale > 14 calendar days) -> missing SFC week -> NaN!
     sfc_groups = {
         "09999": pd.DataFrame([{"avail_date": dates[10], "short_shares": 500_000.0, "short_hkd": 5_000_000.0}])
     }
     valid_sfc_avail = pd.DataFrame({
-        "date_dt": pd.to_datetime([dates[10]]),
-        "sfc_avail_dt": pd.to_datetime([dates[10]]),
+        "date_dt": pd.to_datetime([dates[10], dates[15]]),
+        "sfc_avail_dt": pd.to_datetime([dates[10], dates[15]]),
     })
 
     meta = {"listing_date": dates[0], "industry": "食物饮品", "is_consumer": 1, "is_food18": 0}
@@ -84,9 +89,17 @@ def test_pit_shortable_sfc_and_suspended_early_exit() -> None:
     assert panel.loc[15, "is_shortable"] == 1.0
     assert panel.loc[15, "days_since_shortable"] == 0.0
 
-    # 2. Before SFC disclosure (day 9): sfc_short_shares is NaN (missing week, NOT 0!)
+    # 2. SFC valid-week zero-reset & missing-week NaN check:
+    # - Before W1 disclosure (day 9): missing week -> NaN
     assert np.isnan(panel.loc[9, "sfc_short_shares"])
+    # - On W1 (day 10..14): reported 500k shares
     assert panel.loc[10, "sfc_short_shares"] == 500_000.0
+    assert panel.loc[14, "sfc_short_shares"] == 500_000.0
+    # - On W2 (day 15): valid SFC week with NO row for this stock -> MUST reset to 0.0, NOT stale 500k!
+    assert panel.loc[15, "sfc_short_shares"] == 0.0
+    assert panel.loc[15, "sfc_short_hkd"] == 0.0
+    # - Well after W2 (>14 calendar days later, day 35): stale/missing SFC week -> NaN!
+    assert np.isnan(panel.loc[35, "sfc_short_shares"])
 
     # 3. Future annual report (eff 2025-07-04) must NOT appear in Q1 2025
     assert (panel["rev_yoy"] == 10.0).all()

@@ -163,31 +163,32 @@ def fetch_hkex_short_lists(as_of: str):
     return date_to_codes
 
 
-def fetch_sfc_short_positions(target_codes, as_of: str):
+def fetch_sfc_short_positions(target_codes, as_of: str, force_full: bool = False):
     """
     Incrementally fetch SFC Weekly Aggregated Reportable Short Positions up to as_of.
+    Pass force_full=True when expanding the universe or backfilling missed weeks.
     Records all successfully fetched report dates in sfc_valid_weeks.json so downstream
     can distinguish 'missing SFC week' (NaN) from 'reported zero / below threshold' (0).
     """
-    print(f"[3/3] Fetching SFC Weekly Short Positions (incremental up to {as_of})...")
+    print(f"[3/3] Fetching SFC Weekly Short Positions ({'FULL' if force_full else 'incremental'} up to {as_of})...")
     sfc_path = os.path.join(DATA_DIR, "sfc_short_weekly.parquet")
     weeks_path = os.path.join(DATA_DIR, "sfc_valid_weeks.json")
 
-    cached_df = pd.read_parquet(sfc_path) if os.path.exists(sfc_path) else pd.DataFrame(
-        columns=["report_date", "code", "short_shares", "short_hkd"]
-    )
-    if len(cached_df) > 0:
-        cached_df["code"] = cached_df["code"].astype(str).str.zfill(5)
+    if force_full or not os.path.exists(sfc_path):
+        cached_df = pd.DataFrame(columns=["report_date", "code", "short_shares", "short_hkd"])
+        cached_weeks = set()
+    else:
+        cached_df = pd.read_parquet(sfc_path)
+        if len(cached_df) > 0:
+            cached_df["code"] = cached_df["code"].astype(str).str.zfill(5)
+        if os.path.exists(weeks_path):
+            with open(weeks_path) as f:
+                cached_weeks = set(json.load(f))
+        elif len(cached_df) > 0:
+            cached_weeks = set(cached_df["report_date"].unique().tolist())
+        else:
+            cached_weeks = set()
 
-    cached_weeks = set()
-    if os.path.exists(weeks_path):
-        with open(weeks_path) as f:
-            cached_weeks = set(json.load(f))
-    elif len(cached_df) > 0:
-        cached_weeks = set(cached_df["report_date"].unique().tolist())
-
-    # Check if new stocks were added to universe vs cached SFC codes -> if incremental only,
-    # fetch Fridays not yet in cached_weeks; if universe expanded significantly, fetch missing weeks or all.
     end_d = datetime.date.fromisoformat(as_of)
     fridays = []
     d = datetime.date(2018, 1, 5)
@@ -195,12 +196,9 @@ def fetch_sfc_short_positions(target_codes, as_of: str):
         fridays.append(d)
         d += datetime.timedelta(days=7)
 
-    # Only fetch Fridays after latest cached week (or missing weeks) unless force_full
     latest_cached = max(cached_weeks) if cached_weeks else "2017-12-31"
-    # If cached_df only covered previous smaller universe, fetch only new Fridays;
-    # for stocks newly added to universe that were never shortable, SFC rows are empty anyway.
-    pending = [dt for dt in fridays if dt.isoformat() > latest_cached]
-    print(f"    Cached SFC weeks={len(cached_weeks)} (latest={latest_cached}), pending new Fridays={len(pending)}")
+    pending = fridays if force_full else [dt for dt in fridays if dt.isoformat() > latest_cached]
+    print(f"    Cached SFC weeks={len(cached_weeks)} (latest={latest_cached}), pending Fridays={len(pending)}")
 
     target_set = set(target_codes)
     failed_weeks = []
@@ -256,6 +254,7 @@ def fetch_sfc_short_positions(target_codes, as_of: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    parser.add_argument("--force-sfc", action="store_true", help="Force full SFC weekly re-fetch (use after universe expansion)")
     args = parser.parse_args()
     as_of = args.as_of
 
@@ -284,7 +283,7 @@ def main():
     with open(os.path.join(DATA_DIR, "hkex_short_lists.json"), "w") as f:
         json.dump(hkex_map, f)
 
-    fetch_sfc_short_positions(ipo_df["code"].tolist(), as_of)
+    fetch_sfc_short_positions(ipo_df["code"].tolist(), as_of, force_full=args.force_sfc)
     print("Step 1 completed cleanly.")
 
 

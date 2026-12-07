@@ -46,12 +46,14 @@ def add_months(dt_str: str, months: int = 6) -> datetime.date:
     return datetime.date(y, m, min(d.day, days_in_m))
 
 
-def compute_report_lag_days(date_type_code: str | None, report_type: str | None) -> int:
+def compute_report_lag_days(date_type_code: str | int | None, report_type: str | None) -> int:
     """
     Determine conservative HKEX Point-in-Time disclosure lag in calendar days
-    from Eastmoney DATE_TYPE_CODE / REPORT_TYPE (handles non-Dec-31 fiscal years).
+    from Eastmoney DATE_TYPE_CODE / REPORT_TYPE (handles non-Dec-31 fiscal years
+    and both zero-padded '001' and unpadded '1'/1 codes).
     """
-    code = str(date_type_code or "").strip()
+    raw_code = str(date_type_code if date_type_code is not None else "").strip()
+    code = raw_code.zfill(3) if raw_code.isdigit() else raw_code
     rtype = str(report_type or "").strip()
     if code == "001" or "年报" in rtype:
         return 95  # HKEX Main Board annual results deadline: 3 months
@@ -220,23 +222,33 @@ def build_stock_panel(
         df["is_shortable"] = 0.0
         df["days_since_shortable"] = -1.0
 
-    # Point-in-Time SFC weekly short positions (+7d lagged) distinguishing missing weeks (NaN) vs 0
+    # Point-in-Time SFC weekly short positions (+7d lagged):
+    # - Missing / stale SFC week (>14d old) -> NaN
+    # - Valid fresh SFC week where stock has a matching disclosure row (stock_sfc_dt == sfc_avail_dt) -> reported value
+    # - Valid fresh SFC week where stock has NO row (below reporting threshold) -> 0.0 (never carry over stale prior week!)
     if len(valid_sfc_avail_dates) > 0:
         df = pd.merge_asof(df.sort_values("date_dt"), valid_sfc_avail_dates.sort_values("date_dt"),
                            on="date_dt", direction="backward")
         sfc_week_age = (df["date_dt"] - df["sfc_avail_dt"]).dt.days
         sfc_fresh = sfc_week_age.notna() & (sfc_week_age <= 14)
     else:
+        df["sfc_avail_dt"] = pd.NaT
         sfc_fresh = pd.Series(False, index=df.index)
 
     if code5 in sfc_groups:
         sg = sfc_groups[code5][["avail_date", "short_shares", "short_hkd"]].copy()
         sg["date_dt"] = pd.to_datetime(sg["avail_date"])
-        df = pd.merge_asof(df.sort_values("date_dt"), sg[["date_dt", "short_shares", "short_hkd"]].sort_values("date_dt"),
-                           on="date_dt", direction="backward")
-        df["sfc_short_shares"] = np.where(sfc_fresh, df["short_shares"].fillna(0.0), np.nan)
-        df["sfc_short_hkd"] = np.where(sfc_fresh, df["short_hkd"].fillna(0.0), np.nan)
-        df = df.drop(columns=["short_shares", "short_hkd"])
+        sg["stock_sfc_dt"] = sg["date_dt"]
+        df = pd.merge_asof(
+            df.sort_values("date_dt"),
+            sg[["date_dt", "stock_sfc_dt", "short_shares", "short_hkd"]].sort_values("date_dt"),
+            on="date_dt",
+            direction="backward",
+        )
+        matched_this_week = sfc_fresh & (df["stock_sfc_dt"] == df["sfc_avail_dt"])
+        df["sfc_short_shares"] = np.where(matched_this_week, df["short_shares"], np.where(sfc_fresh, 0.0, np.nan))
+        df["sfc_short_hkd"] = np.where(matched_this_week, df["short_hkd"], np.where(sfc_fresh, 0.0, np.nan))
+        df = df.drop(columns=["stock_sfc_dt", "short_shares", "short_hkd"])
     else:
         df["sfc_short_shares"] = np.where(sfc_fresh, 0.0, np.nan)
         df["sfc_short_hkd"] = np.where(sfc_fresh, 0.0, np.nan)
