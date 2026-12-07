@@ -1,0 +1,151 @@
+"""Regression tests for Point-in-Time invariants and survivorship-safe backtesting in hk_ipo_short."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import numpy as np
+import pandas as pd
+
+HK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HK_DIR)
+
+
+def _load_mod(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HK_DIR, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+m02 = _load_mod("hk_m02", "02_fetch_market_and_fin.py")
+m04 = _load_mod("hk_m04", "04_train_and_backtest.py")
+
+
+def test_non_dec31_annual_report_lag_is_95_days() -> None:
+    # HK March-31 annual report (code 001 or unpadded '1'/1) MUST get +95 days, NOT +65 days!
+    assert m02.compute_report_lag_days("001", "2026年年报") == 95
+    assert m02.compute_report_lag_days("1", "") == 95
+    assert m02.compute_report_lag_days(1, None) == 95
+    assert m02.compute_report_lag_days(None, "2026年年报") == 95
+    assert m02.compute_report_lag_days("002", "2026年中报") == 65
+    assert m02.compute_report_lag_days("2", "") == 65
+    assert m02.compute_report_lag_days("003", "2026年一季报") == 65
+    assert m02.compute_report_lag_days("999", "") == 95
+
+
+def test_pit_shortable_sfc_and_suspended_early_exit() -> None:
+    # Build 60-day HKEX benchmark calendar
+    dates = pd.bdate_range("2025-01-02", periods=60).strftime("%Y-%m-%d").tolist()
+    bench = pd.DataFrame({
+        "date": dates,
+        "bench_ret_20d": 0.01,
+        "bench_fwd_20d": [0.02 if i < 39 else np.nan for i in range(60)],
+    })
+
+    # Synthetic stock lists on day 0, trades for 30 days, then suspends/delists (no bars after idx 29!)
+    px = pd.DataFrame({
+        "date": dates[:30],
+        "open": [10.0] * 30,
+        "high": [10.5] * 29 + [8.0],
+        "low": [9.5] * 29 + [7.5],
+        "close": [10.0] * 20 + [10.0 - 0.2 * i for i in range(10)],  # drops to 8.2 on day 29
+        "volume": [1_000_000.0] * 30,
+        "raw_close": [10.0] * 20 + [10.0 - 0.2 * i for i in range(10)],
+        "factor": [1.0] * 30,
+    })
+
+    # Annual report for 2024-03-31 -> effective 2024-07-04 (+95d); next annual 2025-03-31 -> effective 2025-07-04 (NOT visible in Feb!)
+    fin = pd.DataFrame([
+        {"eff_date": "2024-07-04", "rev_yoy": 10.0, "ni_yoy": 15.0, "gpm": 30.0, "roe": 12.0,
+         "eps_ttm": 1.0, "bps": 5.0, "ni_yoy_accel": 2.0, "rev_yoy_accel": 1.0},
+        {"eff_date": "2025-07-04", "rev_yoy": 99.0, "ni_yoy": 99.0, "gpm": 50.0, "roe": 40.0,
+         "eps_ttm": 5.0, "bps": 10.0, "ni_yoy_accel": 84.0, "rev_yoy_accel": 89.0},
+    ])
+
+    # Becomes shortable on day 15
+    short_trans = {"09999": [(dates[15], 1)]}
+
+    # Valid SFC week W1 disclosed on day 10 (stock reported 500k shares),
+    # Valid SFC week W2 disclosed on day 15 (stock dropped below threshold -> NO row in W2 CSV!),
+    # After day 25 (stale > 14 calendar days) -> missing SFC week -> NaN!
+    sfc_groups = {
+        "09999": pd.DataFrame([{"avail_date": dates[10], "short_shares": 500_000.0, "short_hkd": 5_000_000.0}])
+    }
+    valid_sfc_avail = pd.DataFrame({
+        "date_dt": pd.to_datetime([dates[10], dates[15]]),
+        "sfc_avail_dt": pd.to_datetime([dates[10], dates[15]]),
+    })
+
+    meta = {"listing_date": dates[0], "industry": "食物饮品", "is_consumer": 1, "is_food18": 0}
+    panel = m02.build_stock_panel("09999", meta, px, fin, bench, short_trans, sfc_groups, valid_sfc_avail)
+    assert panel is not None
+    assert len(panel) == 60
+
+    # 1. Before day 15: is_shortable == 0 and days_since_shortable == -1 (no future leak)
+    assert panel.loc[14, "is_shortable"] == 0.0
+    assert panel.loc[14, "days_since_shortable"] == -1.0
+    assert panel.loc[15, "is_shortable"] == 1.0
+    assert panel.loc[15, "days_since_shortable"] == 0.0
+
+    # 2. SFC valid-week zero-reset & missing-week NaN check:
+    # - Before W1 disclosure (day 9): missing week -> NaN
+    assert np.isnan(panel.loc[9, "sfc_short_shares"])
+    # - On W1 (day 10..14): reported 500k shares
+    assert panel.loc[10, "sfc_short_shares"] == 500_000.0
+    assert panel.loc[14, "sfc_short_shares"] == 500_000.0
+    # - On W2 (day 15): valid SFC week with NO row for this stock -> MUST reset to 0.0, NOT stale 500k!
+    assert panel.loc[15, "sfc_short_shares"] == 0.0
+    assert panel.loc[15, "sfc_short_hkd"] == 0.0
+    # - Well after W2 (>14 calendar days later, day 35): stale/missing SFC week -> NaN!
+    assert np.isnan(panel.loc[35, "sfc_short_shares"])
+
+    # 3. Future annual report (eff 2025-07-04) must NOT appear in Q1 2025
+    assert (panel["rev_yoy"] == 10.0).all()
+
+    # 4. Survivorship-safe early exit: on decision day 15, entry is day 16 (close=10.0),
+    # stock suspends after day 29 (last close=8.2) before day 36 exit -> fwd_ret_20d MUST be (8.2/10.0 - 1) = -0.18, NOT NaN!
+    assert abs(panel.loc[15, "fwd_ret_20d"] - (8.2 / 10.0 - 1.0)) < 1e-6
+    assert panel.loc[15, "early_exit_20d"] == 1.0
+
+    # 5. Incomplete end-of-sample window (days 40..59 where bench_fwd_20d is NaN):
+    # BOTH fwd_ret_20d and squeeze_label_15pct MUST be NaN (no partial 5-19 day squeeze labels!)
+    assert panel.loc[45, "fwd_ret_20d"] != panel.loc[45, "fwd_ret_20d"]  # NaN
+    assert panel.loc[45, "squeeze_label_15pct"] != panel.loc[45, "squeeze_label_15pct"]  # NaN
+
+
+def test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection() -> None:
+    # Construct 1 rebalance date with 10 liquid stocks; the #1 highest-scoring stock is suspended on t+1 (fwd_ret_20d=NaN)
+    # and the #1 lowest-scoring shortable stock has an early exit (-0.50).
+    dt = pd.Timestamp("2024-03-01")
+    rows = []
+    for i in range(10):
+        rows.append({
+            "date": dt,
+            "symbol": f"HK000{i:02d}",
+            "liquid": True,
+            "is_shortable": 1.0,
+            "score": float(i),
+            "bench_fwd_20d": 0.01,
+            # Highest score stock (i=9) has NaN fwd_ret_20d (suspended on t+1) -> must NOT be dropped before picking!
+            "fwd_ret_20d": np.nan if i == 9 else (-0.50 if i == 0 else 0.02),
+            "early_exit_20d": 1.0 if i == 0 else 0.0,
+            "fwd_max_squeeze_20d": 0.05,
+            "prob_squeeze": 0.1,
+        })
+    df = pd.DataFrame(rows)
+    bt = m04.run_rebalance_backtest(df, "score", top_k=3, use_squeeze_guard=False)
+    assert len(bt) == 1
+    # Top-3 longs are i=9 (unexecuted -> 0.0), i=8 (+0.02), i=7 (+0.02) -> gross mean = 0.04 / 3
+    assert abs(bt.loc[0, "long_gross"] - (0.04 / 3.0)) < 1e-6
+    # Bottom-3 shorts are i=0 (-0.50 -> +0.50 short gain), i=1 (-0.02), i=2 (-0.02) -> gross mean = 0.46 / 3
+    assert abs(bt.loc[0, "short_gross"] - (0.46 / 3.0)) < 1e-6
+    assert bt.loc[0, "n_early_exit"] == 1
+
+
+if __name__ == "__main__":
+    test_non_dec31_annual_report_lag_is_95_days()
+    test_pit_shortable_sfc_and_suspended_early_exit()
+    test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection()
+    print("ALL 3 PIT REGRESSION TESTS PASSED!")
