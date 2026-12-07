@@ -26,6 +26,7 @@ import os
 import pickle
 import subprocess
 import sys
+import time
 import urllib.request
 import warnings
 from pathlib import Path
@@ -60,19 +61,80 @@ def qlib_to_tx_code(qcode: str) -> str:
     return qcode.lower()
 
 
-def fetch_baostock_bars(code: str, start_date: str, end_date: str, adjustflag: str = "1") -> pd.DataFrame:
+def baostock_login_with_retry(
+    max_attempts: int = 4,
+    base_delay: float = 2.0,
+    sleep_fn=None,
+) -> None:
+    """Log into BaoStock with exponential backoff on transient socket/login errors."""
+    sleeper = sleep_fn or time.sleep
+    last_err = ""
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            lg = bs.login()
+            if lg.error_code == "0":
+                return
+            last_err = str(lg.error_msg or f"error_code={lg.error_code}")
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        try:
+            bs.logout()
+        except Exception:
+            pass
+        if attempt < max_attempts:
+            delay = base_delay * (2 ** (attempt - 1))
+            print(
+                f"[警告] BaoStock 登录失败（第 {attempt}/{max_attempts} 次：{last_err}），{delay:.0f}s 后重试...",
+                file=sys.stderr,
+            )
+            sleeper(delay)
+    raise RuntimeError(f"BaoStock login failed after {max_attempts} attempts: {last_err}")
+
+
+def _load_local_active_constituents(qlib_dir: Path) -> list[str]:
+    """Read currently active CSI300 constituents from local instruments/csi300.txt."""
+    inst_file = qlib_dir / "instruments" / "csi300.txt"
+    if not inst_file.exists():
+        return []
+    intervals: list[tuple[str, str]] = []
+    for line in inst_file.read_text(encoding="utf-8").strip().splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) == 3:
+            intervals.append((parts[0], parts[2]))
+    if not intervals:
+        return []
+    max_end = max(end_dt for _, end_dt in intervals)
+    return sorted({code for code, end_dt in intervals if end_dt >= max_end})
+
+
+def fetch_baostock_bars(
+    code: str,
+    start_date: str,
+    end_date: str,
+    adjustflag: str = "1",
+    max_attempts: int = 3,
+) -> pd.DataFrame:
     fields = "date,open,high,low,close,volume,amount"
-    rs = bs.query_history_k_data_plus(
-        code,
-        fields,
-        start_date=start_date,
-        end_date=end_date,
-        frequency="d",
-        adjustflag=adjustflag,
-    )
-    rows = []
-    while rs.error_code == "0" and rs.next():
-        rows.append(rs.get_row_data())
+    rows: list[list[str]] = []
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            rs = bs.query_history_k_data_plus(
+                code,
+                fields,
+                start_date=start_date,
+                end_date=end_date,
+                frequency="d",
+                adjustflag=adjustflag,
+            )
+            if rs.error_code == "0":
+                rows = []
+                while rs.next():
+                    rows.append(rs.get_row_data())
+                break
+        except Exception:
+            pass
+        if attempt < max_attempts:
+            time.sleep(0.5 * attempt)
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows, columns=fields.split(","))
@@ -173,93 +235,115 @@ def update_csi300_data(
     if names_path.exists():
         stock_names = json.loads(names_path.read_text(encoding="utf-8"))
 
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"BaoStock login failed: {lg.error_msg}")
-
     current_qcodes: list[str] = []
     bs_latest_index_date = ""
     full_refetch_count = 0
     inc_updated_count = 0
+    baostock_available = True
+    baostock_error = ""
 
     try:
-        rs = bs.query_hs300_stocks()
-        while rs.error_code == "0" and rs.next():
-            row = rs.get_row_data()
-            qcode = bs_code_to_qlib(row[1])
-            current_qcodes.append(qcode)
-            stock_names[qcode] = row[2]
+        baostock_login_with_retry()
+        try:
+            rs = bs.query_hs300_stocks()
+            while rs.error_code == "0" and rs.next():
+                row = rs.get_row_data()
+                qcode = bs_code_to_qlib(row[1])
+                current_qcodes.append(qcode)
+                stock_names[qcode] = row[2]
 
-        if not current_qcodes:
-            raise RuntimeError("Failed to fetch current CSI300 constituent list from BaoStock")
+            if not current_qcodes:
+                raise RuntimeError("Failed to fetch current CSI300 constituent list from BaoStock")
 
-        probe_start = (dt.date.fromisoformat(target_date) - dt.timedelta(days=14)).isoformat()
-        idx_df = fetch_baostock_bars("sh.000300", probe_start, target_date, adjustflag="3")
-        if not idx_df.empty:
-            bs_latest_index_date = str(idx_df["date"].iloc[-1])
+            probe_start = (dt.date.fromisoformat(target_date) - dt.timedelta(days=14)).isoformat()
+            idx_df = fetch_baostock_bars("sh.000300", probe_start, target_date, adjustflag="3")
+            if not idx_df.empty:
+                bs_latest_index_date = str(idx_df["date"].iloc[-1])
 
-        codes_to_update = ["SH000300"] + sorted(set(current_qcodes))
-        for qcode in tqdm(codes_to_update, desc="BaoStock 增量更新"):
-            bcode = qlib_to_bs_code(qcode)
-            adj = "3" if qcode == "SH000300" else "1"
-            out_csv = csv_dir / f"{qcode}.csv"
+            codes_to_update = ["SH000300"] + sorted(set(current_qcodes))
+            for qcode in tqdm(codes_to_update, desc="BaoStock 增量更新"):
+                bcode = qlib_to_bs_code(qcode)
+                adj = "3" if qcode == "SH000300" else "1"
+                out_csv = csv_dir / f"{qcode}.csv"
 
-            if not out_csv.exists() or out_csv.stat().st_size <= 100:
-                df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
-                if not df_full.empty:
-                    df_full.to_csv(out_csv, index=False)
-                    full_refetch_count += 1
-                continue
+                if not out_csv.exists() or out_csv.stat().st_size <= 100:
+                    df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
+                    if not df_full.empty:
+                        df_full.to_csv(out_csv, index=False)
+                        full_refetch_count += 1
+                    continue
 
-            existing = pd.read_csv(out_csv)
-            if existing.empty:
-                df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
-                if not df_full.empty:
-                    df_full.to_csv(out_csv, index=False)
-                    full_refetch_count += 1
-                continue
+                existing = pd.read_csv(out_csv)
+                if existing.empty:
+                    df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
+                    if not df_full.empty:
+                        df_full.to_csv(out_csv, index=False)
+                        full_refetch_count += 1
+                    continue
 
-            official_existing = existing[~existing["date"].isin(patched_set)].copy()
-            if official_existing.empty:
-                df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
-                if not df_full.empty:
-                    df_full.to_csv(out_csv, index=False)
-                    full_refetch_count += 1
-                continue
+                official_existing = existing[~existing["date"].isin(patched_set)].copy()
+                if official_existing.empty:
+                    df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
+                    if not df_full.empty:
+                        df_full.to_csv(out_csv, index=False)
+                        full_refetch_count += 1
+                    continue
 
-            last_official_date = str(official_existing["date"].iloc[-1])
-            if bs_latest_index_date and last_official_date >= bs_latest_index_date and len(official_existing) == len(existing):
-                continue
+                last_official_date = str(official_existing["date"].iloc[-1])
+                if bs_latest_index_date and last_official_date >= bs_latest_index_date and len(official_existing) == len(existing):
+                    continue
 
-            new_df = fetch_baostock_bars(bcode, last_official_date, target_date, adjustflag=adj)
-            if new_df.empty:
-                continue
+                new_df = fetch_baostock_bars(bcode, last_official_date, target_date, adjustflag=adj)
+                if new_df.empty:
+                    continue
 
-            overlap = new_df[new_df["date"] == last_official_date]
-            need_full = False
-            if not overlap.empty:
-                old_close = float(official_existing["close"].iloc[-1])
-                new_close = float(overlap["close"].iloc[0])
-                if old_close > 0 and abs(new_close - old_close) / old_close > 1e-3:
-                    need_full = True
+                overlap = new_df[new_df["date"] == last_official_date]
+                need_full = False
+                if not overlap.empty:
+                    old_close = float(official_existing["close"].iloc[-1])
+                    new_close = float(overlap["close"].iloc[0])
+                    if old_close > 0 and abs(new_close - old_close) / old_close > 1e-3:
+                        need_full = True
 
-            if need_full:
-                df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
-                if not df_full.empty:
-                    df_full.to_csv(out_csv, index=False)
-                    full_refetch_count += 1
-            else:
-                merged = pd.concat([official_existing, new_df], ignore_index=True)
-                merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date")
-                merged.to_csv(out_csv, index=False)
-                inc_updated_count += 1
-    finally:
-        bs.logout()
+                if need_full:
+                    df_full = fetch_baostock_bars(bcode, start_history, target_date, adjustflag=adj)
+                    if not df_full.empty:
+                        df_full.to_csv(out_csv, index=False)
+                        full_refetch_count += 1
+                else:
+                    merged = pd.concat([official_existing, new_df], ignore_index=True)
+                    merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date")
+                    merged.to_csv(out_csv, index=False)
+                    inc_updated_count += 1
+        finally:
+            try:
+                bs.logout()
+            except Exception:
+                pass
+    except Exception as exc:
+        local_codes = _load_local_active_constituents(qlib_dir)
+        idx_csv = csv_dir / "SH000300.csv"
+        if not (allow_tencent_patch and local_codes and idx_csv.exists()):
+            raise
+        baostock_available = False
+        baostock_error = str(exc)
+        current_qcodes = local_codes
+        idx_local = pd.read_csv(idx_csv)
+        official_idx = idx_local[~idx_local["date"].isin(patched_set)]
+        if not official_idx.empty:
+            bs_latest_index_date = str(official_idx["date"].iloc[-1])
+        elif not idx_local.empty:
+            bs_latest_index_date = str(idx_local["date"].iloc[-1])
+        print(
+            f"[警告] BaoStock 不可用（{baostock_error}），回退本地沪深300成分股（{len(current_qcodes)}只）并通过腾讯行情补齐今日数据。",
+            file=sys.stderr,
+        )
 
-    remaining_patched: set[str] = set()
+    remaining_patched: set[str] = set() if baostock_available else set(patched_set)
     tencent_patched_today = False
     tencent_patched_stocks = 0
     latest_quotes: dict[str, dict] = {}
+    idx_q: dict | None = None
 
     if allow_tencent_patch:
         latest_quotes = fetch_tencent_quotes(["SH000300"] + sorted(set(current_qcodes)))
@@ -315,6 +399,17 @@ def update_csi300_data(
                 if tencent_patched_stocks > 0:
                     tencent_patched_today = True
                     remaining_patched.add(target_date)
+
+    if not baostock_available:
+        idx_local_latest = str(pd.read_csv(csv_dir / "SH000300.csv")["date"].iloc[-1])
+        if idx_q and idx_q["date"] == target_date and not tencent_patched_today and idx_local_latest < target_date:
+            raise RuntimeError(
+                f"BaoStock 不可用且腾讯行情未能补齐今日({target_date})数据：{baostock_error}"
+            )
+        if not idx_q and idx_local_latest < target_date:
+            raise RuntimeError(
+                f"BaoStock 不可用且腾讯行情获取失败：{baostock_error}"
+            )
 
     patch_meta_path.write_text(
         json.dumps({"dates": sorted(remaining_patched)}, ensure_ascii=False, indent=2),
