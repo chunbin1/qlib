@@ -57,3 +57,4 @@ node_modules/
 outputs/
 daily_picker/holdings.txt
 daily_picker/models/
+daily_picker/holdings/
