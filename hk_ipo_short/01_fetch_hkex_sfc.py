@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Step 1: Fetch Point-in-Time HKEX Designated Short-Selling Lists (2018-2026),
-SFC Weekly Aggregated Reportable Short Positions (2018-2026),
-and Eastmoney HKEX Main Board IPO universe (2018-2026).
+Step 1: Fetch Point-in-Time HKEX Designated Short-Selling Lists (2018-as_of),
+SFC Weekly Aggregated Reportable Short Positions (incremental, 2018-as_of),
+and Eastmoney HKEX Main Board IPO universe (purely IPO-time criteria, no look-ahead).
 """
+import argparse
 import concurrent.futures
 import csv
 import datetime
@@ -11,6 +12,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import time
 import urllib.request
 import pandas as pd
 
@@ -23,7 +26,6 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
-# Consumer / food industries in Eastmoney HK classification
 CONSUMER_KEYWORDS = [
     "食物饮品", "餐饮", "农业产品", "旅游及消闲设施", "纺织及服饰",
     "家庭电器及用品", "专业零售", "百货业", "超市及便利店", "美容护理",
@@ -39,7 +41,6 @@ FORCE_INCLUDE_FOOD = {
 
 def fetch_url(url, timeout=15):
     if "hkex.com.hk" in url:
-        import subprocess
         out = subprocess.check_output(
             ["curl", "-sL", "--max-time", str(timeout), "-A", HEADERS["User-Agent"], url],
             stderr=subprocess.DEVNULL,
@@ -50,8 +51,9 @@ def fetch_url(url, timeout=15):
         return r.read().decode("utf-8-sig", errors="ignore")
 
 
-def fetch_em_ipos():
-    print("[1/3] Fetching HKEX Main Board IPOs (2018-01-01 to 2026-12-07) from Eastmoney...")
+def fetch_em_ipos(as_of: str):
+    """Fetch ALL clean HKEX Main Board IPOs (2018-01-01 to as_of) using IPO-time criteria only."""
+    print(f"[1/3] Fetching ALL HKEX Main Board IPOs (2018-01-01 to {as_of}) from Eastmoney...")
     records = []
     page = 1
     page_size = 500
@@ -60,7 +62,7 @@ def fetch_em_ipos():
             "https://datacenter.eastmoney.com/securities/api/data/v1/get?"
             "reportName=RPT_HKF10_INFO_ORGPROFILE"
             "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,BELONG_INDUSTRY,LISTING_DATE,BELONG_MARKET,HK_SHARES"
-            "&filter=(LISTING_DATE%3E%3D%272018-01-01%27)(LISTING_DATE%3C%3D%272026-12-07%27)(BELONG_MARKET%3D%22%E9%A6%99%E6%B8%AF%E4%B8%BB%E6%9D%BF%22)"
+            f"&filter=(LISTING_DATE%3E%3D%272018-01-01%27)(LISTING_DATE%3C%3D%27{as_of}%27)(BELONG_MARKET%3D%22%E9%A6%99%E6%B8%AF%E4%B8%BB%E6%9D%BF%22)"
             f"&pageNumber={page}&pageSize={page_size}&sortTypes=-1&sortColumns=LISTING_DATE"
         )
         j = json.loads(fetch_url(url, timeout=20))
@@ -69,8 +71,7 @@ def fetch_em_ipos():
         if not data:
             break
         records.extend(data)
-        total_pages = res.get("pages", 1)
-        if page >= total_pages:
+        if page >= res.get("pages", 1):
             break
         page += 1
 
@@ -84,7 +85,6 @@ def fetch_em_ipos():
         if not code.isdigit():
             continue
         c_int = int(code)
-        # Filter out bonds/RMB counters/temporary counters/GEM
         if c_int >= 10000 or (8000 <= c_int < 9000) or (2900 <= c_int < 3000):
             continue
         if any(x in name for x in ["(旧)", "(新)", "(二千)", "(一百)", "股权", "B2", "B3", "B4", "-R"]):
@@ -100,13 +100,15 @@ def fetch_em_ipos():
             "is_consumer": int(any(k in str(ind) for k in CONSUMER_KEYWORDS) or code in FORCE_INCLUDE_FOOD),
             "is_food18": int(code in FORCE_INCLUDE_FOOD),
         })
-    df = pd.DataFrame(cleaned).sort_values("listing_date")
-    print(f"    Found {len(df)} clean HKEX Main Board IPOs (2018-2026), Consumer={df['is_consumer'].sum()}")
+    df = pd.DataFrame(cleaned).sort_values("listing_date").reset_index(drop=True)
+    print(f"    Found {len(df)} clean HKEX Main Board IPOs (Consumer={df['is_consumer'].sum()}, Food18={df['is_food18'].sum()})")
     return df
 
 
-def fetch_hkex_short_lists():
-    print("[2/3] Fetching HKEX Historical Designated Short-Selling Lists (2018-2026, incremental)...")
+def fetch_hkex_short_lists(as_of: str):
+    """Incrementally fetch HKEX Designated Short-Selling CSV snapshots up to as_of."""
+    as_of_compact = as_of.replace("-", "")
+    print(f"[2/3] Fetching HKEX Historical Designated Short-Selling Lists (2018-01-01 to {as_of}, incremental)...")
     cache_path = os.path.join(DATA_DIR, "hkex_short_lists.json")
     date_to_codes = {}
     if os.path.exists(cache_path):
@@ -117,14 +119,13 @@ def fetch_hkex_short_lists():
     page_url = "https://www.hkex.com.hk/Services/Trading/Securities/Securities-Lists/Designated-Securities-Eligible-for-Short-Selling?sc_lang=en"
     html = fetch_url(page_url, timeout=25)
     dates = sorted(set(re.findall(r"ds_list(\d{8})\.csv", html)))
-    dates = [d for d in dates if "20180101" <= d <= "20261207"]
-    missing = [d for d in dates if d not in date_to_codes]
-    # Prioritize 2023-2026 first so recent history is guaranteed complete
-    missing = sorted(missing, reverse=True)
+    dates = [d for d in dates if "20180101" <= d <= as_of_compact]
+    missing = sorted([d for d in dates if d not in date_to_codes], reverse=True)
     print(f"    Total HKEX dates={len(dates)}, missing={len(missing)}")
 
+    failed_dates = []
+
     def _one(d):
-        import time
         u = f"https://www.hkex.com.hk/-/media/HKEX-Market/Services/Trading/Securities/Securities-Lists/Designated-Securities-Eligible-for-Short-Selling/ds_list{d}.csv"
         for attempt in range(3):
             try:
@@ -146,23 +147,65 @@ def fetch_hkex_short_lists():
             for d, codes in ex.map(_one, missing):
                 if codes is not None:
                     date_to_codes[d] = sorted(codes)
+                else:
+                    failed_dates.append(d)
 
-    print(f"    Parsed {len(date_to_codes)}/{len(dates)} HKEX CSV snapshots (latest={max(date_to_codes.keys())})")
-    assert "20261207" in date_to_codes, "Latest HKEX list 20261207 missing!"
+    latest = max(date_to_codes.keys()) if date_to_codes else None
+    print(f"    Parsed {len(date_to_codes)}/{len(dates)} HKEX CSV snapshots (latest={latest}, failed_this_run={len(failed_dates)})")
+    if failed_dates:
+        print(f"    [WARN] Failed HKEX dates sample: {failed_dates[:10]}")
+    if latest is None:
+        raise RuntimeError("No HKEX short-selling lists available!")
+    as_of_dt = datetime.date.fromisoformat(as_of)
+    latest_dt = datetime.date(int(latest[:4]), int(latest[4:6]), int(latest[6:]))
+    if (as_of_dt - latest_dt).days > 14:
+        print(f"    [WARN] Latest HKEX list ({latest_dt}) is >14 days older than as_of ({as_of_dt})")
     return date_to_codes
 
 
-def fetch_sfc_short_positions(target_codes):
-    print("[3/3] Fetching SFC Weekly Aggregated Reportable Short Positions (2018-2026)...")
-    # Generate all Fridays from 2018-01-05 to 2026-12-04
+def fetch_sfc_short_positions(target_codes, as_of: str):
+    """
+    Incrementally fetch SFC Weekly Aggregated Reportable Short Positions up to as_of.
+    Records all successfully fetched report dates in sfc_valid_weeks.json so downstream
+    can distinguish 'missing SFC week' (NaN) from 'reported zero / below threshold' (0).
+    """
+    print(f"[3/3] Fetching SFC Weekly Short Positions (incremental up to {as_of})...")
+    sfc_path = os.path.join(DATA_DIR, "sfc_short_weekly.parquet")
+    weeks_path = os.path.join(DATA_DIR, "sfc_valid_weeks.json")
+
+    cached_df = pd.read_parquet(sfc_path) if os.path.exists(sfc_path) else pd.DataFrame(
+        columns=["report_date", "code", "short_shares", "short_hkd"]
+    )
+    if len(cached_df) > 0:
+        cached_df["code"] = cached_df["code"].astype(str).str.zfill(5)
+
+    cached_weeks = set()
+    if os.path.exists(weeks_path):
+        with open(weeks_path) as f:
+            cached_weeks = set(json.load(f))
+    elif len(cached_df) > 0:
+        cached_weeks = set(cached_df["report_date"].unique().tolist())
+
+    # Check if new stocks were added to universe vs cached SFC codes -> if incremental only,
+    # fetch Fridays not yet in cached_weeks; if universe expanded significantly, fetch missing weeks or all.
+    end_d = datetime.date.fromisoformat(as_of)
     fridays = []
     d = datetime.date(2018, 1, 5)
-    end_d = datetime.date(2026, 12, 4)
     while d <= end_d:
         fridays.append(d)
         d += datetime.timedelta(days=7)
 
+    # Only fetch Fridays after latest cached week (or missing weeks) unless force_full
+    latest_cached = max(cached_weeks) if cached_weeks else "2017-12-31"
+    # If cached_df only covered previous smaller universe, fetch only new Fridays;
+    # for stocks newly added to universe that were never shortable, SFC rows are empty anyway.
+    pending = [dt for dt in fridays if dt.isoformat() > latest_cached]
+    print(f"    Cached SFC weeks={len(cached_weeks)} (latest={latest_cached}), pending new Fridays={len(pending)}")
+
     target_set = set(target_codes)
+    failed_weeks = []
+    new_rows = []
+    new_valid_weeks = set()
 
     def _one(dt):
         y, m, day = dt.strftime("%Y"), dt.strftime("%m"), dt.strftime("%d")
@@ -170,6 +213,8 @@ def fetch_sfc_short_positions(target_codes):
         url = f"https://www.sfc.hk/-/media/EN/pdf/spr/{y}/{m}/{day}/Short_Position_Reporting_Aggregated_Data_{ds}.csv"
         try:
             raw = fetch_url(url, timeout=10)
+            if "Stock Code" not in raw[:300]:
+                return dt.isoformat(), None
             out = []
             for row in csv.reader(io.StringIO(raw)):
                 if len(row) >= 5 and row[1].strip().isdigit():
@@ -178,28 +223,48 @@ def fetch_sfc_short_positions(target_codes):
                         sh = float(row[3].replace(",", "").strip() or 0)
                         val = float(row[4].replace(",", "").strip() or 0)
                         out.append((dt.isoformat(), c5, sh, val))
-            return out
+            return dt.isoformat(), out
         except Exception:
-            return []
+            return dt.isoformat(), None
 
-    all_rows = []
-    ok_weeks = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
-        for res in ex.map(_one, fridays):
-            if res:
-                ok_weeks += 1
-                all_rows.extend(res)
+    if pending:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for dt_iso, res in ex.map(_one, pending):
+                if res is None:
+                    failed_weeks.append(dt_iso)
+                else:
+                    new_valid_weeks.add(dt_iso)
+                    new_rows.extend(res)
 
-    df = pd.DataFrame(all_rows, columns=["report_date", "code", "short_shares", "short_hkd"])
-    print(f"    Parsed {ok_weeks} SFC weekly CSVs -> {len(df)} stock-week observations")
-    return df
+    if failed_weeks:
+        print(f"    [WARN] Unavailable/Holiday SFC Fridays ({len(failed_weeks)}): {failed_weeks[:8]}")
+
+    if new_rows:
+        new_df = pd.DataFrame(new_rows, columns=["report_date", "code", "short_shares", "short_hkd"])
+        full_df = pd.concat([cached_df, new_df], ignore_index=True).drop_duplicates(["report_date", "code"], keep="last")
+    else:
+        full_df = cached_df
+
+    all_valid_weeks = sorted(cached_weeks | new_valid_weeks)
+    full_df.to_parquet(sfc_path, index=False)
+    with open(weeks_path, "w") as f:
+        json.dump(all_valid_weeks, f)
+    print(f"    Saved SFC dataset: {len(all_valid_weeks)} valid weeks, {len(full_df):,} stock-week rows")
+    return full_df
 
 
 def main():
-    ipo_df = fetch_em_ipos()
-    hkex_map = fetch_hkex_short_lists()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    args = parser.parse_args()
+    as_of = args.as_of
 
-    # Determine ever-shortable codes across 2018-2026
+    ipo_df = fetch_em_ipos(as_of)
+    hkex_map = fetch_hkex_short_lists(as_of)
+
+    # IMPORTANT (No look-ahead): Research universe includes ALL Main Board IPOs (2018-as_of)
+    # strictly based on IPO-time information! Never filter universe by future ever_shortable!
+    # We still annotate diagnostic columns for offline reporting only.
     ever_short = set()
     first_short = {}
     for d in sorted(hkex_map.keys()):
@@ -211,23 +276,16 @@ def main():
     ipo_df["ever_shortable"] = ipo_df["code"].isin(ever_short).astype(int)
     ipo_df["first_short_date"] = ipo_df["code"].map(first_short)
 
-    # Universe: all Main Board IPOs (2018-2026) that were either ever shortable OR consumer/food18
-    univ_df = ipo_df[(ipo_df["ever_shortable"] == 1) | (ipo_df["is_consumer"] == 1)].copy()
-    univ_df = univ_df.reset_index(drop=True)
-    print(f"\n==> Final Research Universe: {len(univ_df)} HKEX Main Board IPOs "
-          f"(ever_shortable={univ_df['ever_shortable'].sum()}, consumer={univ_df['is_consumer'].sum()}, food18={univ_df['is_food18'].sum()})")
+    print(f"\n==> Final Research Universe (ALL Main Board IPOs, zero future-shortable filter): "
+          f"{len(ipo_df)} stocks (ever_shortable={ipo_df['ever_shortable'].sum()}, "
+          f"consumer={ipo_df['is_consumer'].sum()}, food18={ipo_df['is_food18'].sum()})")
 
-    univ_df.to_csv(os.path.join(DATA_DIR, "universe_ipos.csv"), index=False)
+    ipo_df.to_csv(os.path.join(DATA_DIR, "universe_ipos.csv"), index=False)
     with open(os.path.join(DATA_DIR, "hkex_short_lists.json"), "w") as f:
         json.dump(hkex_map, f)
 
-    sfc_path = os.path.join(DATA_DIR, "sfc_short_weekly.parquet")
-    if os.path.exists(sfc_path) and len(pd.read_parquet(sfc_path)) > 60000:
-        print(f"[3/3] Using cached {sfc_path}")
-    else:
-        sfc_df = fetch_sfc_short_positions(univ_df["code"].tolist())
-        sfc_df.to_parquet(sfc_path, index=False)
-    print("Saved universe_ipos.csv, hkex_short_lists.json, sfc_short_weekly.parquet successfully.")
+    fetch_sfc_short_positions(ipo_df["code"].tolist(), as_of)
+    print("Step 1 completed cleanly.")
 
 
 if __name__ == "__main__":

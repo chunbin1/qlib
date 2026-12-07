@@ -5,6 +5,8 @@ Cross-Sectional IC + MSE Loss) trained via Rolling Walk-Forward (2021-2026 OOS)
 on Apple MPS / CUDA / CPU, and benchmarked head-to-head against Shallow LightGBM
 and a 50/50 Rank-Blended Ensemble (LightGBM + Transformer).
 """
+import argparse
+import datetime
 import json
 import os
 import sys
@@ -228,20 +230,26 @@ def predict_batched(model, X, device, batch_size=2048):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    args = parser.parse_args()
+
     t0 = time.time()
     device = get_device()
     print(f"Running Temporal Transformer on device: {device}")
 
-    df = bt04.load_from_qlib()
+    df = bt04.load_from_qlib(as_of=args.as_of)
     # Run exact same LightGBM + Ridge walk-forward first so predictions align 1-to-1
     print("\n[1/3] Running LightGBM + Ridge + SqueezeGuard baseline walk-forward...")
     df, _ = bt04.fit_predict_walk_forward(df)
 
-    print("\n[2/3] Building 20-day causal sequences & training Temporal Transformer (2021-2026 OOS)...")
+    print("\n[2/3] Building 20-day causal sequences & training Temporal Transformer (2021-present OOS)...")
     df, seq_tensor, has_seq = build_sequences(df)
+    df["has_seq"] = has_seq
     df["pred_tf"] = np.nan
 
-    test_years = [2021, 2022, 2023, 2024, 2025, 2026]
+    max_yr = int(df["date"].dt.year.max())
+    test_years = list(range(2021, max_yr + 1))
     for yr in test_years:
         # Strict 45-day embargo before test year; last ~5 months of train window used as val for early stopping
         val_end = pd.Timestamp(f"{yr - 1}-11-15")
@@ -325,9 +333,10 @@ def main():
 
     bt_results = []
     bt_map = {}
-    print("\n=== Realistic 20D Rebalance Backtest (2021-2026 OOS, Net of 0.50% RT + 8% Borrow Fee) ===")
+    print("\n=== Realistic 20D Rebalance Backtest (Aligned has_seq Universe, Net of 0.50% RT + 8% Borrow Fee) ===")
+    aligned_filter = lambda d: d["has_seq"]
     for label, col, k, sq in bt_configs:
-        bt = bt04.run_rebalance_backtest(df, col, top_k=k, use_squeeze_guard=sq)
+        bt = bt04.run_rebalance_backtest(df, col, top_k=k, use_squeeze_guard=sq, sub_filter=aligned_filter)
         bt_map[label] = bt
         s_ls = bt04.perf_stats(bt["ls_net"])
         s_l = bt04.perf_stats(bt["long_net"])
@@ -361,25 +370,28 @@ def main():
         }
         print(f"  {yr}: LGB={r_lgb:+6.1f}% | TF={r_tf:+6.1f}% | Ens(50/50)={r_ens:+6.1f}% | Ens+SqGuard={r_ens_sq:+6.1f}%")
 
-    # Live Transformer + Ensemble predictions on latest date (2026-12-07)
+    # Live Transformer + Ensemble predictions strictly aligned on latest_dt (dynamic embargo)
     latest_dt = df["date"].max()
-    tr_live_mask = (df["date"] <= pd.Timestamp("2026-05-01")) & df["liquid"] & has_seq & df["target_rank"].notna()
-    va_live_mask = (df["date"] >= pd.Timestamp("2026-06-15")) & (df["date"] <= pd.Timestamp("2026-11-01")) & df["liquid"] & has_seq & df["target_rank"].notna()
+    val_end = latest_dt - pd.Timedelta(days=45)
+    val_start = val_end - pd.Timedelta(days=135)
+    train_end = val_start - pd.Timedelta(days=45)
+    tr_live_mask = (df["date"] <= train_end) & df["liquid"] & has_seq & df["target_rank"].notna()
+    va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & has_seq & df["target_rank"].notna()
     tr_idx, va_idx = np.where(tr_live_mask)[0], np.where(va_live_mask)[0]
 
-    recent_mask = (df["date"] >= latest_dt - pd.Timedelta(days=4)) & has_seq
-    recent_idx = df[recent_mask].sort_values("date").groupby("symbol").tail(1).index.values
+    recent_mask = (df["date"] == latest_dt) & has_seq
+    recent_idx = np.where(recent_mask)[0]
 
     live_tf_preds = []
     for s in [42, 1024]:
         m_live, _ = train_one_fold(
             seq_tensor[tr_idx], df["target_rank"].values[tr_idx].astype(np.float32), df["date"].values[tr_idx],
             seq_tensor[va_idx], df["target_rank"].values[va_idx].astype(np.float32), df["date"].values[va_idx],
-            device=device, seed=s + 2026, epochs=18,
+            device=device, seed=s + int(latest_dt.year), epochs=16,
         )
         live_tf_preds.append(predict_batched(m_live, seq_tensor[recent_idx], device))
 
-    # Merge with live LightGBM predictions
+    # Merge with live LightGBM predictions (same single trading date latest_dt)
     live_lgb_df, _ = bt04.generate_live_signals(df)
     tf_map = dict(zip(df.loc[recent_idx, "symbol"], np.mean(live_tf_preds, axis=0)))
     live_lgb_df["live_score_tf"] = live_lgb_df["symbol"].map(tf_map)
@@ -393,7 +405,7 @@ def main():
     bt_map["Ensemble (50% LGB + 50% TF)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
     bt_map["Ensemble + SqueezeGuard (15%)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
     live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18_ensemble.csv"), index=False)
-    live_liq = live_lgb_df[live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD]
+    live_liq = live_lgb_df[(live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD) & (live_lgb_df["is_stale_quote"] == 0) & live_lgb_df["live_ens_rank"].notna()]
     live_liq.sort_values("live_ens_rank", ascending=False).head(15).to_csv(os.path.join(OUT_DIR, "live_top15_long_ensemble.csv"), index=False)
     live_liq[live_liq["is_shortable"] == 1].sort_values("live_ens_rank").head(15).to_csv(os.path.join(OUT_DIR, "live_top15_short_ensemble.csv"), index=False)
 

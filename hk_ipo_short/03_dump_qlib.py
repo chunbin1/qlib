@@ -18,7 +18,7 @@ QLIB_OUT = os.path.expanduser("~/.qlib/qlib_data/hk_ipo_short")
 
 EXPORT_FIELDS = [
     "open", "high", "low", "close", "volume", "factor",
-    "is_shortable", "is_consumer", "is_food18",
+    "is_traded", "is_shortable", "is_consumer", "is_food18",
     "days_since_ipo", "days_to_unlock_6m", "in_unlock_window", "days_since_shortable",
     "sfc_short_shares", "sfc_short_hkd", "days_to_cover", "sfc_si_chg_4w", "sfc_si_to_turn20",
     "rev_yoy", "ni_yoy", "gpm", "roe", "ep_ttm", "bp_ttm", "ni_yoy_accel", "rev_yoy_accel",

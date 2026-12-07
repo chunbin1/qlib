@@ -9,6 +9,8 @@ Compares:
   3. Shallow LightGBM (primary alpha ranker)
   4. Shallow LightGBM + Squeeze-Guard Classifier (blocks high squeeze-risk shorts)
 """
+import argparse
+import datetime
 import json
 import os
 import warnings
@@ -42,44 +44,35 @@ FEATURES = [
 ]
 
 # Realistic HKEX friction parameters
-ONE_WAY_TX_COST = 0.0025       # 0.10% stamp duty + commission + slippage per side
+ONE_WAY_TX_COST = 0.0025       # 0.25% per side (0.10% HK stamp duty + ~0.15% commission & slippage = 0.50% round-trip)
 BORROW_FEE_ANNUAL = 0.08       # 8.0% annualized borrow fee on short leg
 HOLDING_DAYS = 20              # 20 trading days (~1 month) rebalance
 MIN_TURNOVER_HKD = 5_000_000.0 # >= 5M HKD 20-day average daily turnover
 
 
-def load_from_qlib():
+def load_from_qlib(as_of: str | None = None):
+    end_dt = as_of or datetime.date.today().isoformat()
     qlib.init(provider_uri=QLIB_URI)
     instruments = D.instruments("hk_ipo_all")
-    raw_fields = [f"${c}" for c in FEATURES + ["close", "high", "turnover_20d_hkd", "is_food18"]]
-    # Forward 20-day return executed at t+1 close -> exit at t+21 close
-    # Forward 20-day max high for squeeze detection
-    exprs = raw_fields + [
-        "Ref($close, -21) / Ref($close, -1) - 1",
-    ]
-    df = D.features(instruments, exprs, start_time="2018-01-01", end_time="2026-12-07")
-    col_names = FEATURES + ["close", "high", "turnover_20d_hkd", "is_food18", "fwd_ret_20d"]
+    raw_fields = [f"${c}" for c in FEATURES + ["close", "high", "turnover_20d_hkd", "is_food18", "is_traded"]]
+    df = D.features(instruments, raw_fields, start_time="2018-01-01", end_time=end_dt)
+    col_names = FEATURES + ["close", "high", "turnover_20d_hkd", "is_food18", "is_traded"]
     df.columns = col_names
     df = df.reset_index().rename(columns={"instrument": "symbol", "datetime": "date"})
     df["date"] = pd.to_datetime(df["date"])
 
-    # Load benchmark 2800.HK from Qlib to compute excess return
-    b_df = D.features(["HK02800"], ["$close", "Ref($close, -21) / Ref($close, -1) - 1"],
-                      start_time="2018-01-01", end_time="2026-12-07").reset_index()
-    b_df.columns = ["b_sym", "date", "bench_close", "bench_fwd_20d"]
-    b_df["date"] = pd.to_datetime(b_df["date"])
-    df = df.merge(b_df[["date", "bench_fwd_20d"]], on="date", how="left")
-    df["fwd_excess_20d"] = df["fwd_ret_20d"] - df["bench_fwd_20d"]
-
-    # Merge exact squeeze label from prepared panel (strictly causal t+2..t+21 high / t+1 close)
+    # Merge calendar-aligned, survivorship-safe forward labels & metadata from PIT panel
     panel = pd.read_parquet(
         os.path.join(DATA_DIR, "hk_ipo_panel.parquet"),
-        columns=["symbol", "date", "code", "industry", "fwd_max_squeeze_20d", "squeeze_label_15pct"]
+        columns=[
+            "symbol", "date", "code", "industry",
+            "bench_fwd_20d", "fwd_ret_20d", "fwd_excess_20d",
+            "early_exit_20d", "fwd_max_squeeze_20d", "squeeze_label_15pct",
+        ],
     )
     panel["date"] = pd.to_datetime(panel["date"])
     df = df.merge(panel, on=["symbol", "date"], how="left")
 
-    # Add universe names
     univ = pd.read_csv(os.path.join(DATA_DIR, "universe_ipos.csv"), dtype={"code": str})
     name_map = dict(zip("HK" + univ["code"], univ["name"]))
     df["name"] = df["symbol"].map(name_map).fillna(df["symbol"])
@@ -124,10 +117,14 @@ def compute_rule_score(df):
 
 def fit_predict_walk_forward(df):
     df = df.sort_values(["date", "symbol"]).reset_index(drop=True)
-    # Liquid universe filter for training & trading
-    df["liquid"] = (df["turnover_20d_hkd"].fillna(0) >= MIN_TURNOVER_HKD) & (df["days_since_ipo"] >= 20)
+    # Causal liquid & actively traded universe filter on decision day t
+    df["liquid"] = (
+        (df["turnover_20d_hkd"].fillna(0) >= MIN_TURNOVER_HKD)
+        & (df["days_since_ipo"] >= 20)
+        & (df["is_traded"].fillna(1.0) >= 0.5)
+    )
 
-    # Cross-sectional rank target for alpha models
+    # Cross-sectional rank target for alpha models (computed only on realized horizons)
     df["target_rank"] = df.groupby("date")["fwd_excess_20d"].transform(cs_rank_pct)
 
     df["pred_rule"] = compute_rule_score(df)
@@ -136,7 +133,8 @@ def fit_predict_walk_forward(df):
     df["prob_squeeze"] = np.nan
 
     feat_importances = []
-    test_years = [2021, 2022, 2023, 2024, 2025, 2026]
+    max_yr = int(df["date"].dt.year.max())
+    test_years = list(range(2021, max_yr + 1))
 
     for yr in test_years:
         # Strict 45-calendar-day embargo before Jan 1 of test year so 20-trading-day labels never leak
@@ -221,13 +219,21 @@ def fit_predict_walk_forward(df):
 
 
 def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub_filter=None):
-    """Non-overlapping 20-trading-day rebalance backtest (2021-2026 OOS)."""
-    sub = df[(df["date"] >= "2021-01-01") & df["liquid"] & df[score_col].notna() & df["fwd_ret_20d"].notna()].copy()
+    """
+    Non-overlapping 20-trading-day rebalance backtest (2021-present OOS).
+    CRITICAL (No survivorship bias): Decision-day universe NEVER filters on `fwd_ret_20d.notna()`.
+    Only rebalance dates whose 20D benchmark horizon falls within the sample are evaluated;
+    stocks that suspend/delist during [t+1..t+21] exit at their last observable traded price
+    (already computed in `fwd_ret_20d`), and any stock suspended on t+1 (unexecutable entry)
+    earns 0.0 cash return for that slot.
+    """
+    sub = df[(df["date"] >= "2021-01-01") & df["liquid"] & df[score_col].notna()].copy()
     if sub_filter is not None:
         sub = sub[sub_filter(sub)]
 
-    all_dates = sorted(sub["date"].unique())
-    rebal_dates = all_dates[::HOLDING_DAYS]
+    # Only step over calendar dates where the 20-day future benchmark horizon completes in-sample
+    valid_horizon_dates = sorted(sub.loc[sub["bench_fwd_20d"].notna(), "date"].unique())
+    rebal_dates = valid_horizon_dates[::HOLDING_DAYS]
 
     period_borrow = BORROW_FEE_ANNUAL * (HOLDING_DAYS / 252.0)
     rt_cost = 2.0 * ONE_WAY_TX_COST
@@ -239,12 +245,15 @@ def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub
             continue
         k = min(top_k, max(3, len(g) // 4))
 
-        # Long leg: top-k highest scores
+        # Long leg: top-k highest scores selected purely from day-t causal features
         long_df = g.nlargest(k, score_col)
-        long_gross = long_df["fwd_ret_20d"].mean()
-        long_net = long_gross - rt_cost
+        long_exec = long_df["fwd_ret_20d"].notna()
+        long_slot_rets = long_df["fwd_ret_20d"].fillna(0.0)
+        long_gross = long_slot_rets.mean()
+        # Only pay tx cost on executed slots
+        long_net = (long_slot_rets - np.where(long_exec, rt_cost, 0.0)).mean()
 
-        # Short leg: ONLY officially shortable stocks!
+        # Short leg: ONLY officially shortable stocks on day t!
         short_pool = g[g["is_shortable"] == 1].copy()
         if use_squeeze_guard and "prob_squeeze" in short_pool.columns and short_pool["prob_squeeze"].notna().sum() >= k + 2:
             # Drop only extreme top 15% highest squeeze-risk tail before picking bottom-k
@@ -256,23 +265,27 @@ def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub
         if len(short_pool) >= 3:
             ks = min(k, len(short_pool))
             short_df = short_pool.nsmallest(ks, score_col)
-            # Profit on short = -fwd_ret_20d
-            short_gross = -short_df["fwd_ret_20d"].mean()
-            short_net = short_gross - rt_cost - period_borrow
-            avg_squeeze = short_df["fwd_max_squeeze_20d"].mean()
-            max_squeeze_hit = (short_df["fwd_max_squeeze_20d"] > 0.15).mean()
+            short_exec = short_df["fwd_ret_20d"].notna()
+            short_slot_rets = -short_df["fwd_ret_20d"].fillna(0.0)
+            short_gross = short_slot_rets.mean()
+            short_net = (short_slot_rets - np.where(short_exec, rt_cost + period_borrow, 0.0)).mean()
+            sq_vals = short_df["fwd_max_squeeze_20d"]
+            max_squeeze_hit = (sq_vals > 0.15).mean() if sq_vals.notna().any() else 0.0
+            n_early_exit = int(short_df["early_exit_20d"].fillna(0).sum() + long_df["early_exit_20d"].fillna(0).sum())
         else:
-            short_gross = short_net = avg_squeeze = max_squeeze_hit = 0.0
+            short_gross = short_net = max_squeeze_hit = 0.0
+            n_early_exit = int(long_df["early_exit_20d"].fillna(0).sum())
 
         ls_gross = 0.5 * long_gross + 0.5 * short_gross
         ls_net = 0.5 * long_net + 0.5 * short_net
-        bench_r = g["bench_fwd_20d"].iloc[0]
+        bench_r = g["bench_fwd_20d"].dropna().iloc[0]
 
         records.append({
             "date": dt,
             "year": dt.year,
             "n_univ": len(g),
             "n_short_pool": len(short_pool),
+            "n_early_exit": n_early_exit,
             "long_gross": long_gross,
             "long_net": long_net,
             "short_gross": short_gross,
@@ -283,8 +296,7 @@ def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub
             "short_squeeze_rate": max_squeeze_hit,
         })
 
-    res_df = pd.DataFrame(records)
-    return res_df
+    return pd.DataFrame(records)
 
 
 def perf_stats(ret_series, periods_per_year=252.0 / HOLDING_DAYS):
@@ -311,18 +323,23 @@ def perf_stats(ret_series, periods_per_year=252.0 / HOLDING_DAYS):
 
 
 def generate_live_signals(df):
-    """Train on all data up to 2026-11-01 (embargoed) and score latest date (2026-12-07)."""
+    """
+    Train on all data up to (latest_dt - 45d embargo) and score strictly on
+    the single aligned trading date `latest_dt` (no mixed stale dates across stocks).
+    """
     latest_dt = df["date"].max()
-    tr_mask = (df["date"] <= pd.Timestamp("2026-11-01")) & df["liquid"] & df["target_rank"].notna()
+    train_cutoff = latest_dt - pd.Timedelta(days=45)
+    tr_mask = (df["date"] <= train_cutoff) & df["liquid"] & df["target_rank"].notna()
     tr = df.loc[tr_mask]
 
-    # Latest snapshot per symbol within last 3 trading days (handles symbols with minor Yahoo lag)
-    recent = df[df["date"] >= latest_dt - pd.Timedelta(days=4)].sort_values("date").groupby("symbol").tail(1).copy()
+    # Align strictly to latest_dt so every stock in the cross-section shares the exact same as-of date
+    recent = df[df["date"] == latest_dt].copy()
+    recent["is_stale_quote"] = (recent["is_traded"].fillna(0.0) < 0.5).astype(int)
 
     lgb_alpha = lgb.LGBMRegressor(
         n_estimators=160, learning_rate=0.03, max_depth=3, num_leaves=8,
         min_child_samples=100, subsample=0.7, subsample_freq=1, colsample_bytree=0.6,
-        reg_alpha=5.0, reg_lambda=25.0, random_state=2026, n_jobs=1, verbose=-1,
+        reg_alpha=5.0, reg_lambda=25.0, random_state=int(latest_dt.year), n_jobs=1, verbose=-1,
     )
     lgb_alpha.fit(tr[FEATURES].values, tr["target_rank"].values)
     recent["live_score_lgb"] = lgb_alpha.predict(recent[FEATURES].values)
@@ -331,7 +348,7 @@ def generate_live_signals(df):
     lgb_sq = lgb.LGBMClassifier(
         n_estimators=120, learning_rate=0.03, max_depth=3, num_leaves=7,
         min_child_samples=60, subsample=0.7, subsample_freq=1, colsample_bytree=0.6,
-        reg_lambda=20.0, random_state=2026, n_jobs=1, verbose=-1,
+        reg_lambda=20.0, random_state=int(latest_dt.year), n_jobs=1, verbose=-1,
     )
     lgb_sq.fit(tr_sq[FEATURES].values, tr_sq["squeeze_label_15pct"].values.astype(int))
     recent["live_prob_squeeze"] = lgb_sq.predict_proba(recent[FEATURES].values)[:, 1]
@@ -339,8 +356,12 @@ def generate_live_signals(df):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    args = parser.parse_args()
+
     print("Loading Qlib binary dataset from:", QLIB_URI)
-    df = load_from_qlib()
+    df = load_from_qlib(as_of=args.as_of)
     print(f"Loaded {len(df):,} rows, {df['symbol'].nunique()} symbols ({df['date'].min().date()} to {df['date'].max().date()})")
 
     print("\nRunning Strict Rolling Walk-Forward Training (2021-2026 OOS)...")
@@ -419,9 +440,9 @@ def main():
     print("\n=== Top 12 LightGBM Feature Importances ===")
     print(imp_df[["mean_imp"]].head(12).to_string())
 
-    # Generate live signals for 2026-12-07
+    # Generate live signals strictly aligned on latest_dt (exclude suspended/stale quotes from Top-15 ranks)
     live, latest_dt = generate_live_signals(df)
-    live_liq = live[live["turnover_20d_hkd"] >= MIN_TURNOVER_HKD].copy()
+    live_liq = live[(live["turnover_20d_hkd"] >= MIN_TURNOVER_HKD) & (live["is_stale_quote"] == 0)].copy()
     live_short_cand = live_liq[live_liq["is_shortable"] == 1].sort_values("live_score_lgb")
     live_long_cand = live_liq.sort_values("live_score_lgb", ascending=False)
     live_food = live[live["is_food18"] == 1].sort_values("live_score_lgb")
