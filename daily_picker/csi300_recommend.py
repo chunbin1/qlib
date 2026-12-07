@@ -107,6 +107,41 @@ def _load_local_active_constituents(qlib_dir: Path) -> list[str]:
     return sorted({code for code, end_dt in intervals if end_dt >= max_end})
 
 
+def _fetch_hs300_constituents_with_retry(
+    max_attempts: int = 3,
+    sleep_fn=None,
+) -> tuple[list[str], dict[str, str]]:
+    """Query current CSI300 constituents from BaoStock with retry on transient errors."""
+    sleeper = sleep_fn or time.sleep
+    last_err = ""
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            rs = bs.query_hs300_stocks()
+            if rs.error_code == "0":
+                qcodes: list[str] = []
+                names: dict[str, str] = {}
+                while rs.next():
+                    row = rs.get_row_data()
+                    qcode = bs_code_to_qlib(row[1])
+                    qcodes.append(qcode)
+                    names[qcode] = row[2]
+                if qcodes:
+                    return qcodes, names
+                last_err = "empty constituent list"
+            else:
+                last_err = str(getattr(rs, "error_msg", "") or f"error_code={rs.error_code}")
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        if attempt < max_attempts:
+            delay = 1.0 * attempt
+            print(
+                f"[警告] BaoStock 沪深300成分股查询失败（第 {attempt}/{max_attempts} 次：{last_err}），{delay:.0f}s 后重试...",
+                file=sys.stderr,
+            )
+            sleeper(delay)
+    raise RuntimeError(f"Failed to fetch current CSI300 constituent list from BaoStock: {last_err}")
+
+
 def fetch_baostock_bars(
     code: str,
     start_date: str,
@@ -116,6 +151,7 @@ def fetch_baostock_bars(
 ) -> pd.DataFrame:
     fields = "date,open,high,low,close,volume,amount"
     rows: list[list[str]] = []
+    last_err = ""
     for attempt in range(1, max(1, max_attempts) + 1):
         try:
             rs = bs.query_history_k_data_plus(
@@ -127,14 +163,22 @@ def fetch_baostock_bars(
                 adjustflag=adjustflag,
             )
             if rs.error_code == "0":
-                rows = []
+                batch_rows: list[list[str]] = []
                 while rs.next():
-                    rows.append(rs.get_row_data())
+                    batch_rows.append(rs.get_row_data())
+                rows = batch_rows
+                last_err = ""
                 break
-        except Exception:
-            pass
+            last_err = str(getattr(rs, "error_msg", "") or f"error_code={rs.error_code}")
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
         if attempt < max_attempts:
             time.sleep(0.5 * attempt)
+    if last_err:
+        print(
+            f"[警告] BaoStock 拉取 {code} ({start_date}~{end_date}) 失败（已重试 {max_attempts} 次）：{last_err}",
+            file=sys.stderr,
+        )
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows, columns=fields.split(","))
@@ -241,25 +285,42 @@ def update_csi300_data(
     inc_updated_count = 0
     baostock_available = True
     baostock_error = ""
+    bs_logged_in = False
 
+    # 仅在 BaoStock 登录与成分股/指数探测阶段允许降级到本地名单+腾讯行情；
+    # 进入逐股增量更新阶段后若发生 CSV/磁盘等异常应直接暴露，避免半更新状态被误判成数据源降级。
     try:
-        baostock_login_with_retry()
         try:
-            rs = bs.query_hs300_stocks()
-            while rs.error_code == "0" and rs.next():
-                row = rs.get_row_data()
-                qcode = bs_code_to_qlib(row[1])
-                current_qcodes.append(qcode)
-                stock_names[qcode] = row[2]
-
-            if not current_qcodes:
-                raise RuntimeError("Failed to fetch current CSI300 constituent list from BaoStock")
+            baostock_login_with_retry()
+            bs_logged_in = True
+            fetched_qcodes, fetched_names = _fetch_hs300_constituents_with_retry()
+            current_qcodes = fetched_qcodes
+            stock_names.update(fetched_names)
 
             probe_start = (dt.date.fromisoformat(target_date) - dt.timedelta(days=14)).isoformat()
             idx_df = fetch_baostock_bars("sh.000300", probe_start, target_date, adjustflag="3")
             if not idx_df.empty:
                 bs_latest_index_date = str(idx_df["date"].iloc[-1])
+        except Exception as exc:
+            local_codes = _load_local_active_constituents(qlib_dir)
+            idx_csv = csv_dir / "SH000300.csv"
+            if not (allow_tencent_patch and local_codes and idx_csv.exists()):
+                raise
+            baostock_available = False
+            baostock_error = str(exc)
+            current_qcodes = local_codes
+            idx_local = pd.read_csv(idx_csv)
+            official_idx = idx_local[~idx_local["date"].isin(patched_set)]
+            if not official_idx.empty:
+                bs_latest_index_date = str(official_idx["date"].iloc[-1])
+            elif not idx_local.empty:
+                bs_latest_index_date = str(idx_local["date"].iloc[-1])
+            print(
+                f"[警告] BaoStock 不可用（{baostock_error}），未刷新官方成分股，回退本地沪深300成分股（{len(current_qcodes)}只）并通过腾讯行情补齐今日数据。",
+                file=sys.stderr,
+            )
 
+        if baostock_available:
             codes_to_update = ["SH000300"] + sorted(set(current_qcodes))
             for qcode in tqdm(codes_to_update, desc="BaoStock 增量更新"):
                 bcode = qlib_to_bs_code(qcode)
@@ -315,29 +376,12 @@ def update_csi300_data(
                     merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date")
                     merged.to_csv(out_csv, index=False)
                     inc_updated_count += 1
-        finally:
+    finally:
+        if bs_logged_in:
             try:
                 bs.logout()
             except Exception:
                 pass
-    except Exception as exc:
-        local_codes = _load_local_active_constituents(qlib_dir)
-        idx_csv = csv_dir / "SH000300.csv"
-        if not (allow_tencent_patch and local_codes and idx_csv.exists()):
-            raise
-        baostock_available = False
-        baostock_error = str(exc)
-        current_qcodes = local_codes
-        idx_local = pd.read_csv(idx_csv)
-        official_idx = idx_local[~idx_local["date"].isin(patched_set)]
-        if not official_idx.empty:
-            bs_latest_index_date = str(official_idx["date"].iloc[-1])
-        elif not idx_local.empty:
-            bs_latest_index_date = str(idx_local["date"].iloc[-1])
-        print(
-            f"[警告] BaoStock 不可用（{baostock_error}），回退本地沪深300成分股（{len(current_qcodes)}只）并通过腾讯行情补齐今日数据。",
-            file=sys.stderr,
-        )
 
     remaining_patched: set[str] = set() if baostock_available else set(patched_set)
     tencent_patched_today = False
@@ -387,7 +431,7 @@ def update_csi300_data(
                                 "low": q["low"] * scale,
                                 "close": q["close"] * scale,
                                 "volume": q["volume"],
-                                "vwap": vwap,
+                                "vwap": vwap * scale,
                                 "factor": 1.0,
                             }
                         ]
@@ -402,13 +446,11 @@ def update_csi300_data(
 
     if not baostock_available:
         idx_local_latest = str(pd.read_csv(csv_dir / "SH000300.csv")["date"].iloc[-1])
-        if idx_q and idx_q["date"] == target_date and not tencent_patched_today and idx_local_latest < target_date:
+        if idx_local_latest < target_date and not tencent_patched_today:
+            tx_date = idx_q.get("date") if isinstance(idx_q, dict) else None
             raise RuntimeError(
-                f"BaoStock 不可用且腾讯行情未能补齐今日({target_date})数据：{baostock_error}"
-            )
-        if not idx_q and idx_local_latest < target_date:
-            raise RuntimeError(
-                f"BaoStock 不可用且腾讯行情获取失败：{baostock_error}"
+                f"BaoStock 不可用且腾讯行情未能补齐今日({target_date})数据"
+                f"（腾讯指数日期={tx_date or '空'}，本地最新={idx_local_latest}）：{baostock_error}"
             )
 
     patch_meta_path.write_text(
