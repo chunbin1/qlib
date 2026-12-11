@@ -7,6 +7,7 @@ and a 50/50 Rank-Blended Ensemble (LightGBM + Transformer).
 """
 import argparse
 import datetime
+import inspect
 import json
 import os
 import sys
@@ -46,7 +47,8 @@ def _atomic_json_dump(path, payload):
     os.replace(tmp_path, path)
 
 
-def _save_live_models(models, seeds, trained_as_of, path=MODEL_CKPT_PATH):
+def _save_live_models(models, seeds, trained_as_of, path=None):
+    path = path or MODEL_CKPT_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = {
         "features": list(FEATURES),
@@ -63,29 +65,56 @@ def _save_live_models(models, seeds, trained_as_of, path=MODEL_CKPT_PATH):
     os.replace(tmp_path, path)
 
 
-def _load_live_models(device, path=MODEL_CKPT_PATH):
+def _load_live_models(device, infer_date=None, path=None):
+    path = path or MODEL_CKPT_PATH
     if not os.path.isfile(path):
         return None
     try:
-        ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    except TypeError:
-        ckpt = torch.load(path, map_location="cpu")
+        load_kwargs = {"map_location": "cpu"}
+        if "weights_only" in inspect.signature(torch.load).parameters:
+            load_kwargs["weights_only"] = True
+        ckpt = torch.load(path, **load_kwargs)
     except Exception:
         return None
     if not isinstance(ckpt, dict):
         return None
     if ckpt.get("features") != list(FEATURES) or ckpt.get("seq_len") != SEQ_LEN:
         return None
+    trained_as_of = ckpt.get("trained_as_of")
+    if infer_date is not None and trained_as_of:
+        try:
+            if pd.Timestamp(infer_date) < pd.Timestamp(trained_as_of):
+                print(f"  Cached Transformer (trained_as_of={trained_as_of}) is newer than infer_date={infer_date}; skipping cache to avoid look-ahead.")
+                return None
+        except Exception:
+            pass
     state_dicts = ckpt.get("state_dicts")
     if not isinstance(state_dicts, list) or len(state_dicts) == 0:
         return None
     models = []
-    for sd in state_dicts:
-        m = TemporalAlphaTransformer(n_feat=len(FEATURES), seq_len=SEQ_LEN).to(device)
-        m.load_state_dict(sd)
-        m.eval()
-        models.append(m)
-    return models, ckpt.get("trained_as_of")
+    try:
+        for sd in state_dicts:
+            m = TemporalAlphaTransformer(n_feat=len(FEATURES), seq_len=SEQ_LEN).to(device)
+            m.load_state_dict(sd)
+            m.eval()
+            models.append(m)
+    except Exception:
+        return None
+    return models, trained_as_of
+
+
+def _prepare_live_columns(df):
+    """Ensure causal `liquid` and `target_rank` columns exist (matching 04_train_and_backtest.py)."""
+    df = df.sort_values(["date", "symbol"]).reset_index(drop=True)
+    if "liquid" not in df.columns:
+        df["liquid"] = (
+            (df["turnover_20d_hkd"].fillna(0) >= bt04.MIN_TURNOVER_HKD)
+            & (df["days_since_ipo"] >= 20)
+            & (df["is_traded"].fillna(1.0) >= 0.5)
+        )
+    if "target_rank" not in df.columns:
+        df["target_rank"] = df.groupby("date")["fwd_excess_20d"].transform(bt04.cs_rank_pct)
+    return df
 
 
 def _write_live_ensemble_outputs(
@@ -131,7 +160,8 @@ def _write_live_ensemble_outputs(
         if os.path.isfile(lgb_sum_path):
             with open(lgb_sum_path, "r", encoding="utf-8") as f:
                 lgb_sum = json.load(f)
-            lgb_sum["latest_date"] = str(latest_dt.date())
+            lgb_sum["live_latest_date"] = str(latest_dt.date())
+            lgb_sum.setdefault("latest_date", str(latest_dt.date()))
             _atomic_json_dump(lgb_sum_path, lgb_sum)
 
         tf_sum_path = os.path.join(OUT_DIR, "transformer_summary.json")
@@ -146,7 +176,8 @@ def _write_live_ensemble_outputs(
                 "bt_results": [],
                 "yearly_cmp": {},
             }
-        tf_sum["latest_date"] = str(latest_dt.date())
+        tf_sum["live_latest_date"] = str(latest_dt.date())
+        tf_sum.setdefault("latest_date", str(latest_dt.date()))
         tf_sum["models_trained_as_of"] = models_trained_as_of
         tf_sum["infer_device"] = str(device_str)
         _atomic_json_dump(tf_sum_path, tf_sum)
@@ -359,16 +390,18 @@ def main():
     df = bt04.load_from_qlib(as_of=args.as_of)
 
     if args.infer_only:
-        print("\n[Infer-Only] Building 20-day causal sequences & scoring latest trading day...")
+        print("\n[Infer-Only] Preparing causal columns & 20-day sequences for latest trading day...")
+        df = _prepare_live_columns(df)
         df, seq_tensor, has_seq = build_sequences(df)
         latest_dt = df["date"].max()
         recent_mask = (df["date"] == latest_dt) & has_seq
         recent_idx = np.where(recent_mask)[0]
 
-        loaded = _load_live_models(device)
+        loaded = _load_live_models(device, infer_date=latest_dt)
         if loaded is not None:
             live_models, trained_as_of = loaded
-            print(f"  Loaded cached Transformer weights (trained_as_of={trained_as_of}, n_models={len(live_models)})")
+            age_days = (latest_dt - pd.Timestamp(trained_as_of)).days if trained_as_of else None
+            print(f"  Loaded cached Transformer weights (trained_as_of={trained_as_of}, age={age_days}d, n_models={len(live_models)})")
             live_tf_preds = [predict_batched(m, seq_tensor[recent_idx], device) for m in live_models]
         else:
             print("  No compatible tf_live_models.pt found; bootstrapping live 2-seed fold only...")
