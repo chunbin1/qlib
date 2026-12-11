@@ -291,10 +291,12 @@ def run_rebalance_backtest(
     all_dates: list[pd.Timestamp] = []
     bench_close_map: dict[pd.Timestamp, float] = {}
     if return_trades:
-        work_df = df.sort_values(["symbol", "date"]).copy()
-        if "close" in work_df.columns:
-            work_df["_bt_entry_price"] = work_df.groupby("symbol")["close"].shift(-1)
+        if "close" in df.columns:
+            px_tmp = df[["symbol", "date", "close"]].sort_values(["symbol", "date"]).copy()
+            px_tmp["_bt_entry_price"] = px_tmp.groupby("symbol")["close"].shift(-1)
+            work_df = df.merge(px_tmp[["symbol", "date", "_bt_entry_price"]], on=["symbol", "date"], how="left")
         else:
+            work_df = df.copy()
             work_df["_bt_entry_price"] = np.nan
         all_dates = sorted(pd.to_datetime(work_df["date"]).unique())
         date_to_idx = {d: i for i, d in enumerate(all_dates)}
@@ -390,7 +392,8 @@ def run_rebalance_backtest(
                     sym = str(row["symbol"])
                     epx = row.get("_bt_entry_price")
                     fr = row.get("fwd_ret_20d")
-                    xpx = epx * (1.0 + fr) if pd.notna(epx) and pd.notna(fr) else np.nan
+                    is_exec = bool(pd.notna(fr))
+                    xpx = epx * (1.0 + fr) if is_exec and pd.notna(epx) else np.nan
                     trade_rows.append({
                         "rebal_date": str(dt_ts.date()),
                         "entry_date": entry_dt_str,
@@ -405,14 +408,14 @@ def run_rebalance_backtest(
                         "weight_pct": w_l,
                         "days_since_ipo": round(float(row["days_since_ipo"]), 0) if pd.notna(row.get("days_since_ipo")) else None,
                         "score": round(float(row[score_col]), 4) if pd.notna(row.get(score_col)) else None,
-                        "entry_price": round(float(epx), 3) if pd.notna(epx) else None,
-                        "exit_price": round(float(xpx), 3) if pd.notna(xpx) else None,
-                        "stock_ret_pct": round(float(fr) * 100.0, 2) if pd.notna(fr) else None,
-                        "leg_gross_pct": round(float(fr) * 100.0, 2) if pd.notna(fr) else 0.0,
+                        "entry_price": round(float(epx), 3) if is_exec and pd.notna(epx) else None,
+                        "exit_price": round(float(xpx), 3) if is_exec and pd.notna(xpx) else None,
+                        "stock_ret_pct": round(float(fr) * 100.0, 2) if is_exec else None,
+                        "leg_gross_pct": round(float(fr) * 100.0, 2) if is_exec else 0.0,
                         "max_squeeze_pct": None,
                         "hit_squeeze_15": False,
                         "early_exit": bool(pd.notna(row.get("early_exit_20d")) and row.get("early_exit_20d") > 0.5),
-                        "executable": bool(pd.notna(fr)),
+                        "executable": is_exec,
                     })
 
         # Short leg: ONLY officially shortable stocks on day t!
@@ -466,7 +469,8 @@ def run_rebalance_backtest(
                     epx = row.get("_bt_entry_price")
                     fr = row.get("fwd_ret_20d")
                     sq = row.get("fwd_max_squeeze_20d")
-                    xpx = epx * (1.0 + fr) if pd.notna(epx) and pd.notna(fr) else np.nan
+                    is_exec = bool(pd.notna(fr))
+                    xpx = epx * (1.0 + fr) if is_exec and pd.notna(epx) else np.nan
                     trade_rows.append({
                         "rebal_date": str(dt_ts.date()),
                         "entry_date": entry_dt_str,
@@ -481,14 +485,14 @@ def run_rebalance_backtest(
                         "weight_pct": w_s,
                         "days_since_ipo": round(float(row["days_since_ipo"]), 0) if pd.notna(row.get("days_since_ipo")) else None,
                         "score": round(float(row[score_col]), 4) if pd.notna(row.get(score_col)) else None,
-                        "entry_price": round(float(epx), 3) if pd.notna(epx) else None,
-                        "exit_price": round(float(xpx), 3) if pd.notna(xpx) else None,
-                        "stock_ret_pct": round(float(fr) * 100.0, 2) if pd.notna(fr) else None,
-                        "leg_gross_pct": round(-float(fr) * 100.0, 2) if pd.notna(fr) else 0.0,
+                        "entry_price": round(float(epx), 3) if is_exec and pd.notna(epx) else None,
+                        "exit_price": round(float(xpx), 3) if is_exec and pd.notna(xpx) else None,
+                        "stock_ret_pct": round(float(fr) * 100.0, 2) if is_exec else None,
+                        "leg_gross_pct": round(-float(fr) * 100.0, 2) if is_exec else 0.0,
                         "max_squeeze_pct": round(float(sq) * 100.0, 2) if pd.notna(sq) else None,
                         "hit_squeeze_15": bool(pd.notna(sq) and sq > 0.15),
                         "early_exit": bool(pd.notna(row.get("early_exit_20d")) and row.get("early_exit_20d") > 0.5),
-                        "executable": bool(pd.notna(fr)),
+                        "executable": is_exec,
                     })
                 for sym in sorted(prev_short_meta.keys() - cur_short_keys):
                     meta = prev_short_meta[sym]
@@ -526,6 +530,35 @@ def run_rebalance_backtest(
         else:
             short_gross = short_net = max_squeeze_hit = 0.0
             n_early_exit = long_early_exit
+            if return_trades and prev_short_meta:
+                for sym in sorted(prev_short_meta.keys()):
+                    meta = prev_short_meta[sym]
+                    trade_rows.append({
+                        "rebal_date": str(dt_ts.date()),
+                        "entry_date": entry_dt_str,
+                        "exit_date": exit_dt_str,
+                        "year": int(dt_ts.year),
+                        "side": "short_close",
+                        "action": "平空",
+                        "symbol": sym,
+                        "code": meta["code"],
+                        "name": meta["name"],
+                        "industry": meta["industry"],
+                        "weight_pct": 0.0,
+                        "days_since_ipo": None,
+                        "score": None,
+                        "entry_price": None,
+                        "exit_price": None,
+                        "stock_ret_pct": None,
+                        "leg_gross_pct": None,
+                        "max_squeeze_pct": None,
+                        "hit_squeeze_15": False,
+                        "early_exit": False,
+                        "executable": True,
+                    })
+                prev_short_meta = {}
+            if real_turnover:
+                prev_shorts = {}
 
         ls_gross = 0.5 * long_gross + 0.5 * short_gross
         ls_net = 0.5 * long_net + 0.5 * short_net
