@@ -253,14 +253,16 @@ def test_infer_only_end_to_end_flow() -> None:
                 "name": f"Stock{sym_idx}",
                 "industry": "食物饮品" if sym_idx < 5 else "科技",
                 "close": 10.0 + 0.01 * d_idx,
-                "is_traded": 1.0,
+                "is_traded": 0.0 if sym_idx == 29 else 1.0,
+                "is_stale_quote": 1 if sym_idx == 29 else 0,
                 "is_food18": 1 if sym_idx < 5 else 0,
                 "is_shortable": 1 if sym_idx % 2 == 0 else 0,
                 "is_consumer": 1 if sym_idx < 10 else 0,
                 "days_since_ipo": 50 + d_idx,
-                "turnover_20d_hkd": 1e7,
+                "turnover_20d_hkd": 100.0 if sym_idx == 28 else 1e7,
                 "fwd_excess_20d": float(rng.normal(0, 0.05)) if d_idx < len(dates) - 25 else np.nan,
                 "squeeze_label_15pct": int(rng.random() < 0.25) if d_idx < len(dates) - 25 else np.nan,
+                "pred_tab_v2": float(rng.normal()),
             }
             for f in m05.FEATURES:
                 r.setdefault(f, float(rng.normal()))
@@ -293,6 +295,36 @@ def test_infer_only_end_to_end_flow() -> None:
             assert len(df_all_ens) == 30
             assert len(df_all_lgb) == 30
             assert (df_all_ens["is_food18"] == 0).any()
+            assert list(df_all_ens.columns) == m05.bt04.LIVE_SIGNAL_EXPORT_COLS
+            assert list(df_all_lgb.columns) == m05.bt04.LIVE_SIGNAL_EXPORT_COLS
+            for forbidden in ("fwd_excess_20d", "squeeze_label_15pct", "pred_tab_v2"):
+                assert forbidden not in df_all_ens.columns
+                assert forbidden not in df_all_lgb.columns
+            assert set(df_all_ens["date"].astype(str)) == {str(dates[-1].date())}
+            assert set(df_all_ens["symbol"]) == {f"HK{i + 1:05d}" for i in range(30)}
+            # Verify illiquid (HK00029) & stale/suspended (HK00030) are still included in full universe export
+            assert {"HK00029", "HK00030"}.issubset(set(df_all_ens["symbol"]))
+            # Verify ascending sort with NaNs last
+            ens_vals = df_all_ens["live_ens_rank"].dropna().to_numpy()
+            assert np.all(np.diff(ens_vals) >= -1e-12)
+            lgb_vals = df_all_lgb["live_score_lgb"].dropna().to_numpy()
+            assert np.all(np.diff(lgb_vals) >= -1e-12)
+
+            # Verify 04 export_live_signals_all produces exact same fixed schema
+            live_04_df = pd.DataFrame({
+                "symbol": ["HK00001", "HK00002"],
+                "code": ["00001", "00002"],
+                "name": ["A", "B"],
+                "date": [str(dates[-1].date())] * 2,
+                "live_score_lgb": [0.2, -0.5],
+                "fwd_excess_20d": [0.1, -0.1],
+                "pred_tab_v2": [0.3, -0.3],
+            })
+            with tempfile.TemporaryDirectory() as td04:
+                m05.bt04.export_live_signals_all(live_04_df, td04)
+                df_04_out = pd.read_csv(os.path.join(td04, "live_signals_all.csv"))
+                assert list(df_04_out.columns) == m05.bt04.LIVE_SIGNAL_EXPORT_COLS
+                assert list(df_04_out["symbol"]) == ["HK00002", "HK00001"]
 
             # 2. Second run with checkpoint -> loads cached weights & succeeds cleanly
             m05.main()

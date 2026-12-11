@@ -135,8 +135,8 @@ def _write_live_ensemble_outputs(
     bt04.select_live_short_candidates(
         live_liq, "live_ens_rank", n=bt04.LIVE_SHORT_EXPORT_N, max_ipo_days=bt04.YOUNG_IPO_MAX_DAYS
     ).to_csv(os.path.join(OUT_DIR, "live_top15_short_ensemble.csv"), index=False)
-    live_lgb_df.sort_values("live_ens_rank", ascending=True, na_position="last").to_csv(
-        os.path.join(OUT_DIR, "live_signals_all_ensemble.csv"), index=False
+    bt04.export_live_signals_all(
+        live_lgb_df, OUT_DIR, filename="live_signals_all_ensemble.csv", sort_col="live_ens_rank"
     )
 
     # Keep LightGBM-only CSVs synchronized on the exact same latest_dt
@@ -154,8 +154,8 @@ def _write_live_ensemble_outputs(
     bt04.select_live_short_candidates(
         live_lgb_liq, "live_score_lgb", n=bt04.LIVE_SHORT_EXPORT_N, max_ipo_days=bt04.YOUNG_IPO_MAX_DAYS
     ).to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
-    live_lgb_df.sort_values("live_score_lgb", ascending=True, na_position="last").to_csv(
-        os.path.join(OUT_DIR, "live_signals_all.csv"), index=False
+    bt04.export_live_signals_all(
+        live_lgb_df, OUT_DIR, filename="live_signals_all.csv", sort_col="live_score_lgb"
     )
 
     if update_summary_only:
