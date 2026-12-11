@@ -442,6 +442,58 @@ def perf_stats(ret_series, periods_per_year=252.0 / HOLDING_DAYS):
     }
 
 
+LIVE_SIGNAL_EXPORT_COLS = [
+    "symbol",
+    "code",
+    "name",
+    "industry",
+    "date",
+    "close",
+    "is_shortable",
+    "is_consumer",
+    "is_food18",
+    "is_traded",
+    "is_stale_quote",
+    "days_since_ipo",
+    "days_to_unlock_6m",
+    "days_since_shortable",
+    "ret_vs_d1",
+    "dd_from_ath",
+    "ret_20d",
+    "vol_20d",
+    "turnover_20d_hkd",
+    "rev_yoy",
+    "ni_yoy",
+    "roe",
+    "gpm",
+    "ep_ttm",
+    "ma_bear_align",
+    "days_to_cover",
+    "live_score_lgb",
+    "live_score_tf",
+    "live_ens_rank",
+    "live_prob_squeeze",
+]
+
+
+def export_live_signals_all(
+    live_df: pd.DataFrame,
+    out_dir: str,
+    filename: str = "live_signals_all.csv",
+    sort_col: str = "live_score_lgb",
+) -> pd.DataFrame:
+    """Export fixed-schema cross-sectional live signals without future labels or walk-forward pred_* columns."""
+    out = live_df.copy()
+    for col in LIVE_SIGNAL_EXPORT_COLS:
+        if col not in out.columns:
+            out[col] = np.nan
+    if sort_col in out.columns:
+        out = out.sort_values(sort_col, ascending=True, na_position="last")
+    out = out[LIVE_SIGNAL_EXPORT_COLS]
+    out.to_csv(os.path.join(out_dir, filename), index=False)
+    return out
+
+
 def select_live_short_candidates(
     live_liq,
     score_col,
@@ -619,6 +671,7 @@ def main():
     live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18.csv"), index=False)
     live_long_cand.head(15).to_csv(os.path.join(OUT_DIR, "live_top15_long.csv"), index=False)
     live_short_cand.to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
+    export_live_signals_all(live, OUT_DIR, filename="live_signals_all.csv", sort_col="live_score_lgb")
 
     with open(os.path.join(OUT_DIR, "summary.json"), "w") as f:
         json.dump({
