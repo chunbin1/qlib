@@ -17,8 +17,30 @@ from small_cap.engine import PanelStore, load_panels, run_backtest
 from small_cap.research_v1_baseline import build_buffer_weights
 from small_cap.research_v2_factors import compute_pool_ic, cs_rank_pct
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 MODEL_DIR = Path("/Users/lee/.qlib/models/rolling_small_cap")
-OUT_DIR = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/star_market_strategy_backtest/outputs/small_cap")
+OUT_DIR = REPO_ROOT / "outputs" / "small_cap"
+
+
+def build_rolling_fold_bounds(cal: pd.DatetimeIndex, start_year: int = 2020) -> list[tuple[str, str]]:
+    """Dynamically build semi-annual rolling test folds from `start_year-01-01` through `cal[-1]`."""
+    if len(cal) == 0:
+        return []
+    last_ts = pd.Timestamp(cal[-1])
+    last_str = last_ts.strftime("%Y-%m-%d")
+    bounds: list[tuple[str, str]] = []
+    for yr in range(start_year, last_ts.year + 1):
+        for s_mmdd, e_mmdd in (("01-01", "06-30"), ("07-01", "12-31")):
+            s_str = f"{yr}-{s_mmdd}"
+            e_str = f"{yr}-{e_mmdd}"
+            if s_str > last_str:
+                break
+            clamped_end = min(e_str, last_str)
+            # Only include fold if calendar actually has dates inside [s_str, clamped_end]
+            has_dates = ((cal >= pd.Timestamp(s_str)) & (cal <= pd.Timestamp(clamped_end))).any()
+            if has_dates:
+                bounds.append((s_str, clamped_end))
+    return bounds
 
 
 def build_feature_dict(panels: PanelStore) -> dict[str, pd.DataFrame]:
@@ -82,7 +104,7 @@ def run_rolling_lgb(
     horizon: int = 5,
     universe_mode: str = "small2000",
 ) -> pd.DataFrame:
-    """Train 14 semi-annual rolling LightGBM folds covering 2020-01-02 ~ 2026-11-30."""
+    """Train semi-annual rolling LightGBM folds dynamically covering 2020-01-02 ~ cal[-1]."""
     cal = panels.cal
     codes = panels.codes
     feat_names = sorted(feats.keys())
@@ -122,23 +144,9 @@ def run_rolling_lgb(
 
     dates_col = elig_idx.get_level_values(0)
 
-    # 14 semi-annual test folds: 2020-01-01 ~ 2026-11-30
-    fold_bounds = [
-        ("2020-01-01", "2020-06-30"),
-        ("2020-07-01", "2020-12-31"),
-        ("2021-01-01", "2021-06-30"),
-        ("2021-07-01", "2021-12-31"),
-        ("2022-01-01", "2022-06-30"),
-        ("2022-07-01", "2022-12-31"),
-        ("2023-01-01", "2023-06-30"),
-        ("2023-07-01", "2023-12-31"),
-        ("2024-01-01", "2024-06-30"),
-        ("2024-07-01", "2024-12-31"),
-        ("2025-01-01", "2025-06-30"),
-        ("2025-07-01", "2025-12-31"),
-        ("2026-01-01", "2026-06-30"),
-        ("2026-07-01", "2026-12-01"),
-    ]
+    # Dynamic semi-annual test folds: 2020-01-01 ~ cal[-1]
+    fold_bounds = build_rolling_fold_bounds(cal, start_year=2020)
+    n_folds = len(fold_bounds)
 
     purge_days = horizon + 2
     preds_all = pd.Series(np.nan, index=elig_idx, dtype="float32")
@@ -192,7 +200,7 @@ def run_rolling_lgb(
         fold_pred = booster.predict(X_df.loc[te_mask], num_iteration=booster.best_iteration)
         preds_all.loc[te_mask] = fold_pred.astype("float32")
         print(
-            f"  [fold {f_i+1:02d}/14] {t_start}~{t_end}: tr={int(tr_mask.sum()):,}, va={int(va_mask.sum()):,}, "
+            f"  [fold {f_i+1:02d}/{n_folds}] {t_start}~{t_end}: tr={int(tr_mask.sum()):,}, va={int(va_mask.sum()):,}, "
             f"te={int(te_mask.sum()):,}, best_iter={booster.best_iteration}"
         )
 
