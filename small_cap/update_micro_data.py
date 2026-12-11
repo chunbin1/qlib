@@ -1002,23 +1002,27 @@ def apply_incremental_panel_update(
         is_st_micro_tail[main_cols] = (hit_5_up | hit_5_dn).rolling(40, min_periods=1).sum() >= 2
     is_st_micro_new = is_st_micro_tail.loc[new_cal]
 
-    base_st_row = panels["is_st"].loc[hist_cal[-1]]
+    base_st_row = panels["is_st"].loc[hist_cal[-1]].astype(bool)
     is_st_sz_new = _build_sz_st_tail(cache_dir / "st_snapshots" / "sz_change_name.parquet", new_cal, codes, base_st_row)
+    is_st_base_new = pd.DataFrame(
+        np.repeat(base_st_row.values[None, :], n_new, axis=0),
+        index=new_cal,
+        columns=codes,
+        dtype=bool,
+    )
+    is_st_new = (is_st_base_new | is_st_sz_new | is_st_micro_new).astype(bool)
 
-    # Carry forward prior ST status for stocks without name info; overwrite with live exchange name when available
+    # Only overlay current live exchange names (cn_stock_names.json) on the latest date new_cal[-1]
+    # so earlier appended dates do not leak future ST status.
     names_map = stock_names or {}
-    is_st_live_new = pd.DataFrame(False, index=new_cal, columns=codes)
-    st_names_flagged = 0
-    for code in codes:
-        if code in names_map:
-            if is_st_name(names_map[code]):
-                is_st_live_new[code] = True
-                st_names_flagged += 1
-        else:
-            if bool(base_st_row.get(code, False)):
-                is_st_live_new[code] = True
-
-    is_st_new = (is_st_live_new | is_st_sz_new | is_st_micro_new).astype(bool)
+    live_st_flags = pd.Series(
+        [is_st_name(names_map[c]) if c in names_map else False for c in codes],
+        index=codes,
+        dtype=bool,
+    )
+    st_names_flagged = int(live_st_flags.sum())
+    if n_new > 0:
+        is_st_new.loc[new_cal[-1]] = is_st_new.loc[new_cal[-1]] | live_st_flags
     panels["is_st"] = pd.concat([panels["is_st"], is_st_new], axis=0).sort_index().astype(bool)
 
     # 3. Board-aware limit_up / limit_down (exact build_dataset.py formula on [last_hist .. new_end])
@@ -1249,7 +1253,38 @@ def extend_rolling_oos_preds(
 
     _write_parquet_atomic(pred_5d, p5_path, index=True)
     _write_parquet_atomic(pred_10d, p10_path, index=True)
-    return [ts.strftime("%Y-%m-%d") for ts in target_ts_list]
+
+    ext_date_strs = [ts.strftime("%Y-%m-%d") for ts in target_ts_list]
+    model_meta_path = models_dir / "model_meta.json"
+    train_end_ts: pd.Timestamp | None = None
+    if model_meta_path.is_file():
+        try:
+            model_meta = json.loads(model_meta_path.read_text(encoding="utf-8"))
+            if isinstance(model_meta, dict):
+                raw_train_end = model_meta.get("train_end_date") or model_meta.get("fit_end_time")
+                if raw_train_end:
+                    train_end_ts = pd.Timestamp(str(raw_train_end)).normalize()
+        except Exception:
+            train_end_ts = None
+
+    if train_end_ts is not None:
+        overlap_dates = [ts.strftime("%Y-%m-%d") for ts in target_ts_list if ts.normalize() <= train_end_ts]
+        if overlap_dates:
+            print(
+                f"[Micro Updater][警告] OOS 预测扩展日期包含 <= 模型训练截止日 ({train_end_ts.strftime('%Y-%m-%d')}) 的日期：{overlap_dates}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    updater_meta = _load_meta(cache_dir)
+    prev_ext = updater_meta.get("oos_extension_dates") or []
+    updater_meta["oos_extension_dates"] = sorted({str(d) for d in prev_ext} | set(ext_date_strs))
+    updater_meta["oos_extension_source"] = "micro_picker"
+    if train_end_ts is not None:
+        updater_meta["oos_model_train_end_date"] = train_end_ts.strftime("%Y-%m-%d")
+    _save_meta(cache_dir, updater_meta)
+
+    return ext_date_strs
 
 
 def update_micro_data(

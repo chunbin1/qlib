@@ -233,7 +233,10 @@ class TestMicroDataUpdater(unittest.TestCase):
 
             bars_by_code = {
                 "SH600000": [_bar("2026-12-01", round(float(prev_rc["SH600000"]) * 1.10, 2)), _bar("2026-12-02", round(float(prev_rc["SH600000"]) * 1.11, 2))],
-                "SH600238": [_bar("2026-12-01", round(float(prev_rc["SH600238"]) * 1.05, 2)), _bar("2026-12-02", round(float(prev_rc["SH600238"]) * 1.04, 2))],
+                "SH600238": [
+                    _bar("2026-12-01", round(float(prev_rc["SH600238"]) * 1.05, 2)),
+                    _bar("2026-12-02", round(round(float(prev_rc["SH600238"]) * 1.05, 2) * 1.05, 2)),
+                ],
                 "SH600678": [_bar("2026-12-01", round(float(prev_rc["SH600678"]) * 1.01, 2)), _bar("2026-12-02", round(float(prev_rc["SH600678"]) * 1.02, 2))],
                 "SZ000001": [_bar("2026-12-01", round(float(prev_rc["SZ000001"]) * 0.90, 2)), _bar("2026-12-02", round(float(prev_rc["SZ000001"]) * 0.92, 2))],
                 "SZ300001": [_bar("2026-12-02", round(float(prev_rc["SZ300001"]) * 1.02, 2))],  # suspended on 12-01!
@@ -274,16 +277,20 @@ class TestMicroDataUpdater(unittest.TestCase):
             expected_sz300_ac = float(prev_ac["SZ300001"]) * (float(rc_df.loc[d2, "SZ300001"]) / float(prev_rc["SZ300001"]))
             self.assertAlmostEqual(float(ac_df.loc[d2, "SZ300001"]), expected_sz300_ac, places=3)
 
-            # ST filter catches SH600238, SH600678, and SH688999 (*ST科创)
-            self.assertTrue(bool(st_df.loc[d1, "SH600238"]))
-            self.assertTrue(bool(st_df.loc[d1, "SH600678"]))
-            self.assertTrue(bool(st_df.loc[d1, "SH688999"]))
-            self.assertFalse(bool(st_df.loc[d1, "SH600000"]))
-            self.assertFalse(bool(st_df.loc[d1, "SH688001"]))
+            # ST filter: live names only mark new_cal[-1] (d2), NOT earlier appended date (d1)
+            self.assertFalse(bool(st_df.loc[d1, "SH600238"]))
+            self.assertFalse(bool(st_df.loc[d1, "SH600678"]))
+            self.assertFalse(bool(st_df.loc[d1, "SH688999"]))
+            self.assertTrue(bool(st_df.loc[d2, "SH600238"]))
+            self.assertTrue(bool(st_df.loc[d2, "SH600678"]))
+            self.assertTrue(bool(st_df.loc[d2, "SH688999"]))
+            self.assertFalse(bool(st_df.loc[d2, "SH600000"]))
+            self.assertFalse(bool(st_df.loc[d2, "SH688001"]))
 
             # Board-aware limits
             self.assertTrue(bool(lu_df.loc[d1, "SH600000"]))
-            self.assertTrue(bool(lu_df.loc[d1, "SH600238"]))
+            self.assertFalse(bool(lu_df.loc[d1, "SH600238"]))
+            self.assertTrue(bool(lu_df.loc[d2, "SH600238"]))
             self.assertTrue(bool(lu_df.loc[d1, "SH688001"]))
             self.assertTrue(bool(ld_df.loc[d1, "SZ000001"]))
             self.assertFalse(bool(lu_df.loc[d1, "SH688999"]))
@@ -548,6 +555,10 @@ class TestMicroDataUpdater(unittest.TestCase):
             self.assertTrue(bool(np.isfinite(p5_new.loc[pd.Timestamp(dates[-1])]).all()))
             self.assertTrue(bool(np.isfinite(p10_new.loc[pd.Timestamp(dates[-1])]).all()))
 
+            updater_meta = umd._load_meta(cache_dir)
+            self.assertEqual(updater_meta.get("oos_extension_dates"), [dates[-2], dates[-1]])
+            self.assertEqual(updater_meta.get("oos_extension_source"), "micro_picker")
+
     def test_micro_recommend_skip_fetch_live_st_guard_and_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -627,6 +638,110 @@ class TestMicroDataUpdater(unittest.TestCase):
         self.assertEqual(len(bounds_2027), 15)
         self.assertEqual(bounds_2027[-2], ("2026-07-01", "2026-12-31"))
         self.assertEqual(bounds_2027[-1], ("2027-01-01", "2027-03-15"))
+
+    def test_multiday_append_live_st_only_marks_latest_date(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qlib_dir, cache_dir = _make_synthetic_cache(Path(td))
+            panels_dir = cache_dir / "panels"
+            # Mark SH600678 as already ST on base_date; SH600238 & SH688999 are only ST in live cn_stock_names.json
+            st_init = pd.read_parquet(panels_dir / "is_st.parquet")
+            st_init.loc[pd.Timestamp("2026-11-30"), "SH600678"] = True
+            st_init.to_parquet(panels_dir / "is_st.parquet")
+
+            prev_rc = pd.read_parquet(panels_dir / "raw_close.parquet").loc[pd.Timestamp("2026-11-30")]
+            names = json.loads((qlib_dir / "cn_stock_names.json").read_text(encoding="utf-8"))
+
+            new_dates = ["2026-12-01", "2026-12-02", "2026-12-03"]
+            bars_by_code = {}
+            for code in prev_rc.index:
+                px = float(prev_rc[code])
+                bars_by_code[code] = [
+                    {
+                        "date": d_str,
+                        "raw_open": px,
+                        "raw_close": round(px * (1.01 + 0.005 * i), 2),
+                        "raw_high": round(px * (1.02 + 0.005 * i), 2),
+                        "raw_low": px,
+                        "vol_shares": 2_000_000.0,
+                        "turn_pct": 2.0,
+                        "amount_yuan": px * 2_000_000.0,
+                        "corp_meta": {},
+                    }
+                    for i, d_str in enumerate(new_dates)
+                ]
+
+            umd.apply_incremental_panel_update(
+                cache_dir,
+                base_date="2026-11-30",
+                new_dates=new_dates,
+                bars_by_code=bars_by_code,
+                stock_names=names,
+            )
+            st_after = pd.read_parquet(panels_dir / "is_st.parquet")
+            d1, d2, d3 = [pd.Timestamp(d) for d in new_dates]
+
+            # Earlier appended dates must NOT leak live ST names
+            for dt_earlier in (d1, d2):
+                self.assertFalse(bool(st_after.loc[dt_earlier, "SH600238"]))
+                self.assertFalse(bool(st_after.loc[dt_earlier, "SH688999"]))
+                # Prior ST status from base_st_row is preserved
+                self.assertTrue(bool(st_after.loc[dt_earlier, "SH600678"]))
+
+            # Latest appended date (new_cal[-1]) overlays live ST names while preserving prior True
+            self.assertTrue(bool(st_after.loc[d3, "SH600238"]))
+            self.assertTrue(bool(st_after.loc[d3, "SH688999"]))
+            self.assertTrue(bool(st_after.loc[d3, "SH600678"]))
+            self.assertFalse(bool(st_after.loc[d3, "SH600000"]))
+
+    def test_micro_recommend_historical_date_ignores_future_live_st(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-06-01", periods=130)]
+            _, cache_dir = _make_synthetic_cache(root, dates=dates)
+            panels_dir = cache_dir / "panels"
+
+            # On historical date (cal[-2]), SH600238 is NOT ST in PIT panels["is_st"], while SH600678 IS ST.
+            # In cn_stock_names.json (future/live), both SH600238 and SH688999 are ST.
+            st_df = pd.read_parquet(panels_dir / "is_st.parquet")
+            hist_ts = st_df.index[-2]
+            latest_ts = st_df.index[-1]
+            st_df.loc[hist_ts, "SH600678"] = True
+            st_df.to_parquet(panels_dir / "is_st.parquet")
+
+            panels = load_panels(cache_dir=cache_dir)
+            feat_names = sorted(build_feature_dict(panels).keys())
+            models_dir = root / "models_prod"
+            _train_tiny_models(models_dir, feat_names)
+
+            out_dir = root / "out_picks"
+            hist_date_str = hist_ts.strftime("%Y-%m-%d")
+            csv_hist = micro_recommend.generate_micro_picks(
+                out_dir=out_dir,
+                target_date=hist_date_str,
+                skip_fetch=True,
+                cache_dir=cache_dir,
+                models_dir=models_dir,
+            )
+            df_hist = pd.read_csv(csv_hist, keep_default_na=False)
+            picked_hist = set(df_hist["code"].tolist())
+            # Historical date uses PIT is_st only: SH600238 & SH688999 are still eligible; SH600678 is excluded
+            self.assertIn("SH600238", picked_hist)
+            self.assertIn("SH688999", picked_hist)
+            self.assertNotIn("SH600678", picked_hist)
+
+            # Latest date (cal[-1]) overlays live cn_stock_names.json ST guard
+            latest_date_str = latest_ts.strftime("%Y-%m-%d")
+            csv_latest = micro_recommend.generate_micro_picks(
+                out_dir=out_dir,
+                target_date=latest_date_str,
+                skip_fetch=True,
+                cache_dir=cache_dir,
+                models_dir=models_dir,
+            )
+            df_latest = pd.read_csv(csv_latest, keep_default_na=False)
+            picked_latest = set(df_latest["code"].tolist())
+            self.assertNotIn("SH600238", picked_latest)
+            self.assertNotIn("SH688999", picked_latest)
 
 
 if __name__ == "__main__":

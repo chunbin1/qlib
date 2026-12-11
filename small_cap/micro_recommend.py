@@ -160,10 +160,11 @@ def generate_micro_picks(
     b5 = lgb.Booster(model_file=str(mdir / "lgb_micro_5d.txt"))
     b10 = lgb.Booster(model_file=str(mdir / "lgb_micro_10d.txt"))
 
-    # Live ST / delisting-risk name guard layered on top of panel `is_st` on target_dt
-    live_st_row = pd.Series([is_st_name(names_map.get(c)) for c in codes], index=codes, dtype=bool)
+    # Live ST / delisting-risk name guard layered on top of panel `is_st` only on the latest panel date
     eff_is_st = panels.is_st.copy()
-    eff_is_st.loc[target_dt] = eff_is_st.loc[target_dt] | live_st_row
+    if target_dt == cal[-1]:
+        live_st_row = pd.Series([is_st_name(names_map.get(c)) for c in codes], index=codes, dtype=bool)
+        eff_is_st.loc[target_dt] = eff_is_st.loc[target_dt] | live_st_row
 
     base_elig = (
         (panels.amount_yuan > 0)
