@@ -94,7 +94,12 @@ def fetch_star50_latest(*, skip_fetch: bool = False) -> dict[str, Any]:
                 return {"date": last[0], "close": round(float(last[2]), 2), "change_pct": round(chg_pct, 2)}
         except Exception:
             pass
-    for csv_cand in (SH000688_CSV, Path("/Users/lee/code/qlib/outputs/star_market/sh000688.csv")):
+    candidates: list[Path] = []
+    env_csv = os.environ.get("QLIB_STAR50_CSV", "").strip()
+    if env_csv:
+        candidates.append(Path(env_csv).expanduser())
+    candidates.append(SH000688_CSV)
+    for csv_cand in candidates:
         if csv_cand.is_file():
             df = pd.read_csv(csv_cand)
             if len(df) >= 2:
@@ -190,20 +195,38 @@ def generate_picks(
     update_info: dict[str, Any] = {"skipped": bool(skip_fetch)}
     if not skip_fetch:
         print(f"[STAR Picks] Updating STAR Market daily bars in {data_dir}...", flush=True)
-        update_info = update_star_data(
-            target_date=target_date,
-            qlib_dir=data_dir,
-            allow_tencent_patch=not no_tencent_patch,
-            discover_new=discover_new,
-        )
-        print(
-            f"[STAR Picks] Data update done: latest={update_info.get('latest_date')}, "
-            f"bs_updated={update_info.get('official_updated_stocks', 0)}, "
-            f"new_ipos={update_info.get('new_stocks_added', 0)}, "
-            f"tx_patched={update_info.get('tencent_patched_stocks', 0)} "
-            f"({update_info.get('elapsed_sec', 0)}s)",
-            flush=True,
-        )
+        try:
+            update_info = update_star_data(
+                target_date=target_date,
+                qlib_dir=data_dir,
+                allow_tencent_patch=not no_tencent_patch,
+                discover_new=discover_new,
+            )
+            print(
+                f"[STAR Picks] Data update done: latest={update_info.get('latest_date')}, "
+                f"bs_updated={update_info.get('official_updated_stocks', 0)}, "
+                f"new_ipos={update_info.get('new_stocks_added', 0)}, "
+                f"tx_patched={update_info.get('tencent_patched_stocks', 0)} "
+                f"({update_info.get('elapsed_sec', 0)}s)",
+                flush=True,
+            )
+        except Exception as exc:
+            cal_file = data_dir / "calendars" / "day.txt"
+            star_file = data_dir / "instruments" / "star_market.txt"
+            has_local_star = (
+                cal_file.is_file()
+                and bool(cal_file.read_text(encoding="utf-8").strip())
+                and star_file.is_file()
+                and bool(star_file.read_text(encoding="utf-8").strip())
+            )
+            if not has_local_star:
+                raise
+            print(
+                f"[STAR Picks][警告] 行情更新失败（{exc}），回退使用本地 Qlib 历史数据。",
+                file=sys.stderr,
+                flush=True,
+            )
+            update_info = {"fallback_local": True, "error": str(exc)}
 
     qlib.init(provider_uri=str(data_dir), region=REG_CN)
     resolved_models_dir = resolve_models_dir(models_dir)
@@ -268,16 +291,16 @@ def generate_picks(
 
     ew_ret = r_mat.mean(axis=1).fillna(0.0)
     ew_nav = (1.0 + ew_ret).cumprod()
-    ew_ma20 = ew_nav.rolling(20, min_periods=1).mean()
-    ew_ma60 = ew_nav.rolling(60, min_periods=1).mean()
+    ew_ma20 = ew_nav.rolling(20, min_periods=20).mean()
+    ew_ma60 = ew_nav.rolling(60, min_periods=60).mean()
     stock_ma20 = c_mat.rolling(20, min_periods=15).mean()
     breadth20 = float((c_mat.loc[target_ts] > stock_ma20.loc[target_ts]).sum() / max(1, c_mat.loc[target_ts].notna().sum()))
 
     cur_ew = float(ew_nav.loc[target_ts])
     cur_ma20 = float(ew_ma20.loc[target_ts])
     cur_ma60 = float(ew_ma60.loc[target_ts])
-    a20 = cur_ew > cur_ma20
-    a60 = cur_ew > cur_ma60
+    a20 = bool(cur_ew > cur_ma20) if pd.notna(cur_ma20) else True
+    a60 = bool(cur_ew > cur_ma60) if pd.notna(cur_ma60) else True
     if a20 and a60:
         regime, target_exp, regime_label = "bull", 0.95, "多头满仓 (95%)"
     elif a20 or a60:
@@ -290,7 +313,7 @@ def generate_picks(
     f_ff = f_mat.ffill().replace(0.0, np.nan)
     raw_px = (c_ff.loc[target_ts] / f_ff.loc[target_ts]).reindex(day_feats.index)
     chg_1d = (r_mat.loc[target_ts] * 100.0).reindex(day_feats.index).where(~is_suspended, 0.0)
-    amt20_wan = (a_mat.rolling(20, min_periods=1).mean().loc[target_ts] / 10.0).reindex(day_feats.index)  # 千元 -> 万元
+    amt20_wan = (a_mat.rolling(20, min_periods=5).mean().loc[target_ts] / 10.0).reindex(day_feats.index)  # 千元 -> 万元
     liq_pct = amt20_wan.rank(pct=True)
 
     mom60_raw = (c_ff / c_ff.shift(60) - 1.0) / (r_mat.rolling(60, min_periods=30).std() * np.sqrt(252) + 0.05)

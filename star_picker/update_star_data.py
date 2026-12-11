@@ -14,7 +14,13 @@ Supports:
   1. BaoStock official daily bars (`adjustflag="3"` with `preclose` for exact ex-dividend/split continuity)
   2. Tencent post-close patch (`15:00+`, STAR share-vs-lot auto-detection, overwritten once BaoStock arrives)
   3. Calendar-aligned NaN padding for suspended trading days (never shifts dates)
-  4. Optional discovery of newly listed `SH688*` stocks (with `skip IPO 5d` in `instruments/star_market.txt`)
+  4. Optional discovery of newly listed `SH688*` / `SH689*` stocks (with `skip IPO 5d` in `instruments/star_market.txt`)
+
+Note:
+  `calendars/day.txt` is shared across all of `cn_data_full`. Appending new trading dates for
+  STAR Market advances the shared calendar tail while non-STAR bins and instruments remain
+  untouched; non-STAR callers should check their own instrument span (`instruments/*.txt`) or
+  data tail rather than assuming all non-STAR stocks have bars up to `calendars/day.txt[-1]`.
 """
 from __future__ import annotations
 
@@ -214,7 +220,7 @@ def fetch_baostock_bars_raw(
             file=sys.stderr,
             flush=True,
         )
-        return pd.DataFrame()
+        raise RuntimeError(f"BaoStock query failed for {bs_code} ({start_date}~{end_date}): {last_err}")
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows, columns=fields.split(","))
@@ -230,14 +236,14 @@ def fetch_baostock_bars_raw(
 
 
 def fetch_baostock_star_universe(day: str) -> dict[str, str]:
-    """Query BaoStock `query_all_stock(day)` and return `{SH688xxx: name}` for STAR Market."""
+    """Query BaoStock `query_all_stock(day)` and return `{SH688xxx/SH689xxx: name}` for STAR Market."""
     rs = bs.query_all_stock(day=day)
     if rs.error_code != "0":
         raise RuntimeError(f"query_all_stock({day}) failed: {rs.error_msg or rs.error_code}")
     out: dict[str, str] = {}
     while rs.next():
         row = rs.get_row_data()
-        if len(row) >= 3 and row[0].startswith("sh.688"):
+        if len(row) >= 3 and row[0].startswith(("sh.688", "sh.689")):
             qcode = bs_code_to_qlib(row[0])
             out[qcode] = row[2].strip()
     return out
@@ -319,10 +325,10 @@ def fetch_tencent_quotes(
 
 def _is_post_close_timestamp(ts: str) -> bool:
     """Return True iff Tencent quote timestamp `YYYYMMDDHHMMSS` is at or after 15:00."""
-    digits = "".join(ch for ch in (ts or "") if ch.isdigit())
-    if len(digits) < 12:
-        return True
-    hhmm = int(digits[8:12])
+    s = (ts or "").strip()
+    if not s or not s.isdigit() or len(s) < 12:
+        return False
+    hhmm = int(s[8:12])
     return hhmm >= 1500
 
 
@@ -464,6 +470,7 @@ def merge_stock_bins(
     *,
     anchor_cal_idx: int | None,
     truncate_after_anchor: bool,
+    pad_to_idx: int | None = None,
 ) -> tuple[int, int] | None:
     """Write normalized bars into calendar-aligned `.day.bin` files atomically.
 
@@ -472,29 +479,42 @@ def merge_stock_bins(
     Returns `(start_idx, end_idx)` on success or `None` if no bars were written.
     """
     valid_items = [(date_to_idx[d], vals) for d, vals in norm_bars.items() if d in date_to_idx]
-    if not valid_items:
-        return None
     valid_items.sort(key=lambda x: x[0])
-    max_new_idx = valid_items[-1][0]
-    min_new_idx = valid_items[0][0]
 
     existing_bins: dict[str, tuple[int, np.ndarray] | None] = {
         field: _read_bin(feat_dir / f"{field}.day.bin") for field in BIN_FIELDS
     }
     close_existing = existing_bins["close"]
 
-    if close_existing is not None:
+    if not valid_items:
+        if close_existing is None or pad_to_idx is None:
+            return None
         start_idx = close_existing[0]
         old_end_idx = start_idx + len(close_existing[1]) - 1
         if truncate_after_anchor and anchor_cal_idx is not None:
             keep_end_idx = min(old_end_idx, anchor_cal_idx)
         else:
             keep_end_idx = old_end_idx
-        new_end_idx = max(keep_end_idx, max_new_idx)
+        new_end_idx = max(keep_end_idx, pad_to_idx)
+        if not truncate_after_anchor and new_end_idx <= old_end_idx:
+            return start_idx, old_end_idx
+        new_len = new_end_idx - start_idx + 1
+    elif close_existing is not None:
+        max_new_idx = valid_items[-1][0]
+        start_idx = close_existing[0]
+        old_end_idx = start_idx + len(close_existing[1]) - 1
+        if truncate_after_anchor and anchor_cal_idx is not None:
+            keep_end_idx = min(old_end_idx, anchor_cal_idx)
+        else:
+            keep_end_idx = old_end_idx
+        target_end = max(max_new_idx, pad_to_idx) if pad_to_idx is not None else max_new_idx
+        new_end_idx = max(keep_end_idx, target_end)
         new_len = new_end_idx - start_idx + 1
     else:
+        min_new_idx = valid_items[0][0]
+        max_new_idx = valid_items[-1][0]
         start_idx = min_new_idx
-        new_end_idx = max_new_idx
+        new_end_idx = max(max_new_idx, pad_to_idx) if pad_to_idx is not None else max_new_idx
         new_len = new_end_idx - start_idx + 1
         keep_end_idx = start_idx - 1
 
@@ -549,6 +569,8 @@ def _update_instruments_files(
             seen_all.add(code)
             if code in updated_star_end:
                 next_all.append((code, s_dt, max(e_dt, updated_star_end[code])))
+            elif code in new_all_entries:
+                next_all.append((code, s_dt, max(e_dt, new_all_entries[code][1])))
             else:
                 next_all.append((code, s_dt, e_dt))
         for code, (s_dt, e_dt) in sorted(new_all_entries.items()):
@@ -590,9 +612,18 @@ def update_star_data(
     if prev_official_date not in cal:
         prev_official_date = official_cal[-1] if official_cal else cal[-1]
 
-    # Active STAR stocks: those whose end_date >= prev_max_star_end (preserves delisted stocks untouched)
+    prev_failed_codes: set[str] = {str(c).upper() for c in (meta.get("failed_codes") or [])}
+    pending_ipos: dict[str, str] = {
+        str(k).upper(): str(v) for k, v in (meta.get("pending_ipos") or {}).items()
+    }
+
+    # Active STAR stocks: end_date >= prev_max_star_end OR in failed_codes (preserves delisted stocks untouched)
+    known_star_codes = {code for code, _, _ in star_rows}
     prev_max_star_end = max(e_dt for _, _, e_dt in star_rows)
-    active_star_codes = sorted({code for code, _, e_dt in star_rows if e_dt >= prev_max_star_end})
+    active_star_codes = sorted(
+        {code for code, _, e_dt in star_rows if e_dt >= prev_max_star_end}
+        | (prev_failed_codes & known_star_codes)
+    )
     if max_stocks is not None and max_stocks > 0:
         active_star_codes = active_star_codes[:max_stocks]
 
@@ -613,6 +644,7 @@ def update_star_data(
     updated_star_end: dict[str, str] = {}
     new_star_entries: dict[str, tuple[str, str]] = {}
     new_all_entries: dict[str, tuple[str, str]] = {}
+    failed_codes: set[str] = set(prev_failed_codes)
     bs_logged_in = False
 
     # 1. Official BaoStock incremental update
@@ -636,7 +668,10 @@ def update_star_data(
             )
 
         need_official_sync = baostock_available and (
-            bool(bs_new_dates) or any(d <= bs_latest_date for d in patched_dates)
+            bool(bs_new_dates)
+            or any(d <= bs_latest_date for d in patched_dates)
+            or bool(prev_failed_codes)
+            or bool(pending_ipos)
         )
         if need_official_sync:
             # Append new official trading dates to calendar BEFORE writing bins
@@ -647,8 +682,9 @@ def update_star_data(
                 _write_calendar(qdir, cal)
             date_to_idx = {d: i for i, d in enumerate(cal)}
             prev_official_idx = date_to_idx[prev_official_date]
+            bs_latest_idx = date_to_idx[bs_latest_date]
 
-            # Optional weekly discovery of newly listed SH688* stocks
+            # Optional weekly discovery of newly listed SH688* / SH689* stocks
             last_disc = meta.get("last_discovery_date")
             should_discover = discover_new or (
                 max_stocks is None
@@ -664,8 +700,9 @@ def update_star_data(
                     live_star = fetch_baostock_star_universe(bs_latest_date)
                     if live_star:
                         stock_names.update(live_star)
-                        known_star = {code for code, _, _ in star_rows}
-                        new_ipo_codes = sorted(c for c in live_star if c not in known_star)
+                        new_ipo_codes = sorted(
+                            c for c in live_star if c not in known_star_codes and c not in pending_ipos
+                        )
                         meta["last_discovery_date"] = bs_latest_date
                         print(
                             f"[STAR Updater] 发现科创板活跃标的 {len(live_star)} 只（新上市候选 {len(new_ipo_codes)} 只）。",
@@ -689,36 +726,44 @@ def update_star_data(
                 anchor_idx, anchor_info = anchor_res
                 anchor_date = str(anchor_info["date"])
 
-                df_raw = fetch_baostock_bars_raw(qlib_to_bs_code(qcode), anchor_date, bs_latest_date)
-                if df_raw.empty:
+                try:
+                    df_raw = fetch_baostock_bars_raw(qlib_to_bs_code(qcode), anchor_date, bs_latest_date)
+                except Exception as exc:
+                    failed_codes.add(qcode)
+                    print(
+                        f"[STAR Updater][警告] 拉取 {qcode} 失败（保持原结束日期，下次重试）：{exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     continue
 
                 # Sanity-check anchor overlap price
-                overlap = df_raw[df_raw["date"] == anchor_date]
-                if not overlap.empty:
-                    bs_anchor_px = float(overlap.iloc[0]["close"])
-                    qlib_anchor_px = float(anchor_info["raw_close"])
-                    if qlib_anchor_px > 0 and abs(bs_anchor_px - qlib_anchor_px) / qlib_anchor_px > 0.02:
-                        print(
-                            f"[STAR Updater][警告] {qcode} 锚点 {anchor_date} 价格偏差较大 "
-                            f"(BaoStock={bs_anchor_px:.2f} vs Qlib={qlib_anchor_px:.2f})",
-                            file=sys.stderr,
-                            flush=True,
-                        )
+                if not df_raw.empty:
+                    overlap = df_raw[df_raw["date"] == anchor_date]
+                    if not overlap.empty:
+                        bs_anchor_px = float(overlap.iloc[0]["close"])
+                        qlib_anchor_px = float(anchor_info["raw_close"])
+                        if qlib_anchor_px > 0 and abs(bs_anchor_px - qlib_anchor_px) / qlib_anchor_px > 0.02:
+                            print(
+                                f"[STAR Updater][警告] {qcode} 锚点 {anchor_date} 价格偏差较大 "
+                                f"(BaoStock={bs_anchor_px:.2f} vs Qlib={qlib_anchor_px:.2f})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
 
                 norm_bars = compute_normalized_bars(df_raw, anchor_info)
-                if not norm_bars:
-                    continue
                 written = merge_stock_bins(
                     feat_dir,
                     date_to_idx,
                     norm_bars,
                     anchor_cal_idx=anchor_idx,
                     truncate_after_anchor=bool(patched_dates),
+                    pad_to_idx=bs_latest_idx,
                 )
+                failed_codes.discard(qcode)
+                updated_star_end[qcode] = bs_latest_date
                 if written is not None:
                     official_updated_stocks += 1
-                    updated_star_end[qcode] = max(norm_bars.keys())
 
                 if idx % 100 == 0 or idx == total_n:
                     print(
@@ -727,11 +772,23 @@ def update_star_data(
                         flush=True,
                     )
 
-            # Initialize brand-new IPO stocks discovered by BaoStock
-            if new_ipo_codes:
-                ipo_probe_start = (dt.date.fromisoformat(bs_latest_date) - dt.timedelta(days=365)).isoformat()
-                for qcode in new_ipo_codes:
-                    df_ipo = fetch_baostock_bars_raw(qlib_to_bs_code(qcode), ipo_probe_start, bs_latest_date)
+            # Initialize & update pending/newly-discovered IPO stocks
+            ipo_candidates = sorted((set(pending_ipos.keys()) | set(new_ipo_codes)) - known_star_codes)
+            if ipo_candidates:
+                default_ipo_start = (dt.date.fromisoformat(bs_latest_date) - dt.timedelta(days=365)).isoformat()
+                for qcode in ipo_candidates:
+                    ipo_probe_start = pending_ipos.get(qcode, default_ipo_start)
+                    try:
+                        df_ipo = fetch_baostock_bars_raw(qlib_to_bs_code(qcode), ipo_probe_start, bs_latest_date)
+                    except Exception as exc:
+                        failed_codes.add(qcode)
+                        print(
+                            f"[STAR Updater][警告] 拉取新股 {qcode} 失败（将在下次重试）：{exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
+                    failed_codes.discard(qcode)
                     if df_ipo.empty:
                         continue
                     norm_bars = compute_normalized_bars(df_ipo, anchor=None)
@@ -747,14 +804,18 @@ def update_star_data(
                         norm_bars,
                         anchor_cal_idx=None,
                         truncate_after_anchor=False,
+                        pad_to_idx=bs_latest_idx,
                     )
                     if written is not None:
-                        new_stocks_added += 1
-                        new_all_entries[qcode] = (bar_dates[0], bar_dates[-1])
+                        new_all_entries[qcode] = (bar_dates[0], bs_latest_date)
                         # Match cn_data_full `skip IPO 5d` convention in star_market.txt
                         if len(bar_dates) > IPO_SKIP_DAYS:
-                            new_star_entries[qcode] = (bar_dates[IPO_SKIP_DAYS], bar_dates[-1])
-                        active_star_codes.append(qcode)
+                            new_star_entries[qcode] = (bar_dates[IPO_SKIP_DAYS], bs_latest_date)
+                            pending_ipos.pop(qcode, None)
+                            new_stocks_added += 1
+                            active_star_codes.append(qcode)
+                        else:
+                            pending_ipos[qcode] = bar_dates[0]
 
             if updated_star_end or new_star_entries or new_all_entries:
                 _update_instruments_files(qdir, star_rows, updated_star_end, new_star_entries, new_all_entries)
@@ -762,10 +823,13 @@ def update_star_data(
             if stock_names:
                 _write_text_atomic(names_path, json.dumps(stock_names, ensure_ascii=False, indent=2))
 
-            patched_dates = {d for d in patched_dates if d > bs_latest_date}
-            prev_official_date = bs_latest_date
-            meta["official_end_date"] = bs_latest_date
+            if not failed_codes:
+                patched_dates = {d for d in patched_dates if d > bs_latest_date}
+                prev_official_date = bs_latest_date
+            meta["official_end_date"] = prev_official_date
             meta["patched_dates"] = sorted(patched_dates)
+            meta["failed_codes"] = sorted(failed_codes)
+            meta["pending_ipos"] = dict(sorted(pending_ipos.items()))
             _save_updater_meta(qdir, meta)
     finally:
         if bs_logged_in:
@@ -870,6 +934,9 @@ def update_star_data(
                     if tencent_patched_stocks > 0:
                         tencent_patched_today = True
                         patched_dates.add(target_dt)
+                        for qcode in active_star_codes:
+                            if qcode not in tx_updated_end and qcode not in failed_codes:
+                                tx_updated_end[qcode] = target_dt
                         _update_instruments_files(qdir, star_rows, tx_updated_end, {}, {})
                         meta["official_end_date"] = prev_official_date
                         meta["patched_dates"] = sorted(patched_dates)

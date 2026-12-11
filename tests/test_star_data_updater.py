@@ -396,6 +396,235 @@ class TestStarDataUpdater(unittest.TestCase):
         self.assertTrue(upd._is_post_close_timestamp("20261211150000"))
         self.assertTrue(upd._is_post_close_timestamp("20261211161403"))
 
+    def test_tencent_patch_rejects_short_or_malformed_timestamp(self) -> None:
+        self.assertFalse(upd._is_post_close_timestamp(""))
+        self.assertFalse(upd._is_post_close_timestamp(None))  # type: ignore[arg-type]
+        self.assertFalse(upd._is_post_close_timestamp("20261211"))
+        self.assertFalse(upd._is_post_close_timestamp("20261211150"))
+        self.assertFalse(upd._is_post_close_timestamp("20261211abc5000"))
+        self.assertFalse(upd._is_post_close_timestamp("20261211-1500"))
+
+    def test_suspended_stock_stays_active_and_resumes_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qdir = _seed_temp_qlib(Path(td))
+
+            def fake_bs_day1(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 4000.0, "high": 4010.0, "low": 3990.0, "close": 4000.0, "preclose": 3990.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.25},
+                            {"date": "2026-12-01", "open": 4010.0, "high": 4020.0, "low": 4000.0, "close": 4015.0, "preclose": 4000.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.37},
+                        ]
+                    )
+                if bs_code == "sh.688981":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 133.0, "high": 140.0, "low": 131.6, "close": 135.68, "preclose": 134.42, "volume": 89_472_585.0, "amount": 12_111_028_696.0, "pctChg": 0.94},
+                            {"date": "2026-12-01", "open": 136.0, "high": 141.0, "low": 135.0, "close": 140.00, "preclose": 135.68, "volume": 60_000_000.0, "amount": 8_340_000_000.0, "pctChg": 3.18},
+                        ]
+                    )
+                # sh.688617 is suspended on 2026-12-01 (0-vol filtered out -> only anchor bar returned)
+                if bs_code == "sh.688617":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 280.5, "high": 292.2, "low": 272.3, "close": 291.31, "preclose": 280.70, "volume": 2_362_326.0, "amount": 675_835_303.0, "pctChg": 3.78},
+                        ]
+                    )
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_day1),
+            ):
+                upd.update_star_data(target_date="2026-12-01", qlib_dir=qdir, allow_tencent_patch=False)
+
+            star_rows = dict((c, e) for c, _, e in upd._read_instruments_file(qdir / "instruments" / "star_market.txt"))
+            self.assertEqual(star_rows["SH688617"], "2026-12-01")
+            c_617 = upd._read_bin(qdir / "features" / "sh688617" / "close.day.bin")
+            assert c_617 is not None
+            self.assertEqual(len(c_617[1]), 4)
+            self.assertTrue(np.isnan(c_617[1][3]))
+
+            # Day 2: SH688617 resumes trading
+            def fake_bs_day2(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-12-01", "open": 4010.0, "high": 4020.0, "low": 4000.0, "close": 4015.0, "preclose": 4000.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.37},
+                            {"date": "2026-12-02", "open": 4015.0, "high": 4030.0, "low": 4010.0, "close": 4025.0, "preclose": 4015.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.25},
+                        ]
+                    )
+                if bs_code == "sh.688981":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-12-01", "open": 136.0, "high": 141.0, "low": 135.0, "close": 140.00, "preclose": 135.68, "volume": 60_000_000.0, "amount": 8_340_000_000.0, "pctChg": 3.18},
+                            {"date": "2026-12-02", "open": 140.5, "high": 145.5, "low": 139.0, "close": 144.88, "preclose": 140.00, "volume": 51_000_000.0, "amount": 7_300_000_000.0, "pctChg": 3.49},
+                        ]
+                    )
+                if bs_code == "sh.688617":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 280.5, "high": 292.2, "low": 272.3, "close": 291.31, "preclose": 280.70, "volume": 2_362_326.0, "amount": 675_835_303.0, "pctChg": 3.78},
+                            {"date": "2026-12-02", "open": 292.0, "high": 302.0, "low": 290.0, "close": 298.00, "preclose": 291.31, "volume": 2_100_000.0, "amount": 625_800_000.0, "pctChg": 2.30},
+                        ]
+                    )
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_day2),
+            ):
+                upd.update_star_data(target_date="2026-12-02", qlib_dir=qdir, allow_tencent_patch=False)
+
+            star_rows2 = dict((c, e) for c, _, e in upd._read_instruments_file(qdir / "instruments" / "star_market.txt"))
+            self.assertEqual(star_rows2["SH688617"], "2026-12-02")
+            c_617_2 = upd._read_bin(qdir / "features" / "sh688617" / "close.day.bin")
+            f_617_2 = upd._read_bin(qdir / "features" / "sh688617" / "factor.day.bin")
+            assert c_617_2 and f_617_2
+            self.assertEqual(len(c_617_2[1]), 5)
+            self.assertTrue(np.isnan(c_617_2[1][3]))
+            self.assertTrue(math.isclose(float(c_617_2[1][4] / f_617_2[1][4]), 298.00, rel_tol=1e-4))
+
+    def test_partial_baostock_failure_preserves_progress_and_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qdir = _seed_temp_qlib(Path(td))
+            # Simulate prior Tencent patch on 2026-12-01 while official_end_date is 2026-11-30
+            upd._write_calendar(qdir, ["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"])
+            upd._save_updater_meta(
+                qdir,
+                {"official_end_date": "2026-11-30", "patched_dates": ["2026-12-01"]},
+            )
+
+            def fake_bs_partial_fail(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 4000.0, "high": 4010.0, "low": 3990.0, "close": 4000.0, "preclose": 3990.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.25},
+                            {"date": "2026-12-01", "open": 4010.0, "high": 4020.0, "low": 4000.0, "close": 4015.0, "preclose": 4000.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.37},
+                        ]
+                    )
+                if bs_code == "sh.688981":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 133.0, "high": 140.0, "low": 131.6, "close": 135.68, "preclose": 134.42, "volume": 89_472_585.0, "amount": 12_111_028_696.0, "pctChg": 0.94},
+                            {"date": "2026-12-01", "open": 136.0, "high": 141.0, "low": 135.0, "close": 140.00, "preclose": 135.68, "volume": 60_000_000.0, "amount": 8_340_000_000.0, "pctChg": 3.18},
+                        ]
+                    )
+                if bs_code == "sh.688617":
+                    raise RuntimeError("transient baostock timeout")
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_partial_fail),
+            ):
+                upd.update_star_data(target_date="2026-12-01", qlib_dir=qdir, allow_tencent_patch=False)
+
+            meta1 = upd._load_updater_meta(qdir)
+            self.assertEqual(meta1["official_end_date"], "2026-11-30")
+            self.assertEqual(meta1["patched_dates"], ["2026-12-01"])
+            self.assertEqual(meta1["failed_codes"], ["SH688617"])
+            star_rows1 = dict((c, e) for c, _, e in upd._read_instruments_file(qdir / "instruments" / "star_market.txt"))
+            self.assertEqual(star_rows1["SH688981"], "2026-12-01")
+            self.assertEqual(star_rows1["SH688617"], "2026-11-30")
+
+            # Retry run: SH688617 succeeds -> recovers, official_end_date advances, patched_dates cleared
+            def fake_bs_recover(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.688617":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 280.5, "high": 292.2, "low": 272.3, "close": 291.31, "preclose": 280.70, "volume": 2_362_326.0, "amount": 675_835_303.0, "pctChg": 3.78},
+                            {"date": "2026-12-01", "open": 292.0, "high": 302.0, "low": 290.0, "close": 300.00, "preclose": 291.31, "volume": 2_000_000.0, "amount": 596_000_000.0, "pctChg": 2.98},
+                        ]
+                    )
+                return fake_bs_partial_fail(bs_code, start_date, end_date, **kwargs)
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_recover),
+            ):
+                upd.update_star_data(target_date="2026-12-01", qlib_dir=qdir, allow_tencent_patch=False)
+
+            meta2 = upd._load_updater_meta(qdir)
+            self.assertEqual(meta2["official_end_date"], "2026-12-01")
+            self.assertEqual(meta2["patched_dates"], [])
+            self.assertEqual(meta2["failed_codes"], [])
+            star_rows2 = dict((c, e) for c, _, e in upd._read_instruments_file(qdir / "instruments" / "star_market.txt"))
+            self.assertEqual(star_rows2["SH688617"], "2026-12-01")
+
+    def test_sh689_pending_ipo_tracked_and_promoted_after_5_days(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qdir = _seed_temp_qlib(Path(td))
+            dates_phase1 = ["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"]
+            ipo_dates_phase1 = ["2026-11-30", "2026-12-01", "2026-12-02"]  # 3 bars <= IPO_SKIP_DAYS (5)
+
+            def fake_bs_phase1(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [{"date": d, "open": 4000, "high": 4010, "low": 3990, "close": 4000, "preclose": 4000, "volume": 1e8, "amount": 4e11, "pctChg": 0.0} for d in dates_phase1]
+                    )
+                if bs_code == "sh.689001":
+                    return pd.DataFrame(
+                        [
+                            {"date": d, "open": 30.0 + i, "high": 32.0 + i, "low": 29.0 + i, "close": 30.0 + i, "preclose": 30.0 + max(0, i - 1), "volume": 1_000_000.0, "amount": (30.0 + i) * 1_000_000.0, "pctChg": 1.0}
+                            for i, d in enumerate(ipo_dates_phase1)
+                        ]
+                    )
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_phase1),
+                patch.object(upd, "fetch_baostock_star_universe", return_value={"SH688981": "中芯国际", "SH688617": "惠泰医疗", "SH689001": "科创689新股"}),
+            ):
+                info1 = upd.update_star_data(target_date="2026-12-02", qlib_dir=qdir, allow_tencent_patch=False, discover_new=True)
+
+            self.assertEqual(info1["new_stocks_added"], 0)
+            star_codes1 = {c for c, _, _ in upd._read_instruments_file(qdir / "instruments" / "star_market.txt")}
+            all_codes1 = {c for c, _, _ in upd._read_instruments_file(qdir / "instruments" / "all.txt")}
+            self.assertNotIn("SH689001", star_codes1)
+            self.assertIn("SH689001", all_codes1)
+            meta1 = upd._load_updater_meta(qdir)
+            self.assertEqual(meta1["pending_ipos"], {"SH689001": "2026-11-30"})
+
+            # Phase 2: 3 more trading days arrive (6 bars total > 5), discover_new=False -> promoted from pending_ipos
+            dates_phase2 = dates_phase1 + ["2026-12-03", "2026-12-04", "2026-12-07"]
+            ipo_dates_phase2 = ipo_dates_phase1 + ["2026-12-03", "2026-12-04", "2026-12-07"]
+
+            def fake_bs_phase2(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [{"date": d, "open": 4000, "high": 4010, "low": 3990, "close": 4000, "preclose": 4000, "volume": 1e8, "amount": 4e11, "pctChg": 0.0} for d in dates_phase2]
+                    )
+                if bs_code == "sh.689001":
+                    return pd.DataFrame(
+                        [
+                            {"date": d, "open": 30.0 + i, "high": 32.0 + i, "low": 29.0 + i, "close": 30.0 + i, "preclose": 30.0 + max(0, i - 1), "volume": 1_000_000.0, "amount": (30.0 + i) * 1_000_000.0, "pctChg": 1.0}
+                            for i, d in enumerate(ipo_dates_phase2)
+                        ]
+                    )
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_phase2),
+            ):
+                info2 = upd.update_star_data(target_date="2026-12-07", qlib_dir=qdir, allow_tencent_patch=False, discover_new=False)
+
+            self.assertEqual(info2["new_stocks_added"], 1)
+            star_lines2 = (qdir / "instruments" / "star_market.txt").read_text(encoding="utf-8").splitlines()
+            all_lines2 = (qdir / "instruments" / "all.txt").read_text(encoding="utf-8").splitlines()
+            self.assertIn("SH689001\t2026-12-07\t2026-12-07", star_lines2)
+            self.assertIn("SH689001\t2026-11-30\t2026-12-07", all_lines2)
+            meta2 = upd._load_updater_meta(qdir)
+            self.assertEqual(meta2["pending_ipos"], {})
+
     def test_fetch_star50_respects_skip_fetch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             csv_file = Path(td) / "sh000688.csv"
