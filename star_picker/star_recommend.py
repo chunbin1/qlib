@@ -299,14 +299,22 @@ def generate_picks(
     cur_ew = float(ew_nav.loc[target_ts])
     cur_ma20 = float(ew_ma20.loc[target_ts])
     cur_ma60 = float(ew_ma60.loc[target_ts])
-    a20 = bool(cur_ew > cur_ma20) if pd.notna(cur_ma20) else True
-    a60 = bool(cur_ew > cur_ma60) if pd.notna(cur_ma60) else True
-    if a20 and a60:
-        regime, target_exp, regime_label = "bull", 0.95, "多头满仓 (95%)"
-    elif a20 or a60:
+    if pd.isna(cur_ma20) or pd.isna(cur_ma60):
+        print(
+            f"[STAR Picks][警告] 等权均线数据不足 (MA20={cur_ma20}, MA60={cur_ma60})，回退为震荡半仓 neutral (50%)。",
+            file=sys.stderr,
+            flush=True,
+        )
         regime, target_exp, regime_label = "neutral", 0.50, "震荡半仓 (50%)"
     else:
-        regime, target_exp, regime_label = "bear", 0.0, "空仓防守 (0%)"
+        a20 = bool(cur_ew > cur_ma20)
+        a60 = bool(cur_ew > cur_ma60)
+        if a20 and a60:
+            regime, target_exp, regime_label = "bull", 0.95, "多头满仓 (95%)"
+        elif a20 or a60:
+            regime, target_exp, regime_label = "neutral", 0.50, "震荡半仓 (50%)"
+        else:
+            regime, target_exp, regime_label = "bear", 0.0, "空仓防守 (0%)"
 
     is_suspended = (c_mat.loc[target_ts].isna() | (v_mat.loc[target_ts].fillna(0.0) <= 0.0)).reindex(day_feats.index).fillna(True)
     c_ff = c_mat.ffill()
@@ -375,11 +383,11 @@ def generate_picks(
         "regime": regime,
         "regime_label": regime_label,
         "target_exposure": target_exp,
-        "ew_nav": round(cur_ew, 4),
-        "ew_ma20": round(cur_ma20, 4),
-        "ew_ma60": round(cur_ma60, 4),
-        "ew_vs_ma20_pct": round((cur_ew / cur_ma20 - 1.0) * 100.0, 2) if cur_ma20 > 0 else 0.0,
-        "ew_vs_ma60_pct": round((cur_ew / cur_ma60 - 1.0) * 100.0, 2) if cur_ma60 > 0 else 0.0,
+        "ew_nav": round(cur_ew, 4) if pd.notna(cur_ew) else None,
+        "ew_ma20": round(cur_ma20, 4) if pd.notna(cur_ma20) else None,
+        "ew_ma60": round(cur_ma60, 4) if pd.notna(cur_ma60) else None,
+        "ew_vs_ma20_pct": round((cur_ew / cur_ma20 - 1.0) * 100.0, 2) if pd.notna(cur_ma20) and cur_ma20 > 0 else None,
+        "ew_vs_ma60_pct": round((cur_ew / cur_ma60 - 1.0) * 100.0, 2) if pd.notna(cur_ma60) and cur_ma60 > 0 else None,
         "ew_change_pct": round(float(ew_ret.loc[target_ts]) * 100.0, 2),
         "breadth20_pct": round(breadth20 * 100.0, 1),
         "star50": star50_info,
@@ -390,15 +398,17 @@ def generate_picks(
         "update_info": update_info,
     }
     meta_path = out_dir / f"picks_{target_date}.meta.json"
-    meta_path.write_text(json.dumps(meta_out, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta_path.write_text(json.dumps(meta_out, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
     # Brief readable Markdown report
     top20 = safe_liq30.head(20)
+    ma20_str = f"{meta_out['ew_vs_ma20_pct']:+.2f}%" if meta_out["ew_vs_ma20_pct"] is not None else "N/A"
+    ma60_str = f"{meta_out['ew_vs_ma60_pct']:+.2f}%" if meta_out["ew_vs_ma60_pct"] is not None else "N/A"
     md_lines = [
         f"# 科创板选股与风控信号（{target_date}）",
         "",
         f"- **仓位状态机**：`{regime_label}`（目标仓位 `{int(target_exp*100)}%`）",
-        f"- **复权科创等权**：`{cur_ew:.4f}`（相对 MA20 `{meta_out['ew_vs_ma20_pct']:+.2f}%`，相对 MA60 `{meta_out['ew_vs_ma60_pct']:+.2f}%`，市场宽度 `{meta_out['breadth20_pct']}%`）",
+        f"- **复权科创等权**：`{cur_ew:.4f}`（相对 MA20 `{ma20_str}`，相对 MA60 `{ma60_str}`，市场宽度 `{meta_out['breadth20_pct']}%`）",
         f"- **科创50**：`{star50_info.get('close')}`（`{star50_info.get('change_pct')}%`）",
         f"- **安全池规模**：全池 {len(out_df)} 只 → 流动前30% {meta_out['liq30_count']} 只 → 双5d排雷后安全池 {meta_out['liq30_safe_count']} 只",
         "",

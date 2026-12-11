@@ -643,6 +643,148 @@ class TestStarDataUpdater(unittest.TestCase):
             self.assertEqual(info["close"], 1394.81)
             self.assertEqual(info["change_pct"], 1.0)
 
+    def test_failed_new_ipo_registered_in_pending_ipos_and_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qdir = _seed_temp_qlib(Path(td))
+            dates_phase1 = ["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
+
+            def fake_bs_fail_ipo(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [{"date": d, "open": 4000, "high": 4010, "low": 3990, "close": 4000, "preclose": 4000, "volume": 1e8, "amount": 4e11, "pctChg": 0.0} for d in dates_phase1]
+                    )
+                if bs_code == "sh.688100":
+                    raise RuntimeError("transient ipo fetch timeout")
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_fail_ipo),
+                patch.object(upd, "fetch_baostock_star_universe", return_value={"SH688981": "中芯国际", "SH688617": "惠泰医疗", "SH688100": "失败新股"}),
+            ):
+                upd.update_star_data(target_date="2026-12-04", qlib_dir=qdir, allow_tencent_patch=False, discover_new=True)
+
+            meta1 = upd._load_updater_meta(qdir)
+            self.assertEqual(meta1["official_end_date"], "2026-11-30")
+            self.assertEqual(meta1["failed_codes"], ["SH688100"])
+            self.assertIn("SH688100", meta1["pending_ipos"])
+            self.assertEqual(meta1["last_discovery_date"], "2026-12-04")
+
+            # Next run with discover_new=False (< 7 days): pending_ipos triggers retry without waiting 7 days
+            def fake_bs_recover_ipo(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.688100":
+                    return pd.DataFrame(
+                        [
+                            {"date": d, "open": 40.0 + i, "high": 42.0 + i, "low": 39.0 + i, "close": 40.0 + i, "preclose": 40.0 + max(0, i - 1), "volume": 1_000_000.0, "amount": (40.0 + i) * 1_000_000.0, "pctChg": 1.0}
+                            for i, d in enumerate(dates_phase1)
+                        ]
+                    )
+                return fake_bs_fail_ipo(bs_code, start_date, end_date, **kwargs)
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs_recover_ipo),
+            ):
+                info2 = upd.update_star_data(target_date="2026-12-04", qlib_dir=qdir, allow_tencent_patch=False, discover_new=False)
+
+            self.assertEqual(info2["new_stocks_added"], 1)
+            meta2 = upd._load_updater_meta(qdir)
+            self.assertEqual(meta2["official_end_date"], "2026-12-04")
+            self.assertEqual(meta2["failed_codes"], [])
+            self.assertEqual(meta2["pending_ipos"], {})
+            star_codes2 = {c for c, _, _ in upd._read_instruments_file(qdir / "instruments" / "star_market.txt")}
+            self.assertIn("SH688100", star_codes2)
+
+    def test_missing_anchor_recorded_in_failed_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qdir = _seed_temp_qlib(Path(td))
+            # Corrupt SH688617 so _read_stock_anchor returns None
+            (qdir / "features" / "sh688617" / "close.day.bin").unlink()
+
+            def fake_bs(bs_code: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+                if bs_code == "sh.000300":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 4000.0, "high": 4010.0, "low": 3990.0, "close": 4000.0, "preclose": 3990.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.25},
+                            {"date": "2026-12-01", "open": 4010.0, "high": 4020.0, "low": 4000.0, "close": 4015.0, "preclose": 4000.0, "volume": 1e8, "amount": 4e11, "pctChg": 0.37},
+                        ]
+                    )
+                if bs_code == "sh.688981":
+                    return pd.DataFrame(
+                        [
+                            {"date": "2026-11-30", "open": 133.0, "high": 140.0, "low": 131.6, "close": 135.68, "preclose": 134.42, "volume": 89_472_585.0, "amount": 12_111_028_696.0, "pctChg": 0.94},
+                            {"date": "2026-12-01", "open": 136.0, "high": 141.0, "low": 135.0, "close": 140.00, "preclose": 135.68, "volume": 60_000_000.0, "amount": 8_340_000_000.0, "pctChg": 3.18},
+                        ]
+                    )
+                return pd.DataFrame()
+
+            with (
+                patch.object(upd, "baostock_login_with_retry", return_value=None),
+                patch.object(upd.bs, "logout", return_value=SimpleNamespace(error_code="0")),
+                patch.object(upd, "fetch_baostock_bars_raw", side_effect=fake_bs),
+            ):
+                upd.update_star_data(target_date="2026-12-01", qlib_dir=qdir, allow_tencent_patch=False)
+
+            meta = upd._load_updater_meta(qdir)
+            self.assertEqual(meta["failed_codes"], ["SH688617"])
+            self.assertEqual(meta["official_end_date"], "2026-11-30")
+            star_rows = dict((c, e) for c, _, e in upd._read_instruments_file(qdir / "instruments" / "star_market.txt"))
+            self.assertEqual(star_rows["SH688981"], "2026-12-01")
+            self.assertEqual(star_rows["SH688617"], "2026-11-30")
+
+    def test_nan_ma_defaults_to_neutral_and_writes_null_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qdir = _seed_temp_qlib(root)
+            models_dir = root / "models"
+            models_dir.mkdir()
+            (models_dir / "model_meta.json").write_text(json.dumps({"version": "test-v1"}), encoding="utf-8")
+            (models_dir / "lgb_dual20_pure_5d_features.json").write_text(json.dumps(["f1"]), encoding="utf-8")
+            (models_dir / "lgb_star_plus_5d_features.json").write_text(json.dumps(["f1"]), encoding="utf-8")
+            (models_dir / "lgb_dual20_pure_5d.txt").write_text("dummy", encoding="utf-8")
+            (models_dir / "lgb_star_plus_5d.txt").write_text("dummy", encoding="utf-8")
+
+            target_ts = pd.Timestamp("2026-11-30")
+            idx = pd.MultiIndex.from_tuples(
+                [(target_ts, "SH688617"), (target_ts, "SH688981")],
+                names=["datetime", "instrument"],
+            )
+            fake_panel = pd.DataFrame({"f1": [0.1, 0.2]}, index=idx)
+
+            class _FakeBooster:
+                def __init__(self, model_file: str) -> None:
+                    self.model_file = model_file
+
+                def predict(self, df: pd.DataFrame) -> np.ndarray:
+                    return np.linspace(0.1, 0.9, len(df))
+
+            out_dir = root / "out"
+            with (
+                patch.object(star_rec.lgb_exp, "load_panel", return_value=(fake_panel, ["f1"])),
+                patch.object(star_rec.lgb, "Booster", side_effect=_FakeBooster),
+                patch.object(star_rec, "score_tr_5d", return_value=None),
+                patch.object(star_rec, "fetch_star50_latest", return_value={"date": "2026-11-30", "close": 1000.0, "change_pct": 0.5}),
+            ):
+                star_rec.generate_picks(
+                    out_dir,
+                    target_date="2026-11-30",
+                    skip_fetch=True,
+                    qlib_dir=qdir,
+                    models_dir=models_dir,
+                )
+
+            meta_text = (out_dir / "picks_2026-11-30.meta.json").read_text(encoding="utf-8")
+            self.assertNotIn("NaN", meta_text)
+            meta = json.loads(meta_text)
+            self.assertEqual(meta["regime"], "neutral")
+            self.assertEqual(meta["target_exposure"], 0.50)
+            self.assertIsNone(meta["ew_ma20"])
+            self.assertIsNone(meta["ew_ma60"])
+            self.assertIsNone(meta["ew_vs_ma20_pct"])
+            self.assertIsNone(meta["ew_vs_ma60_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

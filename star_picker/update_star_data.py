@@ -722,6 +722,12 @@ def update_star_data(
                 feat_dir = qdir / "features" / qcode.lower()
                 anchor_res = _read_stock_anchor(feat_dir, cal, prev_official_idx)
                 if anchor_res is None:
+                    failed_codes.add(qcode)
+                    print(
+                        f"[STAR Updater][警告] 读取 {qcode} 锚点失败（保持原结束日期，下次重试）。",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     continue
                 anchor_idx, anchor_info = anchor_res
                 anchor_date = str(anchor_info["date"])
@@ -782,8 +788,9 @@ def update_star_data(
                         df_ipo = fetch_baostock_bars_raw(qlib_to_bs_code(qcode), ipo_probe_start, bs_latest_date)
                     except Exception as exc:
                         failed_codes.add(qcode)
+                        pending_ipos.setdefault(qcode, ipo_probe_start)
                         print(
-                            f"[STAR Updater][警告] 拉取新股 {qcode} 失败（将在下次重试）：{exc}",
+                            f"[STAR Updater][警告] 拉取新股 {qcode} 失败（已登记待重试队列，将在下次重试）：{exc}",
                             file=sys.stderr,
                             flush=True,
                         )
