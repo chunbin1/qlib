@@ -1,6 +1,7 @@
 """Train production 5d & 10d LightGBM models for A-share micro-cap / small-cap selection."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,17 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from small_cap.engine import load_panels
+from small_cap.engine import CACHE_DIR, load_panels
 from small_cap.train_rolling_lgb import build_feature_dict
+from small_cap.update_micro_data import (
+    DEFAULT_MODELS_DIR,
+    DEFAULT_ROLLING_DIR,
+    _write_text_atomic,
+    extend_rolling_oos_preds,
+    update_micro_data,
+)
 
-MODEL_DIR = Path("/Users/lee/.qlib/models/micro_picker")
+MODEL_DIR = DEFAULT_MODELS_DIR
 
 
 def _spearman_ic(pred: np.ndarray, target: np.ndarray) -> float:
@@ -32,9 +40,23 @@ def _spearman_ic(pred: np.ndarray, target: np.ndarray) -> float:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Retrain production 5d & 10d micro-cap LightGBM models")
+    parser.add_argument("--cache-dir", type=Path, default=CACHE_DIR, help="small_cap_cache directory")
+    parser.add_argument("--models-dir", type=Path, default=MODEL_DIR, help="Output directory for production models")
+    parser.add_argument("--rolling-dir", type=Path, default=DEFAULT_ROLLING_DIR, help="Rolling OOS predictions directory")
+    parser.add_argument("--update-data", action="store_true", help="Run incremental micro-cap updater before training")
+    args = parser.parse_args()
+
     t0 = time.time()
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    panels = load_panels()
+    cdir = Path(args.cache_dir).expanduser()
+    mdir = Path(args.models_dir).expanduser()
+    rdir = Path(args.rolling_dir).expanduser()
+    mdir.mkdir(parents=True, exist_ok=True)
+
+    if args.update_data:
+        update_micro_data(cache_dir=cdir, models_dir=mdir, rolling_dir=rdir, extend_preds=False)
+
+    panels = load_panels(cache_dir=cdir)
     cal = panels.cal
     feats = build_feature_dict(panels)
     feat_names = sorted(feats.keys())
@@ -110,8 +132,10 @@ def main() -> None:
         va_pred = booster.predict(X_df.loc[va_mask], num_iteration=booster.best_iteration)
         va_ic = _spearman_ic(va_pred, y_norm.loc[va_mask].values)
 
-        model_path = MODEL_DIR / f"lgb_micro_{horizon}d.txt"
-        booster.save_model(str(model_path))
+        model_path = mdir / f"lgb_micro_{horizon}d.txt"
+        tmp_model = model_path.with_name(f".{model_path.name}.tmp.{os.getpid()}")
+        booster.save_model(str(tmp_model))
+        os.replace(tmp_model, model_path)
         meta["models"][f"lgb_micro_{horizon}d"] = {
             "path": str(model_path),
             "train_range": [cal[tr_start_pos].strftime("%Y-%m-%d"), cal[tr_end_pos].strftime("%Y-%m-%d")],
@@ -128,9 +152,12 @@ def main() -> None:
             f"best_iter={booster.best_iteration} valid_IC={va_ic:+.4f}"
         )
 
-    (MODEL_DIR / "feature_names.json").write_text(json.dumps(feat_names, indent=2), encoding="utf-8")
-    (MODEL_DIR / "model_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[retrain] Saved micro_picker models & metadata to {MODEL_DIR} in {time.time() - t0:.1f}s")
+    _write_text_atomic(mdir / "feature_names.json", json.dumps(feat_names, indent=2) + "\n")
+    _write_text_atomic(mdir / "model_meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
+    ext_dates = extend_rolling_oos_preds(cdir, models_dir=mdir, rolling_dir=rdir)
+    if ext_dates:
+        print(f"[retrain] Extended rolling OOS preds for {len(ext_dates)} dates ({ext_dates[0]}~{ext_dates[-1]})")
+    print(f"[retrain] Saved micro_picker models & metadata to {mdir} in {time.time() - t0:.1f}s")
 
 
 if __name__ == "__main__":

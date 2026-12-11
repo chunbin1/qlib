@@ -52,36 +52,38 @@ class PanelStore:
     benchmarks: pd.DataFrame
 
 
-def load_panels() -> PanelStore:
-    adj_close = pd.read_parquet(PANELS_DIR / "adj_close.parquet")
+def load_panels(cache_dir: Path | str | None = None) -> PanelStore:
+    cdir = Path(cache_dir).expanduser() if cache_dir is not None else CACHE_DIR
+    pdir = cdir / "panels"
+    adj_close = pd.read_parquet(pdir / "adj_close.parquet")
     adj_ret = adj_close.pct_change(fill_method=None)
-    bench_raw = pd.read_parquet(CACHE_DIR / "benchmarks.parquet")
+    bench_raw = pd.read_parquet(cdir / "benchmarks.parquet")
     bench_raw["date"] = pd.to_datetime(bench_raw["date"])
     bench_piv = bench_raw.pivot(index="date", columns="code", values="close").reindex(adj_close.index).ffill()
     return PanelStore(
         cal=adj_close.index,
         codes=list(adj_close.columns),
-        raw_open=pd.read_parquet(PANELS_DIR / "raw_open.parquet"),
-        raw_close=pd.read_parquet(PANELS_DIR / "raw_close.parquet"),
-        raw_high=pd.read_parquet(PANELS_DIR / "raw_high.parquet"),
-        raw_low=pd.read_parquet(PANELS_DIR / "raw_low.parquet"),
+        raw_open=pd.read_parquet(pdir / "raw_open.parquet"),
+        raw_close=pd.read_parquet(pdir / "raw_close.parquet"),
+        raw_high=pd.read_parquet(pdir / "raw_high.parquet"),
+        raw_low=pd.read_parquet(pdir / "raw_low.parquet"),
         adj_close=adj_close,
         adj_ret=adj_ret,
-        vol_shares=pd.read_parquet(PANELS_DIR / "vol_shares.parquet"),
-        turn_pct=pd.read_parquet(PANELS_DIR / "turn_pct.parquet"),
-        amount_yuan=pd.read_parquet(PANELS_DIR / "amount_yuan.parquet"),
-        float_shares=pd.read_parquet(PANELS_DIR / "float_shares.parquet"),
-        circ_mv=pd.read_parquet(PANELS_DIR / "circ_mv.parquet"),
-        is_st=pd.read_parquet(PANELS_DIR / "is_st.parquet"),
-        limit_up=pd.read_parquet(PANELS_DIR / "limit_up.parquet"),
-        limit_down=pd.read_parquet(PANELS_DIR / "limit_down.parquet"),
-        listed_days=pd.read_parquet(PANELS_DIR / "listed_days.parquet"),
-        pit_bps=pd.read_parquet(PANELS_DIR / "pit_bps.parquet"),
-        pit_roe=pd.read_parquet(PANELS_DIR / "pit_roe.parquet"),
-        pit_ann_rev=pd.read_parquet(PANELS_DIR / "pit_ann_rev.parquet"),
-        pit_ann_np=pd.read_parquet(PANELS_DIR / "pit_ann_np.parquet"),
-        pit_fin_risk=pd.read_parquet(PANELS_DIR / "pit_fin_risk.parquet"),
-        pit_has_fin=pd.read_parquet(PANELS_DIR / "pit_has_fin.parquet"),
+        vol_shares=pd.read_parquet(pdir / "vol_shares.parquet"),
+        turn_pct=pd.read_parquet(pdir / "turn_pct.parquet"),
+        amount_yuan=pd.read_parquet(pdir / "amount_yuan.parquet"),
+        float_shares=pd.read_parquet(pdir / "float_shares.parquet"),
+        circ_mv=pd.read_parquet(pdir / "circ_mv.parquet"),
+        is_st=pd.read_parquet(pdir / "is_st.parquet"),
+        limit_up=pd.read_parquet(pdir / "limit_up.parquet"),
+        limit_down=pd.read_parquet(pdir / "limit_down.parquet"),
+        listed_days=pd.read_parquet(pdir / "listed_days.parquet"),
+        pit_bps=pd.read_parquet(pdir / "pit_bps.parquet"),
+        pit_roe=pd.read_parquet(pdir / "pit_roe.parquet"),
+        pit_ann_rev=pd.read_parquet(pdir / "pit_ann_rev.parquet"),
+        pit_ann_np=pd.read_parquet(pdir / "pit_ann_np.parquet"),
+        pit_fin_risk=pd.read_parquet(pdir / "pit_fin_risk.parquet"),
+        pit_has_fin=pd.read_parquet(pdir / "pit_has_fin.parquet"),
         benchmarks=bench_piv,
     )
 

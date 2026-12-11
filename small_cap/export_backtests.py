@@ -1,4 +1,11 @@
-"""Export UI-ready micro-cap backtest_summary.json, trades_<key>.json, and rotation_summary.json."""
+"""[DEPRECATED — Legacy Reference] Export UI-ready micro-cap backtest_summary.json, trades_<key>.json, and rotation_summary.json.
+
+NOTE: Small/Micro-Cap backtesting & 3-strategy rotation export have been unified natively into `cb-quant`:
+  - Batch summary, trade logs & rotation export: `cbq-micro-backtest` or `POST /api/qlib-micro/backtests/run`
+  - Unified CLI / backtest engine: `uv run cbq backtest run qlib_micro` (see `cb_quant/strategies/qlib_micro.py`)
+
+This script is kept intact solely as a legacy Qlib parity reference.
+"""
 from __future__ import annotations
 
 import argparse
