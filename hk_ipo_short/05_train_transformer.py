@@ -7,6 +7,7 @@ and a 50/50 Rank-Blended Ensemble (LightGBM + Transformer).
 """
 import argparse
 import datetime
+import inspect
 import json
 import os
 import sys
@@ -33,8 +34,155 @@ bt04 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bt04)
 
 OUT_DIR = os.path.join(BASE_DIR, "output")
+MODEL_CKPT_PATH = os.path.join(OUT_DIR, "tf_live_models.pt")
 FEATURES = bt04.FEATURES
 SEQ_LEN = 20
+
+
+def _atomic_json_dump(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2, default=float)
+    os.replace(tmp_path, path)
+
+
+def _save_live_models(models, seeds, trained_as_of, path=None):
+    path = path or MODEL_CKPT_PATH
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    payload = {
+        "features": list(FEATURES),
+        "seq_len": SEQ_LEN,
+        "trained_as_of": str(trained_as_of),
+        "seeds": list(seeds),
+        "state_dicts": [
+            {k: v.detach().cpu() for k, v in m.state_dict().items()}
+            for m in models
+        ],
+    }
+    tmp_path = f"{path}.tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def _load_live_models(device, infer_date=None, path=None):
+    path = path or MODEL_CKPT_PATH
+    if not os.path.isfile(path):
+        return None
+    try:
+        load_kwargs = {"map_location": "cpu"}
+        if "weights_only" in inspect.signature(torch.load).parameters:
+            load_kwargs["weights_only"] = True
+        ckpt = torch.load(path, **load_kwargs)
+    except Exception:
+        return None
+    if not isinstance(ckpt, dict):
+        return None
+    if ckpt.get("features") != list(FEATURES) or ckpt.get("seq_len") != SEQ_LEN:
+        return None
+    trained_as_of = ckpt.get("trained_as_of")
+    if infer_date is not None and trained_as_of:
+        try:
+            if pd.Timestamp(infer_date) < pd.Timestamp(trained_as_of):
+                print(f"  Cached Transformer (trained_as_of={trained_as_of}) is newer than infer_date={infer_date}; skipping cache to avoid look-ahead.")
+                return None
+        except Exception:
+            pass
+    state_dicts = ckpt.get("state_dicts")
+    if not isinstance(state_dicts, list) or len(state_dicts) == 0:
+        return None
+    models = []
+    try:
+        for sd in state_dicts:
+            m = TemporalAlphaTransformer(n_feat=len(FEATURES), seq_len=SEQ_LEN).to(device)
+            m.load_state_dict(sd)
+            m.eval()
+            models.append(m)
+    except Exception:
+        return None
+    return models, trained_as_of
+
+
+def _prepare_live_columns(df):
+    """Ensure causal `liquid` and `target_rank` columns exist (matching 04_train_and_backtest.py)."""
+    df = df.sort_values(["date", "symbol"]).reset_index(drop=True)
+    if "liquid" not in df.columns:
+        df["liquid"] = (
+            (df["turnover_20d_hkd"].fillna(0) >= bt04.MIN_TURNOVER_HKD)
+            & (df["days_since_ipo"] >= 20)
+            & (df["is_traded"].fillna(1.0) >= 0.5)
+        )
+    if "target_rank" not in df.columns:
+        df["target_rank"] = df.groupby("date")["fwd_excess_20d"].transform(bt04.cs_rank_pct)
+    return df
+
+
+def _write_live_ensemble_outputs(
+    live_lgb_df,
+    latest_dt,
+    models_trained_as_of,
+    device_str,
+    update_summary_only=False,
+):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    live_food = live_lgb_df[live_lgb_df["is_food18"] == 1].sort_values("live_ens_rank")
+    live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18_ensemble.csv"), index=False)
+
+    live_liq = live_lgb_df[
+        (live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD)
+        & (live_lgb_df["is_stale_quote"] == 0)
+        & live_lgb_df["live_ens_rank"].notna()
+    ]
+    live_liq.sort_values("live_ens_rank", ascending=False).head(15).to_csv(
+        os.path.join(OUT_DIR, "live_top15_long_ensemble.csv"), index=False
+    )
+    live_liq[live_liq["is_shortable"] == 1].sort_values("live_ens_rank").head(15).to_csv(
+        os.path.join(OUT_DIR, "live_top15_short_ensemble.csv"), index=False
+    )
+
+    # Keep LightGBM-only CSVs synchronized on the exact same latest_dt
+    live_lgb_df[live_lgb_df["is_food18"] == 1].sort_values("live_score_lgb").to_csv(
+        os.path.join(OUT_DIR, "live_signals_food18.csv"), index=False
+    )
+    live_lgb_liq = live_lgb_df[
+        (live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD)
+        & (live_lgb_df["is_stale_quote"] == 0)
+    ]
+    live_lgb_liq.sort_values("live_score_lgb", ascending=False).head(15).to_csv(
+        os.path.join(OUT_DIR, "live_top15_long.csv"), index=False
+    )
+    live_lgb_liq[live_lgb_liq["is_shortable"] == 1].sort_values("live_score_lgb").head(15).to_csv(
+        os.path.join(OUT_DIR, "live_top15_short.csv"), index=False
+    )
+
+    if update_summary_only:
+        lgb_sum_path = os.path.join(OUT_DIR, "summary.json")
+        if os.path.isfile(lgb_sum_path):
+            with open(lgb_sum_path, "r", encoding="utf-8") as f:
+                lgb_sum = json.load(f)
+            lgb_sum["live_latest_date"] = str(latest_dt.date())
+            lgb_sum.setdefault("latest_date", str(latest_dt.date()))
+            _atomic_json_dump(lgb_sum_path, lgb_sum)
+
+        tf_sum_path = os.path.join(OUT_DIR, "transformer_summary.json")
+        if os.path.isfile(tf_sum_path):
+            with open(tf_sum_path, "r", encoding="utf-8") as f:
+                tf_sum = json.load(f)
+        else:
+            tf_sum = {
+                "device": str(device_str),
+                "corr_lgb_tf": None,
+                "ic_table": {},
+                "bt_results": [],
+                "yearly_cmp": {},
+            }
+        tf_sum["live_latest_date"] = str(latest_dt.date())
+        tf_sum.setdefault("latest_date", str(latest_dt.date()))
+        tf_sum["models_trained_as_of"] = models_trained_as_of
+        tf_sum["infer_device"] = str(device_str)
+        _atomic_json_dump(tf_sum_path, tf_sum)
+
+    return live_food
 
 
 def get_device():
@@ -232,6 +380,7 @@ def predict_batched(model, X, device, batch_size=2048):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    parser.add_argument("--infer-only", action="store_true", help="Fast daily inference using cached Transformer weights")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -239,6 +388,76 @@ def main():
     print(f"Running Temporal Transformer on device: {device}")
 
     df = bt04.load_from_qlib(as_of=args.as_of)
+
+    if args.infer_only:
+        print("\n[Infer-Only] Preparing causal columns & 20-day sequences for latest trading day...")
+        df = _prepare_live_columns(df)
+        df, seq_tensor, has_seq = build_sequences(df)
+        latest_dt = df["date"].max()
+        recent_mask = (df["date"] == latest_dt) & has_seq
+        recent_idx = np.where(recent_mask)[0]
+
+        ckpt_exists_newer = False
+        if os.path.isfile(MODEL_CKPT_PATH):
+            try:
+                _kw = {"map_location": "cpu"}
+                if "weights_only" in inspect.signature(torch.load).parameters:
+                    _kw["weights_only"] = True
+                _raw = torch.load(MODEL_CKPT_PATH, **_kw)
+                _tas = _raw.get("trained_as_of") if isinstance(_raw, dict) else None
+                if _tas and pd.Timestamp(latest_dt) < pd.Timestamp(_tas):
+                    ckpt_exists_newer = True
+            except Exception:
+                pass
+
+        loaded = _load_live_models(device, infer_date=latest_dt)
+        if loaded is not None:
+            live_models, trained_as_of = loaded
+            age_days = (latest_dt - pd.Timestamp(trained_as_of)).days if trained_as_of else None
+            print(f"  Loaded cached Transformer weights (trained_as_of={trained_as_of}, age={age_days}d, n_models={len(live_models)})")
+            live_tf_preds = [predict_batched(m, seq_tensor[recent_idx], device) for m in live_models]
+        else:
+            if ckpt_exists_newer:
+                print("  Existing checkpoint is newer than historical --as-of; bootstrapping temporary live fold without overwriting cache...")
+            else:
+                print("  No compatible tf_live_models.pt found; bootstrapping live 2-seed fold only...")
+            val_end = latest_dt - pd.Timedelta(days=45)
+            val_start = val_end - pd.Timedelta(days=135)
+            train_end = val_start - pd.Timedelta(days=45)
+            tr_live_mask = (df["date"] <= train_end) & df["liquid"] & has_seq & df["target_rank"].notna()
+            va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & has_seq & df["target_rank"].notna()
+            tr_idx, va_idx = np.where(tr_live_mask)[0], np.where(va_live_mask)[0]
+            live_models = []
+            live_tf_preds = []
+            seeds = [42, 1024]
+            for s in seeds:
+                m_live, _ = train_one_fold(
+                    seq_tensor[tr_idx], df["target_rank"].values[tr_idx].astype(np.float32), df["date"].values[tr_idx],
+                    seq_tensor[va_idx], df["target_rank"].values[va_idx].astype(np.float32), df["date"].values[va_idx],
+                    device=device, seed=s + int(latest_dt.year), epochs=16,
+                )
+                live_models.append(m_live)
+                live_tf_preds.append(predict_batched(m_live, seq_tensor[recent_idx], device))
+            trained_as_of = str(latest_dt.date())
+            if not ckpt_exists_newer:
+                _save_live_models(live_models, seeds, trained_as_of)
+
+        live_lgb_df, _ = bt04.generate_live_signals(df)
+        tf_map = dict(zip(df.loc[recent_idx, "symbol"], np.mean(live_tf_preds, axis=0)))
+        live_lgb_df["live_score_tf"] = live_lgb_df["symbol"].map(tf_map)
+        live_lgb_df["live_ens_rank"] = 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
+
+        live_food = _write_live_ensemble_outputs(
+            live_lgb_df,
+            latest_dt,
+            models_trained_as_of=trained_as_of,
+            device_str=str(device),
+            update_summary_only=True,
+        )
+        print(f"\n=== Live Food18 Ensemble Signals ({latest_dt.date()}) ===")
+        print(live_food[["symbol", "name", "close", "is_shortable", "live_score_lgb", "live_score_tf", "live_ens_rank", "live_prob_squeeze"]].to_string(index=False))
+        print(f"\nInfer-only done in {time.time() - t0:.1f}s -> latest_date={latest_dt.date()}")
+        return
     # Run exact same LightGBM + Ridge walk-forward first so predictions align 1-to-1
     print("\n[1/3] Running LightGBM + Ridge + SqueezeGuard baseline walk-forward...")
     df, _ = bt04.fit_predict_walk_forward(df)
@@ -382,14 +601,19 @@ def main():
     recent_mask = (df["date"] == latest_dt) & has_seq
     recent_idx = np.where(recent_mask)[0]
 
+    live_models = []
     live_tf_preds = []
-    for s in [42, 1024]:
+    live_seeds = [42, 1024]
+    for s in live_seeds:
         m_live, _ = train_one_fold(
             seq_tensor[tr_idx], df["target_rank"].values[tr_idx].astype(np.float32), df["date"].values[tr_idx],
             seq_tensor[va_idx], df["target_rank"].values[va_idx].astype(np.float32), df["date"].values[va_idx],
             device=device, seed=s + int(latest_dt.year), epochs=16,
         )
+        live_models.append(m_live)
         live_tf_preds.append(predict_batched(m_live, seq_tensor[recent_idx], device))
+
+    _save_live_models(live_models, live_seeds, str(latest_dt.date()))
 
     # Merge with live LightGBM predictions (same single trading date latest_dt)
     live_lgb_df, _ = bt04.generate_live_signals(df)
@@ -397,27 +621,37 @@ def main():
     live_lgb_df["live_score_tf"] = live_lgb_df["symbol"].map(tf_map)
     live_lgb_df["live_ens_rank"] = 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
 
-    live_food = live_lgb_df[live_lgb_df["is_food18"] == 1].sort_values("live_ens_rank")
-    print(f"\n=== Live Food18 Ensemble Signals ({latest_dt.date()}) ===")
-    print(live_food[["symbol", "name", "close", "is_shortable", "live_score_lgb", "live_score_tf", "live_ens_rank", "live_prob_squeeze"]].to_string(index=False))
-
     bt_map["Temporal Transformer (20D)"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
     bt_map["Ensemble (50% LGB + 50% TF)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
     bt_map["Ensemble + SqueezeGuard (15%)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
-    live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18_ensemble.csv"), index=False)
-    live_liq = live_lgb_df[(live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD) & (live_lgb_df["is_stale_quote"] == 0) & live_lgb_df["live_ens_rank"].notna()]
-    live_liq.sort_values("live_ens_rank", ascending=False).head(15).to_csv(os.path.join(OUT_DIR, "live_top15_long_ensemble.csv"), index=False)
-    live_liq[live_liq["is_shortable"] == 1].sort_values("live_ens_rank").head(15).to_csv(os.path.join(OUT_DIR, "live_top15_short_ensemble.csv"), index=False)
+    live_food = _write_live_ensemble_outputs(
+        live_lgb_df,
+        latest_dt,
+        models_trained_as_of=str(latest_dt.date()),
+        device_str=str(device),
+        update_summary_only=False,
+    )
+    print(f"\n=== Live Food18 Ensemble Signals ({latest_dt.date()}) ===")
+    print(live_food[["symbol", "name", "close", "is_shortable", "live_score_lgb", "live_score_tf", "live_ens_rank", "live_prob_squeeze"]].to_string(index=False))
 
-    with open(os.path.join(OUT_DIR, "transformer_summary.json"), "w") as f:
-        json.dump({
-            "device": str(device),
-            "elapsed_sec": round(time.time() - t0, 1),
-            "corr_lgb_tf": round(float(corr_lgb_tf), 3),
-            "ic_table": ic_table,
-            "bt_results": bt_results,
-            "yearly_cmp": yearly_cmp,
-        }, f, ensure_ascii=False, indent=2, default=float)
+    _atomic_json_dump(os.path.join(OUT_DIR, "transformer_summary.json"), {
+        "device": str(device),
+        "latest_date": str(latest_dt.date()),
+        "live_latest_date": str(latest_dt.date()),
+        "models_trained_as_of": str(latest_dt.date()),
+        "elapsed_sec": round(time.time() - t0, 1),
+        "corr_lgb_tf": round(float(corr_lgb_tf), 3),
+        "ic_table": ic_table,
+        "bt_results": bt_results,
+        "yearly_cmp": yearly_cmp,
+    })
+    lgb_sum_path = os.path.join(OUT_DIR, "summary.json")
+    if os.path.isfile(lgb_sum_path):
+        with open(lgb_sum_path, "r", encoding="utf-8") as f:
+            lgb_sum = json.load(f)
+        lgb_sum["latest_date"] = str(latest_dt.date())
+        lgb_sum["live_latest_date"] = str(latest_dt.date())
+        _atomic_json_dump(lgb_sum_path, lgb_sum)
     print(f"\nDone in {time.time() - t0:.1f}s -> saved to {OUT_DIR}/transformer_summary.json")
 
 

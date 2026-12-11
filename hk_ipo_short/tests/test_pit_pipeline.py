@@ -144,8 +144,103 @@ def test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection() ->
     assert bt.loc[0, "n_early_exit"] == 1
 
 
+def test_transformer_checkpoint_roundtrip_and_feature_guard() -> None:
+    import tempfile
+    import torch
+
+    m05 = _load_mod("hk_m05", "05_train_transformer.py")
+    device = torch.device("cpu")
+    torch.manual_seed(7)
+    model = m05.TemporalAlphaTransformer(n_feat=len(m05.FEATURES), seq_len=m05.SEQ_LEN).to(device)
+    model.eval()
+    x = np.random.randn(4, m05.SEQ_LEN, len(m05.FEATURES)).astype(np.float32)
+    orig_pred = m05.predict_batched(model, x, device)
+
+    with tempfile.TemporaryDirectory() as td:
+        ckpt_path = os.path.join(td, "tf_live_models.pt")
+        m05._save_live_models([model], [42], "2026-12-11", path=ckpt_path)
+        loaded = m05._load_live_models(device, path=ckpt_path)
+        assert loaded is not None
+        models, trained_as_of = loaded
+        assert trained_as_of == "2026-12-11"
+        assert len(models) == 1
+        reloaded_pred = m05.predict_batched(models[0], x, device)
+        assert np.allclose(orig_pred, reloaded_pred, atol=1e-6)
+
+        # Feature mismatch must cleanly return None
+        bad_path = os.path.join(td, "bad.pt")
+        torch.save({"features": ["wrong_feat"], "seq_len": m05.SEQ_LEN, "state_dicts": [{}]}, bad_path)
+        assert m05._load_live_models(device, path=bad_path) is None
+
+        # Temporal leakage guard: model trained on 2026-12-11 must be rejected when infer_date=2026-12-01
+        assert m05._load_live_models(device, infer_date="2026-12-01", path=ckpt_path) is None
+        assert m05._load_live_models(device, infer_date="2026-12-11", path=ckpt_path) is not None
+
+
+def test_infer_only_end_to_end_flow() -> None:
+    import sys
+    import tempfile
+
+    m05 = _load_mod("hk_m05_e2e", "05_train_transformer.py")
+    # Build synthetic Qlib-like dataframe WITHOUT `liquid` or `target_rank` (matching load_from_qlib output)
+    dates = pd.bdate_range("2024-01-02", periods=320)
+    rng = np.random.default_rng(123)
+    rows = []
+    for sym_idx in range(30):
+        sym = f"HK{sym_idx + 1:05d}"
+        for d_idx, dt in enumerate(dates):
+            r = {
+                "date": dt,
+                "symbol": sym,
+                "code": sym[2:],
+                "name": f"Stock{sym_idx}",
+                "industry": "食物饮品" if sym_idx < 5 else "科技",
+                "close": 10.0 + 0.01 * d_idx,
+                "is_traded": 1.0,
+                "is_food18": 1 if sym_idx < 5 else 0,
+                "is_shortable": 1 if sym_idx % 2 == 0 else 0,
+                "is_consumer": 1 if sym_idx < 10 else 0,
+                "days_since_ipo": 50 + d_idx,
+                "turnover_20d_hkd": 1e7,
+                "fwd_excess_20d": float(rng.normal(0, 0.05)) if d_idx < len(dates) - 25 else np.nan,
+                "squeeze_label_15pct": int(rng.random() < 0.25) if d_idx < len(dates) - 25 else np.nan,
+            }
+            for f in m05.FEATURES:
+                r.setdefault(f, float(rng.normal()))
+            rows.append(r)
+    synth_df = pd.DataFrame(rows)
+
+    orig_load = m05.bt04.load_from_qlib
+    orig_out = m05.OUT_DIR
+    orig_ckpt = m05.MODEL_CKPT_PATH
+    orig_argv = list(sys.argv)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            m05.OUT_DIR = td
+            m05.MODEL_CKPT_PATH = os.path.join(td, "tf_live_models.pt")
+            m05.bt04.load_from_qlib = lambda as_of=None: synth_df.copy()
+
+            # 1. First run without checkpoint -> bootstraps live fold & saves tf_live_models.pt
+            sys.argv = ["05_train_transformer.py", "--infer-only"]
+            m05.main()
+            assert os.path.isfile(m05.MODEL_CKPT_PATH)
+            assert os.path.isfile(os.path.join(td, "live_signals_food18_ensemble.csv"))
+            assert os.path.isfile(os.path.join(td, "live_top15_long_ensemble.csv"))
+            assert os.path.isfile(os.path.join(td, "live_top15_short_ensemble.csv"))
+
+            # 2. Second run with checkpoint -> loads cached weights & succeeds cleanly
+            m05.main()
+    finally:
+        m05.bt04.load_from_qlib = orig_load
+        m05.OUT_DIR = orig_out
+        m05.MODEL_CKPT_PATH = orig_ckpt
+        sys.argv = orig_argv
+
+
 if __name__ == "__main__":
     test_non_dec31_annual_report_lag_is_95_days()
     test_pit_shortable_sfc_and_suspended_early_exit()
     test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection()
-    print("ALL 3 PIT REGRESSION TESTS PASSED!")
+    test_transformer_checkpoint_roundtrip_and_feature_guard()
+    test_infer_only_end_to_end_flow()
+    print("ALL 5 PIT & INFER-ONLY TESTS PASSED!")
