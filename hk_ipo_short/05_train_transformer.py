@@ -645,6 +645,14 @@ def main():
     bt_map["V2 Temporal Transformer (20D) + 2800.HK"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
     bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
     bt_map["V2 Tri-Model + SqueezeGuard (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
+    _, ens_trades = bt04.run_rebalance_backtest(
+        df,
+        "pred_ens_v2",
+        use_squeeze_guard=False,
+        return_trades=True,
+        **{**v2_kw, "borrow_fee_annual": 0.08},
+    )
+    ens_trades.to_csv(os.path.join(OUT_DIR, "backtest_trades_ens.csv"), index=False)
     live_food = _write_live_ensemble_outputs(
         live_lgb_df,
         latest_dt,

@@ -218,6 +218,70 @@ def test_v2_index_hedged_backtest_with_buffer_and_real_turnover() -> None:
     assert abs(bt.iloc[0]["long_net"] - 0.0195) < 1e-6
     assert abs(bt.iloc[1]["long_net"] - 0.02) < 1e-6
 
+    # Verify return_trades=True matches period metrics and exports long/short rows accurately
+    bt_p, trades_df = m04.run_rebalance_backtest(
+        df,
+        "score",
+        top_k=4,
+        long_mode="bench",
+        max_ipo_days=900,
+        buffer_mult=1.5,
+        real_turnover=True,
+        return_trades=True,
+    )
+    assert len(bt_p) == len(bt)
+    assert np.allclose(bt_p["ls_net"].values, bt["ls_net"].values)
+    assert {"long", "short"}.issubset(set(trades_df["side"]))
+    short_rows = trades_df[trades_df["side"] == "short"]
+    assert len(short_rows) == 12
+    assert (short_rows["entry_date"] >= short_rows["rebal_date"]).all()
+    with_exit = short_rows[short_rows["exit_date"] != ""]
+    if len(with_exit) > 0:
+        assert (with_exit["entry_date"] < with_exit["exit_date"]).all()
+    assert np.allclose(short_rows["leg_gross_pct"].values, -short_rows["stock_ret_pct"].values, atol=0.02)
+    assert set(short_rows["action"]).issubset({"新开空", "续持空"})
+
+    # Additional trade-detail test with close prices, rotation (short_close), and unexecutable t+1 suspension
+    dates2 = pd.bdate_range("2022-01-03", periods=70)
+    rows2 = []
+    for d_idx, d in enumerate(dates2):
+        for s_idx in range(10):
+            sym = f"HK{s_idx:05d}"
+            # Rotate top short scores between periods 0 and 1 to trigger short_close
+            sc = float(s_idx) if d_idx < 15 else float(9 - s_idx)
+            # Mark HK00000 as unexecutable on period 0 (fwd_ret_20d = NaN)
+            fr = np.nan if (d_idx == 0 and s_idx == 0) else -0.05
+            rows2.append({
+                "date": d,
+                "symbol": sym,
+                "code": sym[2:],
+                "name": f"N{s_idx}",
+                "industry": "软件服务",
+                "close": 100.0 + d_idx,
+                "liquid": True,
+                "is_shortable": 1,
+                "days_since_ipo": 100 + d_idx,
+                "score": sc,
+                "bench_fwd_20d": 0.01 if d_idx <= 45 else np.nan,
+                "fwd_ret_20d": fr,
+                "early_exit_20d": 0.0,
+                "fwd_max_squeeze_20d": 0.02,
+            })
+    df2 = pd.DataFrame(rows2)
+    _, tr2 = m04.run_rebalance_backtest(
+        df2, "score", top_k=3, long_mode="bench", buffer_mult=1.0, real_turnover=True, return_trades=True
+    )
+    # Period 0 HK00000 is unexecutable -> entry_price & exit_price must be NaN
+    p0_unexec = tr2[(tr2["side"] == "short") & (tr2["symbol"] == "HK00000") & (tr2["executable"] == False)]
+    assert len(p0_unexec) == 1
+    assert pd.isna(p0_unexec.iloc[0]["entry_price"]) and pd.isna(p0_unexec.iloc[0]["exit_price"])
+    # Period 1 rotated shorts -> must emit short_close rows and valid entry/exit dates & prices
+    assert "short_close" in set(tr2["side"])
+    exec_shorts = tr2[(tr2["side"] == "short") & (tr2["executable"] == True)]
+    assert (exec_shorts["entry_date"] > exec_shorts["rebal_date"]).all()
+    assert (exec_shorts["exit_date"] > exec_shorts["entry_date"]).all()
+    assert exec_shorts["entry_price"].notna().all() and exec_shorts["exit_price"].notna().all()
+
     # Verify select_live_short_candidates matches backtest young-pool vs fallback rule
     live_rows = []
     for i in range(20):
