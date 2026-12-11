@@ -251,6 +251,18 @@ def fit_predict_walk_forward(df):
     return df, imp_df
 
 
+def _load_2800_close_map() -> dict[pd.Timestamp, float]:
+    bench_path = os.path.join(DATA_DIR, "benchmark_2800.parquet")
+    if not os.path.isfile(bench_path):
+        return {}
+    try:
+        bdf = pd.read_parquet(bench_path, columns=["date", "close"])
+        bdf["date"] = pd.to_datetime(bdf["date"])
+        return dict(zip(bdf["date"], bdf["close"].astype(float)))
+    except Exception:
+        return {}
+
+
 def run_rebalance_backtest(
     df,
     score_col,
@@ -264,6 +276,7 @@ def run_rebalance_backtest(
     real_turnover=False,
     borrow_fee_annual=BORROW_FEE_ANNUAL,
     start_offset=0,
+    return_trades=False,
 ):
     """
     Non-overlapping 20-trading-day rebalance backtest (2021-present OOS).
@@ -273,7 +286,21 @@ def run_rebalance_backtest(
     (already computed in `fwd_ret_20d`), and any stock suspended on t+1 (unexecutable entry)
     earns 0.0 cash return for that slot.
     """
-    sub = df[(df["date"] >= "2021-01-01") & df["liquid"] & df[score_col].notna()].copy()
+    work_df = df
+    date_to_idx: dict[pd.Timestamp, int] = {}
+    all_dates: list[pd.Timestamp] = []
+    bench_close_map: dict[pd.Timestamp, float] = {}
+    if return_trades:
+        work_df = df.sort_values(["symbol", "date"]).copy()
+        if "close" in work_df.columns:
+            work_df["_bt_entry_price"] = work_df.groupby("symbol")["close"].shift(-1)
+        else:
+            work_df["_bt_entry_price"] = np.nan
+        all_dates = sorted(pd.to_datetime(work_df["date"]).unique())
+        date_to_idx = {d: i for i, d in enumerate(all_dates)}
+        bench_close_map = _load_2800_close_map()
+
+    sub = work_df[(work_df["date"] >= "2021-01-01") & work_df["liquid"] & work_df[score_col].notna()].copy()
     if sub_filter is not None:
         sub = sub[sub_filter(sub)]
 
@@ -286,7 +313,9 @@ def run_rebalance_backtest(
 
     prev_longs = {}
     prev_shorts = {}
+    prev_short_meta: dict[str, dict[str, Any]] = {}
     records = []
+    trade_rows: list[dict[str, Any]] = []
     for dt in rebal_dates:
         g = sub[sub["date"] == dt]
         if len(g) < max(6, top_k):
@@ -294,17 +323,58 @@ def run_rebalance_backtest(
         k = min(top_k, max(3, len(g) // 4))
         bench_r = float(g["bench_fwd_20d"].dropna().iloc[0])
 
+        dt_ts = pd.Timestamp(dt)
+        entry_dt_str = ""
+        exit_dt_str = ""
+        if return_trades and dt_ts in date_to_idx:
+            d_idx = date_to_idx[dt_ts]
+            e_ts = all_dates[d_idx + 1] if d_idx + 1 < len(all_dates) else None
+            x_ts = all_dates[d_idx + 1 + HOLDING_DAYS] if d_idx + 1 + HOLDING_DAYS < len(all_dates) else None
+            entry_dt_str = str(e_ts.date()) if e_ts is not None else ""
+            exit_dt_str = str(x_ts.date()) if x_ts is not None else ""
+            b_entry_px = bench_close_map.get(e_ts) if e_ts is not None else None
+            b_exit_px = bench_close_map.get(x_ts) if x_ts is not None else None
+        else:
+            b_entry_px = None
+            b_exit_px = None
+
         # Long leg: either 2800.HK index hedge (near-zero turnover) or top-k IPOs
         if long_mode == "bench":
+            had_prev_long = bool(prev_longs)
             long_gross = bench_r
-            long_net = bench_r - (0.0005 if not prev_longs else 0.0)
+            long_net = bench_r - (0.0005 if not had_prev_long else 0.0)
             prev_longs = {"2800.HK": 1.0}
             long_early_exit = 0
+            if return_trades:
+                trade_rows.append({
+                    "rebal_date": str(dt_ts.date()),
+                    "entry_date": entry_dt_str,
+                    "exit_date": exit_dt_str,
+                    "year": int(dt_ts.year),
+                    "side": "long",
+                    "action": "持有对冲" if had_prev_long else "开仓对冲",
+                    "symbol": "HK02800",
+                    "code": "02800",
+                    "name": "盈富基金",
+                    "industry": "恒指ETF",
+                    "weight_pct": 100.0,
+                    "days_since_ipo": None,
+                    "score": None,
+                    "entry_price": round(float(b_entry_px), 3) if b_entry_px is not None else None,
+                    "exit_price": round(float(b_exit_px), 3) if b_exit_px is not None else None,
+                    "stock_ret_pct": round(bench_r * 100.0, 2),
+                    "leg_gross_pct": round(bench_r * 100.0, 2),
+                    "max_squeeze_pct": None,
+                    "hit_squeeze_15": False,
+                    "early_exit": False,
+                    "executable": True,
+                })
         else:
             long_df = g.nlargest(k, score_col)
             long_exec = long_df["fwd_ret_20d"].notna()
             long_slot_rets = long_df["fwd_ret_20d"].fillna(0.0)
             long_gross = float(long_slot_rets.mean())
+            prev_long_keys = set(prev_longs.keys())
             if real_turnover:
                 cur_longs = {s: 1.0 / len(long_df) for s in long_df["symbol"]}
                 all_l = set(prev_longs) | set(cur_longs)
@@ -314,6 +384,36 @@ def run_rebalance_backtest(
             else:
                 long_net = float((long_slot_rets - np.where(long_exec, rt_cost, 0.0)).mean())
             long_early_exit = int(long_df["early_exit_20d"].fillna(0).sum())
+            if return_trades and len(long_df) > 0:
+                w_l = round(100.0 / len(long_df), 2)
+                for _, row in long_df.iterrows():
+                    sym = str(row["symbol"])
+                    epx = row.get("_bt_entry_price")
+                    fr = row.get("fwd_ret_20d")
+                    xpx = epx * (1.0 + fr) if pd.notna(epx) and pd.notna(fr) else np.nan
+                    trade_rows.append({
+                        "rebal_date": str(dt_ts.date()),
+                        "entry_date": entry_dt_str,
+                        "exit_date": exit_dt_str,
+                        "year": int(dt_ts.year),
+                        "side": "long",
+                        "action": "续持多" if sym in prev_long_keys else "新开多",
+                        "symbol": sym,
+                        "code": str(row.get("code") or sym.replace("HK", "")).zfill(5),
+                        "name": str(row.get("name") or sym),
+                        "industry": str(row.get("industry") or ""),
+                        "weight_pct": w_l,
+                        "days_since_ipo": round(float(row["days_since_ipo"]), 0) if pd.notna(row.get("days_since_ipo")) else None,
+                        "score": round(float(row[score_col]), 4) if pd.notna(row.get(score_col)) else None,
+                        "entry_price": round(float(epx), 3) if pd.notna(epx) else None,
+                        "exit_price": round(float(xpx), 3) if pd.notna(xpx) else None,
+                        "stock_ret_pct": round(float(fr) * 100.0, 2) if pd.notna(fr) else None,
+                        "leg_gross_pct": round(float(fr) * 100.0, 2) if pd.notna(fr) else 0.0,
+                        "max_squeeze_pct": None,
+                        "hit_squeeze_15": False,
+                        "early_exit": bool(pd.notna(row.get("early_exit_20d")) and row.get("early_exit_20d") > 0.5),
+                        "executable": bool(pd.notna(fr)),
+                    })
 
         # Short leg: ONLY officially shortable stocks on day t!
         short_pool = g[g["is_shortable"] == 1].copy()
@@ -343,6 +443,8 @@ def run_rebalance_backtest(
             short_exec = short_df["fwd_ret_20d"].notna()
             short_slot_rets = -short_df["fwd_ret_20d"].fillna(0.0)
             short_gross = float(short_slot_rets.mean())
+            prev_short_keys = set(prev_shorts.keys())
+            cur_short_keys = set(short_df["symbol"].astype(str))
             if real_turnover:
                 cur_shorts = {s: 1.0 / len(short_df) for s in short_df["symbol"]}
                 all_s = set(prev_shorts) | set(cur_shorts)
@@ -356,6 +458,71 @@ def run_rebalance_backtest(
             sq_vals = short_df["fwd_max_squeeze_20d"]
             max_squeeze_hit = (sq_vals > 0.15).mean() if sq_vals.notna().any() else 0.0
             n_early_exit = int(short_df["early_exit_20d"].fillna(0).sum() + long_early_exit)
+
+            if return_trades:
+                w_s = round(100.0 / len(short_df), 2)
+                for _, row in short_df.iterrows():
+                    sym = str(row["symbol"])
+                    epx = row.get("_bt_entry_price")
+                    fr = row.get("fwd_ret_20d")
+                    sq = row.get("fwd_max_squeeze_20d")
+                    xpx = epx * (1.0 + fr) if pd.notna(epx) and pd.notna(fr) else np.nan
+                    trade_rows.append({
+                        "rebal_date": str(dt_ts.date()),
+                        "entry_date": entry_dt_str,
+                        "exit_date": exit_dt_str,
+                        "year": int(dt_ts.year),
+                        "side": "short",
+                        "action": "续持空" if sym in prev_short_keys else "新开空",
+                        "symbol": sym,
+                        "code": str(row.get("code") or sym.replace("HK", "")).zfill(5),
+                        "name": str(row.get("name") or sym),
+                        "industry": str(row.get("industry") or ""),
+                        "weight_pct": w_s,
+                        "days_since_ipo": round(float(row["days_since_ipo"]), 0) if pd.notna(row.get("days_since_ipo")) else None,
+                        "score": round(float(row[score_col]), 4) if pd.notna(row.get(score_col)) else None,
+                        "entry_price": round(float(epx), 3) if pd.notna(epx) else None,
+                        "exit_price": round(float(xpx), 3) if pd.notna(xpx) else None,
+                        "stock_ret_pct": round(float(fr) * 100.0, 2) if pd.notna(fr) else None,
+                        "leg_gross_pct": round(-float(fr) * 100.0, 2) if pd.notna(fr) else 0.0,
+                        "max_squeeze_pct": round(float(sq) * 100.0, 2) if pd.notna(sq) else None,
+                        "hit_squeeze_15": bool(pd.notna(sq) and sq > 0.15),
+                        "early_exit": bool(pd.notna(row.get("early_exit_20d")) and row.get("early_exit_20d") > 0.5),
+                        "executable": bool(pd.notna(fr)),
+                    })
+                for sym in sorted(prev_short_meta.keys() - cur_short_keys):
+                    meta = prev_short_meta[sym]
+                    trade_rows.append({
+                        "rebal_date": str(dt_ts.date()),
+                        "entry_date": entry_dt_str,
+                        "exit_date": exit_dt_str,
+                        "year": int(dt_ts.year),
+                        "side": "short_close",
+                        "action": "平空",
+                        "symbol": sym,
+                        "code": meta["code"],
+                        "name": meta["name"],
+                        "industry": meta["industry"],
+                        "weight_pct": 0.0,
+                        "days_since_ipo": None,
+                        "score": None,
+                        "entry_price": None,
+                        "exit_price": None,
+                        "stock_ret_pct": None,
+                        "leg_gross_pct": None,
+                        "max_squeeze_pct": None,
+                        "hit_squeeze_15": False,
+                        "early_exit": False,
+                        "executable": True,
+                    })
+                prev_short_meta = {
+                    str(r["symbol"]): {
+                        "code": str(r.get("code") or str(r["symbol"]).replace("HK", "")).zfill(5),
+                        "name": str(r.get("name") or r["symbol"]),
+                        "industry": str(r.get("industry") or ""),
+                    }
+                    for _, r in short_df.iterrows()
+                }
         else:
             short_gross = short_net = max_squeeze_hit = 0.0
             n_early_exit = long_early_exit
@@ -380,6 +547,8 @@ def run_rebalance_backtest(
             "short_turnover": s_turn,
         })
 
+    if return_trades:
+        return pd.DataFrame(records), pd.DataFrame(trade_rows)
     return pd.DataFrame(records)
 
 
@@ -665,6 +834,15 @@ def main():
 
     # Save structured results (keep CSV filenames compatible with cb-quant)
     bt_tables["V2 Tabular + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_all.csv"), index=False)
+    _, lgb_trades = run_rebalance_backtest(
+        df,
+        "pred_tab_v2",
+        use_squeeze_guard=False,
+        sub_filter=None,
+        return_trades=True,
+        **{**v2_kw, "borrow_fee_annual": 0.08},
+    )
+    lgb_trades.to_csv(os.path.join(OUT_DIR, "backtest_trades_lgb.csv"), index=False)
     bt_tables["V2 Tabular + 2800.HK (12% Stress)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_all.csv"), index=False)
     bt_tables["Legacy: IPO Top-K L/S (No 2800.HK)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_consumer.csv"), index=False)
     imp_df.to_csv(os.path.join(OUT_DIR, "feature_importance.csv"))

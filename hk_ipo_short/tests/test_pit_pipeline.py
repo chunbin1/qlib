@@ -218,6 +218,29 @@ def test_v2_index_hedged_backtest_with_buffer_and_real_turnover() -> None:
     assert abs(bt.iloc[0]["long_net"] - 0.0195) < 1e-6
     assert abs(bt.iloc[1]["long_net"] - 0.02) < 1e-6
 
+    # Verify return_trades=True matches period metrics and exports long/short rows accurately
+    bt_p, trades_df = m04.run_rebalance_backtest(
+        df,
+        "score",
+        top_k=4,
+        long_mode="bench",
+        max_ipo_days=900,
+        buffer_mult=1.5,
+        real_turnover=True,
+        return_trades=True,
+    )
+    assert len(bt_p) == len(bt)
+    assert np.allclose(bt_p["ls_net"].values, bt["ls_net"].values)
+    assert {"long", "short"}.issubset(set(trades_df["side"]))
+    short_rows = trades_df[trades_df["side"] == "short"]
+    assert len(short_rows) == 12
+    assert (short_rows["entry_date"] >= short_rows["rebal_date"]).all()
+    with_exit = short_rows[short_rows["exit_date"] != ""]
+    if len(with_exit) > 0:
+        assert (with_exit["entry_date"] < with_exit["exit_date"]).all()
+    assert np.allclose(short_rows["leg_gross_pct"].values, -short_rows["stock_ret_pct"].values, atol=0.02)
+    assert set(short_rows["action"]).issubset({"新开空", "续持空"})
+
     # Verify select_live_short_candidates matches backtest young-pool vs fallback rule
     live_rows = []
     for i in range(20):
