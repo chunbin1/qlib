@@ -284,6 +284,15 @@ def test_infer_only_end_to_end_flow() -> None:
             assert os.path.isfile(os.path.join(td, "live_signals_food18_ensemble.csv"))
             assert os.path.isfile(os.path.join(td, "live_top15_long_ensemble.csv"))
             assert os.path.isfile(os.path.join(td, "live_top15_short_ensemble.csv"))
+            all_ens_csv = os.path.join(td, "live_signals_all_ensemble.csv")
+            all_lgb_csv = os.path.join(td, "live_signals_all.csv")
+            assert os.path.isfile(all_ens_csv)
+            assert os.path.isfile(all_lgb_csv)
+            df_all_ens = pd.read_csv(all_ens_csv)
+            df_all_lgb = pd.read_csv(all_lgb_csv)
+            assert len(df_all_ens) == 30
+            assert len(df_all_lgb) == 30
+            assert (df_all_ens["is_food18"] == 0).any()
 
             # 2. Second run with checkpoint -> loads cached weights & succeeds cleanly
             m05.main()

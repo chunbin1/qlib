@@ -619,6 +619,9 @@ def main():
     live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18.csv"), index=False)
     live_long_cand.head(15).to_csv(os.path.join(OUT_DIR, "live_top15_long.csv"), index=False)
     live_short_cand.to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
+    live.sort_values("live_score_lgb", ascending=True, na_position="last").to_csv(
+        os.path.join(OUT_DIR, "live_signals_all.csv"), index=False
+    )
 
     with open(os.path.join(OUT_DIR, "summary.json"), "w") as f:
         json.dump({
