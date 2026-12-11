@@ -40,7 +40,9 @@ from qlib.utils import init_instance_by_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_star_lgb_experiments as lgb_exp  # noqa: E402
+from update_star_data import update_star_data  # noqa: E402
 
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_full").expanduser()
 HOME_MODELS_DIR = Path("~/.qlib/models/star_picker").expanduser()
@@ -57,40 +59,47 @@ TRANSFORMER_FEATURES: list[str] = [
 ]
 
 
-def resolve_models_dir() -> Path:
+def resolve_models_dir(models_dir: Path | None = None) -> Path:
+    if models_dir is not None and (models_dir / "model_meta.json").is_file():
+        return models_dir
     if (HOME_MODELS_DIR / "model_meta.json").is_file():
         return HOME_MODELS_DIR
     if (LOCAL_MODELS_DIR / "model_meta.json").is_file():
         return LOCAL_MODELS_DIR
-    raise FileNotFoundError(f"Missing STAR production models. Run `star_picker/retrain.py` first.")
+    raise FileNotFoundError("Missing STAR production models. Run `star_picker/retrain.py` first.")
 
 
-def fetch_star50_latest() -> dict[str, Any]:
-    """Fetch latest STAR 50 (SH000688) daily bars from Tencent API and update local CSV."""
-    try:
-        url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000688,day,2022-01-01,2030-12-31,2000,qfq"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        bars = data["data"]["sh000688"].get("day") or data["data"]["sh000688"].get("qfqday") or []
-        if bars:
-            SH000688_CSV.parent.mkdir(parents=True, exist_ok=True)
-            with SH000688_CSV.open("w", newline="", encoding="utf-8") as f:
-                w = csv.writer(f)
-                w.writerow(["date", "open", "close", "high", "low", "volume"])
-                for b in bars:
-                    w.writerow(b[:6])
-            last = bars[-1]
-            prev = bars[-2] if len(bars) >= 2 else last
-            chg_pct = (float(last[2]) / float(prev[2]) - 1.0) * 100.0 if float(prev[2]) > 0 else 0.0
-            return {"date": last[0], "close": round(float(last[2]), 2), "change_pct": round(chg_pct, 2)}
-    except Exception:
-        pass
-    if SH000688_CSV.is_file():
-        df = pd.read_csv(SH000688_CSV)
-        if len(df) >= 2:
-            c1, c0 = float(df.iloc[-1]["close"]), float(df.iloc[-2]["close"])
-            return {"date": str(df.iloc[-1]["date"]), "close": round(c1, 2), "change_pct": round((c1 / c0 - 1.0) * 100.0, 2)}
+def fetch_star50_latest(*, skip_fetch: bool = False) -> dict[str, Any]:
+    """Fetch latest STAR 50 (SH000688) daily bars from Tencent API and update local CSV.
+
+    When `skip_fetch=True`, only reads the local cached CSV without making network requests.
+    """
+    if not skip_fetch:
+        try:
+            url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000688,day,2022-01-01,2030-12-31,2000,qfq"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            bars = data["data"]["sh000688"].get("day") or data["data"]["sh000688"].get("qfqday") or []
+            if bars:
+                SH000688_CSV.parent.mkdir(parents=True, exist_ok=True)
+                with SH000688_CSV.open("w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(["date", "open", "close", "high", "low", "volume"])
+                    for b in bars:
+                        w.writerow(b[:6])
+                last = bars[-1]
+                prev = bars[-2] if len(bars) >= 2 else last
+                chg_pct = (float(last[2]) / float(prev[2]) - 1.0) * 100.0 if float(prev[2]) > 0 else 0.0
+                return {"date": last[0], "close": round(float(last[2]), 2), "change_pct": round(chg_pct, 2)}
+        except Exception:
+            pass
+    for csv_cand in (SH000688_CSV, Path("/Users/lee/code/qlib/outputs/star_market/sh000688.csv")):
+        if csv_cand.is_file():
+            df = pd.read_csv(csv_cand)
+            if len(df) >= 2:
+                c1, c0 = float(df.iloc[-1]["close"]), float(df.iloc[-2]["close"])
+                return {"date": str(df.iloc[-1]["date"]), "close": round(c1, 2), "change_pct": round((c1 / c0 - 1.0) * 100.0, 2)}
     return {"date": None, "close": None, "change_pct": None}
 
 
@@ -136,7 +145,7 @@ def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.
                     "module_path": "qlib.contrib.data.handler",
                     "kwargs": {
                         "start_time": meta["fit_start_time"],
-                        "end_time": target_date,
+                        "end_time": max(target_date, meta["fit_end_time"]),
                         "fit_start_time": meta["fit_start_time"],
                         "fit_end_time": meta["fit_end_time"],
                         "instruments": "star_market",
@@ -166,18 +175,55 @@ def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.
     return day_slice
 
 
-def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bool = False, mirror_main: bool = False) -> Path:
-    qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN)
-    models_dir = resolve_models_dir()
-    meta = json.loads((models_dir / "model_meta.json").read_text(encoding="utf-8"))
-    names = json.loads(NAMES_JSON.read_text(encoding="utf-8")) if NAMES_JSON.is_file() else {}
+def generate_picks(
+    out_dir: Path,
+    target_date: str | None = None,
+    skip_fetch: bool = False,
+    mirror_main: bool = False,
+    *,
+    qlib_dir: Path | None = None,
+    models_dir: Path | None = None,
+    no_tencent_patch: bool = False,
+    discover_new: bool = False,
+) -> Path:
+    data_dir = Path(qlib_dir or QLIB_DATA_DIR).expanduser()
+    update_info: dict[str, Any] = {"skipped": bool(skip_fetch)}
+    if not skip_fetch:
+        print(f"[STAR Picks] Updating STAR Market daily bars in {data_dir}...", flush=True)
+        update_info = update_star_data(
+            target_date=target_date,
+            qlib_dir=data_dir,
+            allow_tencent_patch=not no_tencent_patch,
+            discover_new=discover_new,
+        )
+        print(
+            f"[STAR Picks] Data update done: latest={update_info.get('latest_date')}, "
+            f"bs_updated={update_info.get('official_updated_stocks', 0)}, "
+            f"new_ipos={update_info.get('new_stocks_added', 0)}, "
+            f"tx_patched={update_info.get('tencent_patched_stocks', 0)} "
+            f"({update_info.get('elapsed_sec', 0)}s)",
+            flush=True,
+        )
+
+    qlib.init(provider_uri=str(data_dir), region=REG_CN)
+    resolved_models_dir = resolve_models_dir(models_dir)
+    meta = json.loads((resolved_models_dir / "model_meta.json").read_text(encoding="utf-8"))
+    names_path = data_dir / "star_stock_names.json"
+    names = json.loads(names_path.read_text(encoding="utf-8")) if names_path.is_file() else {}
 
     cal = pd.DatetimeIndex(D.calendar(freq="day"))
+    if len(cal) == 0:
+        raise RuntimeError(f"Empty Qlib calendar in {data_dir}")
     if target_date is None:
         target_ts = cal[-1]
         target_date = target_ts.strftime("%Y-%m-%d")
     else:
-        target_ts = pd.Timestamp(target_date)
+        req_ts = pd.Timestamp(target_date)
+        valid_cal = cal[cal <= req_ts]
+        if len(valid_cal) == 0:
+            raise ValueError(f"No trading dates <= {target_date} in {data_dir}")
+        target_ts = valid_cal[-1]
+        target_date = target_ts.strftime("%Y-%m-%d")
 
     # Load ~180 calendar days of history for 60d momentum, MA60 regime, and Alpha158 rolling features
     t_idx = cal.get_indexer([target_ts], method="pad")[0]
@@ -187,16 +233,16 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
     day_feats = star_df.loc[target_ts]
 
     # 1. LightGBM models inference
-    pure_cols = json.loads((models_dir / "lgb_dual20_pure_5d_features.json").read_text(encoding="utf-8"))
-    bst_pure = lgb.Booster(model_file=str(models_dir / "lgb_dual20_pure_5d.txt"))
+    pure_cols = json.loads((resolved_models_dir / "lgb_dual20_pure_5d_features.json").read_text(encoding="utf-8"))
+    bst_pure = lgb.Booster(model_file=str(resolved_models_dir / "lgb_dual20_pure_5d.txt"))
     lgb_pure_scores = pd.Series(bst_pure.predict(day_feats[pure_cols]), index=day_feats.index, name="lgb_score")
 
-    plus_cols = json.loads((models_dir / "lgb_star_plus_5d_features.json").read_text(encoding="utf-8"))
-    bst_plus = lgb.Booster(model_file=str(models_dir / "lgb_star_plus_5d.txt"))
+    plus_cols = json.loads((resolved_models_dir / "lgb_star_plus_5d_features.json").read_text(encoding="utf-8"))
+    bst_plus = lgb.Booster(model_file=str(resolved_models_dir / "lgb_star_plus_5d.txt"))
     lgb_plus_scores = pd.Series(bst_plus.predict(day_feats[plus_cols]), index=day_feats.index, name="star_plus_score")
 
     # 2. Transformer 5d inference (optional graceful degradation)
-    tr_scores = score_tr_5d(models_dir, meta, target_date)
+    tr_scores = score_tr_5d(resolved_models_dir, meta, target_date)
     if tr_scores is not None:
         tr_aligned = tr_scores.reindex(day_feats.index)
         mine_rank = 0.5 * lgb_pure_scores.rank(pct=True) + 0.5 * tr_aligned.rank(pct=True)
@@ -217,12 +263,13 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
     c_mat = raw["close"].unstack("instrument").sort_index()
     f_mat = raw["factor"].unstack("instrument").sort_index()
     a_mat = raw["amount"].unstack("instrument").sort_index()
+    v_mat = raw["volume"].unstack("instrument").sort_index()
     r_mat = c_mat.pct_change(fill_method=None)
 
     ew_ret = r_mat.mean(axis=1).fillna(0.0)
     ew_nav = (1.0 + ew_ret).cumprod()
-    ew_ma20 = ew_nav.rolling(20).mean()
-    ew_ma60 = ew_nav.rolling(60).mean()
+    ew_ma20 = ew_nav.rolling(20, min_periods=1).mean()
+    ew_ma60 = ew_nav.rolling(60, min_periods=1).mean()
     stock_ma20 = c_mat.rolling(20, min_periods=15).mean()
     breadth20 = float((c_mat.loc[target_ts] > stock_ma20.loc[target_ts]).sum() / max(1, c_mat.loc[target_ts].notna().sum()))
 
@@ -238,14 +285,17 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
     else:
         regime, target_exp, regime_label = "bear", 0.0, "空仓防守 (0%)"
 
-    raw_px = (c_mat.loc[target_ts] / f_mat.loc[target_ts].replace(0.0, np.nan)).reindex(day_feats.index)
-    chg_1d = (r_mat.loc[target_ts] * 100.0).reindex(day_feats.index)
-    amt20_wan = (a_mat.rolling(20, min_periods=5).mean().loc[target_ts] / 10.0).reindex(day_feats.index)  # 千元 -> 万元
+    is_suspended = (c_mat.loc[target_ts].isna() | (v_mat.loc[target_ts].fillna(0.0) <= 0.0)).reindex(day_feats.index).fillna(True)
+    c_ff = c_mat.ffill()
+    f_ff = f_mat.ffill().replace(0.0, np.nan)
+    raw_px = (c_ff.loc[target_ts] / f_ff.loc[target_ts]).reindex(day_feats.index)
+    chg_1d = (r_mat.loc[target_ts] * 100.0).reindex(day_feats.index).where(~is_suspended, 0.0)
+    amt20_wan = (a_mat.rolling(20, min_periods=1).mean().loc[target_ts] / 10.0).reindex(day_feats.index)  # 千元 -> 万元
     liq_pct = amt20_wan.rank(pct=True)
 
-    mom60_raw = (c_mat / c_mat.shift(60) - 1.0) / (r_mat.rolling(60, min_periods=30).std() * np.sqrt(252) + 0.05)
+    mom60_raw = (c_ff / c_ff.shift(60) - 1.0) / (r_mat.rolling(60, min_periods=30).std() * np.sqrt(252) + 0.05)
     mom60_day = mom60_raw.loc[target_ts].reindex(day_feats.index)
-    roc60_pct = ((c_mat / c_mat.shift(60) - 1.0) * 100.0).loc[target_ts].reindex(day_feats.index)
+    roc60_pct = ((c_ff / c_ff.shift(60) - 1.0) * 100.0).loc[target_ts].reindex(day_feats.index)
 
     out_df = pd.DataFrame(
         {
@@ -255,8 +305,8 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
             "change_pct": chg_1d.round(2).values,
             "amount_20d_wan": amt20_wan.round(1).values,
             "liq_pct": liq_pct.round(4).values,
-            "in_liq30": (liq_pct >= 0.70).values,
-            "in_liq50": (liq_pct >= 0.50).values,
+            "in_liq30": ((liq_pct >= 0.70) & (~is_suspended)).values,
+            "in_liq50": ((liq_pct >= 0.50) & (~is_suspended)).values,
             "lgb_score": lgb_pure_scores.round(5).values,
             "tr_score": tr_aligned.round(5).values,
             "star_plus_score": lgb_plus_scores.round(5).values,
@@ -267,9 +317,13 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
         }
     )
     out_df["limit_flag"] = np.where(
-        out_df["change_pct"] >= 19.5,
-        "涨停",
-        np.where(out_df["change_pct"] <= -19.5, "跌停", ""),
+        is_suspended.values,
+        "停牌",
+        np.where(
+            out_df["change_pct"] >= 19.5,
+            "涨停",
+            np.where(out_df["change_pct"] <= -19.5, "跌停", ""),
+        ),
     )
 
     # Compute primary strategy rank (Liq30 + MineSafe -> sorted by mom60_sharpe)
@@ -284,7 +338,7 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
     out_df["rank_star_plus"] = out_df["star_plus_score"].rank(ascending=False, method="first").astype(int)
     out_df = out_df.sort_values(["rank_liq30", "mom60_sharpe"], ascending=[True, False], na_position="last")
 
-    star50_info = fetch_star50_latest() if not skip_fetch else fetch_star50_latest()
+    star50_info = fetch_star50_latest(skip_fetch=skip_fetch)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"picks_{target_date}.csv"
@@ -310,6 +364,7 @@ def generate_picks(out_dir: Path, target_date: str | None = None, skip_fetch: bo
         "liq30_count": int(out_df["in_liq30"].sum()),
         "liq30_safe_count": int(len(safe_liq30)),
         "liq50_safe_count": int(len(safe_liq50)),
+        "update_info": update_info,
     }
     meta_path = out_dir / f"picks_{target_date}.meta.json"
     meta_path.write_text(json.dumps(meta_out, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -351,10 +406,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate daily STAR Market picks")
     parser.add_argument("--date", default=None, help="Target date YYYY-MM-DD (default: latest in Qlib)")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--skip-fetch", action="store_true")
+    parser.add_argument("--qlib-dir", type=Path, default=QLIB_DATA_DIR, help="Qlib cn_data_full directory")
+    parser.add_argument("--models-dir", type=Path, default=None, help="Optional STAR models directory")
+    parser.add_argument("--skip-fetch", action="store_true", help="Skip BaoStock/Tencent data update and run on local Qlib data")
+    parser.add_argument("--no-tencent-patch", action="store_true", help="Disable Tencent post-close patch (BaoStock official only)")
+    parser.add_argument("--discover-new", action="store_true", help="Force BaoStock query_all_stock to discover newly listed STAR IPOs")
     parser.add_argument("--mirror-main", action="store_true")
     args = parser.parse_args()
-    generate_picks(args.out_dir, target_date=args.date, skip_fetch=args.skip_fetch, mirror_main=args.mirror_main)
+    generate_picks(
+        args.out_dir,
+        target_date=args.date,
+        skip_fetch=args.skip_fetch,
+        mirror_main=args.mirror_main,
+        qlib_dir=args.qlib_dir,
+        models_dir=args.models_dir,
+        no_tencent_patch=args.no_tencent_patch,
+        discover_new=args.discover_new,
+    )
 
 
 if __name__ == "__main__":

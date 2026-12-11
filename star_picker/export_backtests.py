@@ -1,4 +1,10 @@
-"""Official STAR Market rolling backtest exporter for `cb-quant` (`qlib-star`).
+"""[DEPRECATED — Legacy Reference] Official STAR Market rolling backtest exporter.
+
+NOTE: STAR Market backtesting has been unified natively into `cb-quant`:
+  - Batch summary & trade log export: `cbq-star-backtest` or `POST /api/qlib-star/backtests/run`
+  - Unified CLI / backtest engine: `uv run cbq backtest run qlib_star` (see `cb_quant/strategies/qlib_star.py`)
+
+This script is kept intact solely as a legacy Qlib parity reference.
 
 Re-runs the 5 core STAR Market strategies on strict leakage-free 8-fold OOS predictions
 (2023-01-01 ~ 2026-11-26, 621 STAR stocks incl. delisted, ±20% price limit, adjusted returns,
