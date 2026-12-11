@@ -557,8 +557,6 @@ def run_rebalance_backtest(
                         "executable": True,
                     })
                 prev_short_meta = {}
-            if real_turnover:
-                prev_shorts = {}
 
         ls_gross = 0.5 * long_gross + 0.5 * short_gross
         ls_net = 0.5 * long_net + 0.5 * short_net
