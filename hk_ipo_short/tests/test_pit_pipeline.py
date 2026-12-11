@@ -144,8 +144,38 @@ def test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection() ->
     assert bt.loc[0, "n_early_exit"] == 1
 
 
+def test_transformer_checkpoint_roundtrip_and_feature_guard() -> None:
+    import tempfile
+    import torch
+
+    m05 = _load_mod("hk_m05", "05_train_transformer.py")
+    device = torch.device("cpu")
+    torch.manual_seed(7)
+    model = m05.TemporalAlphaTransformer(n_feat=len(m05.FEATURES), seq_len=m05.SEQ_LEN).to(device)
+    model.eval()
+    x = np.random.randn(4, m05.SEQ_LEN, len(m05.FEATURES)).astype(np.float32)
+    orig_pred = m05.predict_batched(model, x, device)
+
+    with tempfile.TemporaryDirectory() as td:
+        ckpt_path = os.path.join(td, "tf_live_models.pt")
+        m05._save_live_models([model], [42], "2026-12-11", path=ckpt_path)
+        loaded = m05._load_live_models(device, path=ckpt_path)
+        assert loaded is not None
+        models, trained_as_of = loaded
+        assert trained_as_of == "2026-12-11"
+        assert len(models) == 1
+        reloaded_pred = m05.predict_batched(models[0], x, device)
+        assert np.allclose(orig_pred, reloaded_pred, atol=1e-6)
+
+        # Feature mismatch must cleanly return None
+        bad_path = os.path.join(td, "bad.pt")
+        torch.save({"features": ["wrong_feat"], "seq_len": m05.SEQ_LEN, "state_dicts": [{}]}, bad_path)
+        assert m05._load_live_models(device, path=bad_path) is None
+
+
 if __name__ == "__main__":
     test_non_dec31_annual_report_lag_is_95_days()
     test_pit_shortable_sfc_and_suspended_early_exit()
     test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection()
-    print("ALL 3 PIT REGRESSION TESTS PASSED!")
+    test_transformer_checkpoint_roundtrip_and_feature_guard()
+    print("ALL 4 PIT & CHECKPOINT TESTS PASSED!")
