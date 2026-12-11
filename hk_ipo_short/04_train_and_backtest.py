@@ -49,10 +49,18 @@ BORROW_FEE_ANNUAL = 0.08       # 8.0% annualized borrow fee on short leg
 HOLDING_DAYS = 20              # 20 trading days (~1 month) rebalance
 MIN_TURNOVER_HKD = 5_000_000.0 # >= 5M HKD 20-day average daily turnover
 
+# V2 Strategy Parameters (2800.HK Index-Hedged Young-IPO Short Alpha)
+YOUNG_IPO_MAX_DAYS = 900       # Focus short pool on IPOs <= ~2.5 years old (falls back if < top_k)
+DEFAULT_SHORT_K = 15           # Diversified short basket size
+HOLD_BUFFER_MULT = 1.5         # Hysteresis buffer: retain shorts still in bottom 1.5*K to slash turnover
+TARGET_CLIP = 0.35             # Winsorize 20D excess return target to suppress squeeze outliers
+SHARPE_TARGET_CLIP = 0.40      # Clipped excess numerator for volatility-adjusted Sharpe target
+LIVE_SHORT_EXPORT_N = 30       # Export Top-30 short candidates for IB SLB inventory filtering
+
 
 def load_from_qlib(as_of: str | None = None):
     end_dt = as_of or datetime.date.today().isoformat()
-    qlib.init(provider_uri=QLIB_URI)
+    qlib.init(provider_uri=QLIB_URI, kernels=1)
     instruments = D.instruments("hk_ipo_all")
     raw_fields = [f"${c}" for c in FEATURES + ["close", "high", "turnover_20d_hkd", "is_food18", "is_traded"]]
     df = D.features(instruments, raw_fields, start_time="2018-01-01", end_time=end_dt)
@@ -115,21 +123,59 @@ def compute_rule_score(df):
     return df.groupby("date", group_keys=False).apply(_day_score)
 
 
-def fit_predict_walk_forward(df):
+def add_causal_targets(df):
+    """Add causal liquidity mask and V1/V2 training targets without future leakage."""
     df = df.sort_values(["date", "symbol"]).reset_index(drop=True)
-    # Causal liquid & actively traded universe filter on decision day t
     df["liquid"] = (
         (df["turnover_20d_hkd"].fillna(0) >= MIN_TURNOVER_HKD)
         & (df["days_since_ipo"] >= 20)
         & (df["is_traded"].fillna(1.0) >= 0.5)
     )
-
-    # Cross-sectional rank target for alpha models (computed only on realized horizons)
     df["target_rank"] = df.groupby("date")["fwd_excess_20d"].transform(cs_rank_pct)
+    df["target_clip"] = df["fwd_excess_20d"].clip(-TARGET_CLIP, TARGET_CLIP)
+    df["target_sharpe"] = df["fwd_excess_20d"].clip(-SHARPE_TARGET_CLIP, SHARPE_TARGET_CLIP) / df["vol_20d"].clip(0.25, 1.50)
+    return df
+
+
+def _fit_ridge_pair(tr, te, target_col):
+    med = tr[FEATURES].median()
+    std = tr[FEATURES].std().replace(0, 1.0)
+    X_tr = ((tr[FEATURES].fillna(med) - med) / std).clip(-3.0, 3.0)
+    X_te = ((te[FEATURES].fillna(med) - med) / std).clip(-3.0, 3.0)
+    ridge = Ridge(alpha=500.0)
+    ridge.fit(X_tr.values, tr[target_col].values)
+    return ridge.predict(X_te.values)
+
+
+def _fit_lgb_pair(tr, te, target_col, seed):
+    model = lgb.LGBMRegressor(
+        n_estimators=160,
+        learning_rate=0.03,
+        max_depth=3,
+        num_leaves=8,
+        min_child_samples=80,
+        subsample=0.7,
+        subsample_freq=1,
+        colsample_bytree=0.6,
+        reg_alpha=5.0,
+        reg_lambda=25.0,
+        random_state=seed,
+        n_jobs=1,
+        verbose=-1,
+    )
+    model.fit(tr[FEATURES].values, tr[target_col].values)
+    return model.predict(te[FEATURES].values), model
+
+
+def fit_predict_walk_forward(df):
+    df = add_causal_targets(df)
 
     df["pred_rule"] = compute_rule_score(df)
     df["pred_ridge"] = np.nan
     df["pred_lgb"] = np.nan
+    df["pred_ridge_shrp"] = np.nan
+    df["pred_lgb_shrp"] = np.nan
+    df["pred_tab_v2"] = np.nan
     df["prob_squeeze"] = np.nan
 
     feat_importances = []
@@ -142,47 +188,29 @@ def fit_predict_walk_forward(df):
         test_start = pd.Timestamp(f"{yr}-01-01")
         test_end = pd.Timestamp(f"{yr}-12-31")
 
-        tr_mask = (df["date"] <= train_end) & df["liquid"] & df["target_rank"].notna()
+        # V2: Train strictly on shortable liquid universe to avoid non-shortable noise
+        base_tr = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1)
+        tr_clip = df.loc[base_tr & df["target_clip"].notna()]
+        tr_shrp = df.loc[base_tr & df["target_sharpe"].notna()]
         te_mask = (df["date"] >= test_start) & (df["date"] <= test_end) & df["liquid"]
-
-        tr = df.loc[tr_mask]
         te = df.loc[te_mask]
-        if len(tr) < 500 or len(te) == 0:
+        if len(tr_clip) < 400 or len(te) == 0:
             continue
 
-        # 1. Ridge Baseline (cross-sectional standardized features per day)
-        X_tr_lin = tr.groupby("date", group_keys=False).apply(lambda g: cs_zscore(g, FEATURES))
-        X_te_lin = te.groupby("date", group_keys=False).apply(lambda g: cs_zscore(g, FEATURES))
-        ridge = Ridge(alpha=500.0)
-        ridge.fit(X_tr_lin.values, tr["target_rank"].values)
-        df.loc[te_mask, "pred_ridge"] = ridge.predict(X_te_lin.values)
-
-        # 2. Shallow Regularized LightGBM (Alpha Ranker)
-        X_tr = tr[FEATURES].values
-        y_tr = tr["target_rank"].values
-        X_te = te[FEATURES].values
-
-        lgb_alpha = lgb.LGBMRegressor(
-            n_estimators=160,
-            learning_rate=0.03,
-            max_depth=3,
-            num_leaves=8,
-            min_child_samples=100,
-            subsample=0.7,
-            subsample_freq=1,
-            colsample_bytree=0.6,
-            reg_alpha=5.0,
-            reg_lambda=25.0,
-            random_state=42 + yr,
-            n_jobs=1,
-            verbose=-1,
-        )
-        lgb_alpha.fit(X_tr, y_tr)
-        df.loc[te_mask, "pred_lgb"] = lgb_alpha.predict(X_te)
+        # 1. Shortable Clipped-Excess Ridge + LightGBM
+        df.loc[te_mask, "pred_ridge"] = _fit_ridge_pair(tr_clip, te, "target_clip")
+        lgb_clip_pred, lgb_alpha = _fit_lgb_pair(tr_clip, te, "target_clip", seed=42 + yr)
+        df.loc[te_mask, "pred_lgb"] = lgb_clip_pred
         feat_importances.append(pd.Series(lgb_alpha.feature_importances_, index=FEATURES, name=str(yr)))
 
+        # 2. Shortable Risk-Adjusted (Sharpe) Ridge + LightGBM
+        if len(tr_shrp) >= 400:
+            df.loc[te_mask, "pred_ridge_shrp"] = _fit_ridge_pair(tr_shrp, te, "target_sharpe")
+            lgb_shrp_pred, _ = _fit_lgb_pair(tr_shrp, te, "target_sharpe", seed=142 + yr)
+            df.loc[te_mask, "pred_lgb_shrp"] = lgb_shrp_pred
+
         # 3. Squeeze-Guard Classifier (predicts P(max upward move > 15% in next 20d) on shortable stocks)
-        sq_mask = tr_mask & (df["is_shortable"] == 1) & df["squeeze_label_15pct"].notna()
+        sq_mask = base_tr & df["squeeze_label_15pct"].notna()
         tr_sq = df.loc[sq_mask]
         if len(tr_sq) >= 200 and tr_sq["squeeze_label_15pct"].nunique() == 2:
             lgb_sq = lgb.LGBMClassifier(
@@ -200,7 +228,7 @@ def fit_predict_walk_forward(df):
                 verbose=-1,
             )
             lgb_sq.fit(tr_sq[FEATURES].values, tr_sq["squeeze_label_15pct"].values.astype(int))
-            df.loc[te_mask, "prob_squeeze"] = lgb_sq.predict_proba(X_te)[:, 1]
+            df.loc[te_mask, "prob_squeeze"] = lgb_sq.predict_proba(te[FEATURES].values)[:, 1]
 
         # Compute year OOS Rank IC for quick log
         eval_te = df.loc[te_mask & df["fwd_excess_20d"].notna()]
@@ -210,7 +238,11 @@ def fit_predict_walk_forward(df):
         ic_rid = eval_te.groupby("date").apply(
             lambda g: spearmanr(g["pred_ridge"], g["fwd_excess_20d"])[0] if len(g) >= 10 else np.nan
         ).mean()
-        print(f"  OOS {yr}: train_rows={len(tr):,} test_rows={len(te):,} | RankIC Ridge={ic_rid:+.4f}, LGB={ic_lgb:+.4f}")
+        print(f"  OOS {yr}: train_rows={len(tr_clip):,} test_rows={len(te):,} | RankIC Ridge={ic_rid:+.4f}, LGB={ic_lgb:+.4f}")
+
+    # 4-way equal cross-sectional rank blend for V2 Tabular Champion
+    rk = lambda c: df.groupby("date")[c].transform(cs_rank_pct)
+    df["pred_tab_v2"] = 0.25 * rk("pred_lgb") + 0.25 * rk("pred_ridge") + 0.25 * rk("pred_lgb_shrp") + 0.25 * rk("pred_ridge_shrp")
 
     imp_df = pd.concat(feat_importances, axis=1)
     imp_df["mean_imp"] = imp_df.mean(axis=1)
@@ -218,7 +250,20 @@ def fit_predict_walk_forward(df):
     return df, imp_df
 
 
-def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub_filter=None):
+def run_rebalance_backtest(
+    df,
+    score_col,
+    top_k=10,
+    use_squeeze_guard=False,
+    sub_filter=None,
+    *,
+    long_mode="ipo_topk",
+    max_ipo_days=None,
+    buffer_mult=1.0,
+    real_turnover=False,
+    borrow_fee_annual=BORROW_FEE_ANNUAL,
+    start_offset=0,
+):
     """
     Non-overlapping 20-trading-day rebalance backtest (2021-present OOS).
     CRITICAL (No survivorship bias): Decision-day universe NEVER filters on `fwd_ret_20d.notna()`.
@@ -233,28 +278,48 @@ def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub
 
     # Only step over calendar dates where the 20-day future benchmark horizon completes in-sample
     valid_horizon_dates = sorted(sub.loc[sub["bench_fwd_20d"].notna(), "date"].unique())
-    rebal_dates = valid_horizon_dates[::HOLDING_DAYS]
+    rebal_dates = valid_horizon_dates[start_offset::HOLDING_DAYS]
 
-    period_borrow = BORROW_FEE_ANNUAL * (HOLDING_DAYS / 252.0)
+    period_borrow = borrow_fee_annual * (HOLDING_DAYS / 252.0)
     rt_cost = 2.0 * ONE_WAY_TX_COST
 
+    prev_longs = {}
+    prev_shorts = {}
     records = []
     for dt in rebal_dates:
         g = sub[sub["date"] == dt]
         if len(g) < max(6, top_k):
             continue
         k = min(top_k, max(3, len(g) // 4))
+        bench_r = float(g["bench_fwd_20d"].dropna().iloc[0])
 
-        # Long leg: top-k highest scores selected purely from day-t causal features
-        long_df = g.nlargest(k, score_col)
-        long_exec = long_df["fwd_ret_20d"].notna()
-        long_slot_rets = long_df["fwd_ret_20d"].fillna(0.0)
-        long_gross = long_slot_rets.mean()
-        # Only pay tx cost on executed slots
-        long_net = (long_slot_rets - np.where(long_exec, rt_cost, 0.0)).mean()
+        # Long leg: either 2800.HK index hedge (near-zero turnover) or top-k IPOs
+        if long_mode == "bench":
+            long_gross = bench_r
+            long_net = bench_r - (0.0005 if not prev_longs else 0.0)
+            prev_longs = {"2800.HK": 1.0}
+            long_early_exit = 0
+        else:
+            long_df = g.nlargest(k, score_col)
+            long_exec = long_df["fwd_ret_20d"].notna()
+            long_slot_rets = long_df["fwd_ret_20d"].fillna(0.0)
+            long_gross = float(long_slot_rets.mean())
+            if real_turnover:
+                cur_longs = {s: 1.0 / len(long_df) for s in long_df["symbol"]}
+                all_l = set(prev_longs) | set(cur_longs)
+                l_turn = 0.5 * sum(abs(cur_longs.get(s, 0.0) - prev_longs.get(s, 0.0)) for s in all_l) if prev_longs else 1.0
+                prev_longs = cur_longs
+                long_net = long_gross - l_turn * rt_cost
+            else:
+                long_net = float((long_slot_rets - np.where(long_exec, rt_cost, 0.0)).mean())
+            long_early_exit = int(long_df["early_exit_20d"].fillna(0).sum())
 
         # Short leg: ONLY officially shortable stocks on day t!
         short_pool = g[g["is_shortable"] == 1].copy()
+        if max_ipo_days is not None and "days_since_ipo" in short_pool.columns:
+            young_pool = short_pool[short_pool["days_since_ipo"] <= max_ipo_days]
+            if len(young_pool) >= max(8, k):
+                short_pool = young_pool
         if use_squeeze_guard and "prob_squeeze" in short_pool.columns and short_pool["prob_squeeze"].notna().sum() >= k + 2:
             # Drop only extreme top 15% highest squeeze-risk tail before picking bottom-k
             thresh = short_pool["prob_squeeze"].quantile(0.85)
@@ -262,23 +327,40 @@ def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub
             if len(filtered) >= k:
                 short_pool = filtered
 
+        s_turn = 1.0
         if len(short_pool) >= 3:
             ks = min(k, len(short_pool))
-            short_df = short_pool.nsmallest(ks, score_col)
+            short_pool = short_pool.sort_values(score_col)
+            if buffer_mult > 1.0 and prev_shorts:
+                keep_pool = set(short_pool.head(int(round(ks * buffer_mult)))["symbol"])
+                kept = [s for s in prev_shorts if s in keep_pool][:ks]
+                added = [s for s in short_pool["symbol"] if s not in kept][:ks - len(kept)]
+                short_df = short_pool[short_pool["symbol"].isin(kept + added)]
+            else:
+                short_df = short_pool.head(ks)
+
             short_exec = short_df["fwd_ret_20d"].notna()
             short_slot_rets = -short_df["fwd_ret_20d"].fillna(0.0)
-            short_gross = short_slot_rets.mean()
-            short_net = (short_slot_rets - np.where(short_exec, rt_cost + period_borrow, 0.0)).mean()
+            short_gross = float(short_slot_rets.mean())
+            if real_turnover:
+                cur_shorts = {s: 1.0 / len(short_df) for s in short_df["symbol"]}
+                all_s = set(prev_shorts) | set(cur_shorts)
+                s_turn = 0.5 * sum(abs(cur_shorts.get(s, 0.0) - prev_shorts.get(s, 0.0)) for s in all_s) if prev_shorts else 1.0
+                prev_shorts = cur_shorts
+                exec_frac = float(short_exec.mean())
+                short_net = short_gross - s_turn * rt_cost - exec_frac * period_borrow
+            else:
+                short_net = float((short_slot_rets - np.where(short_exec, rt_cost + period_borrow, 0.0)).mean())
+
             sq_vals = short_df["fwd_max_squeeze_20d"]
             max_squeeze_hit = (sq_vals > 0.15).mean() if sq_vals.notna().any() else 0.0
-            n_early_exit = int(short_df["early_exit_20d"].fillna(0).sum() + long_df["early_exit_20d"].fillna(0).sum())
+            n_early_exit = int(short_df["early_exit_20d"].fillna(0).sum() + long_early_exit)
         else:
             short_gross = short_net = max_squeeze_hit = 0.0
-            n_early_exit = int(long_df["early_exit_20d"].fillna(0).sum())
+            n_early_exit = long_early_exit
 
         ls_gross = 0.5 * long_gross + 0.5 * short_gross
         ls_net = 0.5 * long_net + 0.5 * short_net
-        bench_r = g["bench_fwd_20d"].dropna().iloc[0]
 
         records.append({
             "date": dt,
@@ -294,9 +376,46 @@ def run_rebalance_backtest(df, score_col, top_k=10, use_squeeze_guard=False, sub
             "ls_net": ls_net,
             "bench": bench_r,
             "short_squeeze_rate": max_squeeze_hit,
+            "short_turnover": s_turn,
         })
 
     return pd.DataFrame(records)
+
+
+def eval_20_phases(df, score_col, **bt_kwargs):
+    """Evaluate a strategy across all 20 trading-day rebalance start offsets to prove phase robustness."""
+    all_stats = []
+    p2125_stats = []
+    yr_returns = {}
+    turns = []
+    for off in range(HOLDING_DAYS):
+        bt = run_rebalance_backtest(df, score_col, start_offset=off, **bt_kwargs)
+        if len(bt) == 0:
+            continue
+        all_stats.append(perf_stats(bt["ls_net"]))
+        bt_2125 = bt[bt["year"] <= 2025]
+        if len(bt_2125) > 0:
+            p2125_stats.append(perf_stats(bt_2125["ls_net"]))
+        if "short_turnover" in bt.columns:
+            turns.append(float(bt["short_turnover"].mean()))
+        for yr, grp in bt.groupby("year"):
+            yr_returns.setdefault(int(yr), []).append(float(((1.0 + grp["ls_net"]).prod() - 1.0) * 100.0))
+
+    if not all_stats:
+        return {}
+    return {
+        "ann_ret_pct": round(float(np.mean([s["ann_ret_pct"] for s in all_stats])), 1),
+        "sharpe": round(float(np.mean([s["sharpe"] for s in all_stats])), 2),
+        "min_sharpe": round(float(np.min([s["sharpe"] for s in all_stats])), 2),
+        "max_dd_pct": round(float(np.mean([s["max_dd_pct"] for s in all_stats])), 1),
+        "win_rate_pct": round(float(np.mean([s["win_rate_pct"] for s in all_stats])), 1),
+        "avg_turnover_pct": round(float(np.mean(turns) * 100.0), 1) if turns else None,
+        "ann_2021_2025_pct": round(float(np.mean([s["ann_ret_pct"] for s in p2125_stats])), 1) if p2125_stats else None,
+        "sharpe_2021_2025": round(float(np.mean([s["sharpe"] for s in p2125_stats])), 2) if p2125_stats else None,
+        "min_sharpe_2021_2025": round(float(np.min([s["sharpe"] for s in p2125_stats])), 2) if p2125_stats else None,
+        "max_dd_2021_2025_pct": round(float(np.mean([s["max_dd_pct"] for s in p2125_stats])), 1) if p2125_stats else None,
+        "yearly_mean": {str(yr): round(float(np.mean(vs)), 1) for yr, vs in sorted(yr_returns.items())},
+    }
 
 
 def perf_stats(ret_series, periods_per_year=252.0 / HOLDING_DAYS):
@@ -322,29 +441,48 @@ def perf_stats(ret_series, periods_per_year=252.0 / HOLDING_DAYS):
     }
 
 
+def select_live_short_candidates(live_liq, score_col, n=LIVE_SHORT_EXPORT_N, max_ipo_days=YOUNG_IPO_MAX_DAYS):
+    """Select bottom-N shortable candidates prioritizing young IPOs (<=900d), appending older names if < N."""
+    sp = live_liq[live_liq["is_shortable"] == 1].sort_values(score_col)
+    if max_ipo_days is not None and "days_since_ipo" in sp.columns:
+        young = sp[sp["days_since_ipo"] <= max_ipo_days]
+        if len(young) >= n:
+            return young.head(n)
+        rest = sp[~sp["symbol"].isin(young["symbol"])]
+        return pd.concat([young, rest], ignore_index=True).head(n)
+    return sp.head(n)
+
+
 def generate_live_signals(df):
     """
-    Train on all data up to (latest_dt - 45d embargo) and score strictly on
-    the single aligned trading date `latest_dt` (no mixed stale dates across stocks).
+    Train V2 shortable-only dual-target models up to (latest_dt - 45d embargo)
+    and score strictly on the single aligned trading date `latest_dt`.
     """
+    df = add_causal_targets(df)
     latest_dt = df["date"].max()
     train_cutoff = latest_dt - pd.Timedelta(days=45)
-    tr_mask = (df["date"] <= train_cutoff) & df["liquid"] & df["target_rank"].notna()
-    tr = df.loc[tr_mask]
+    base_tr = (df["date"] <= train_cutoff) & df["liquid"] & (df["is_shortable"] == 1)
 
     # Align strictly to latest_dt so every stock in the cross-section shares the exact same as-of date
     recent = df[df["date"] == latest_dt].copy()
     recent["is_stale_quote"] = (recent["is_traded"].fillna(0.0) < 0.5).astype(int)
 
-    lgb_alpha = lgb.LGBMRegressor(
-        n_estimators=160, learning_rate=0.03, max_depth=3, num_leaves=8,
-        min_child_samples=100, subsample=0.7, subsample_freq=1, colsample_bytree=0.6,
-        reg_alpha=5.0, reg_lambda=25.0, random_state=int(latest_dt.year), n_jobs=1, verbose=-1,
-    )
-    lgb_alpha.fit(tr[FEATURES].values, tr["target_rank"].values)
-    recent["live_score_lgb"] = lgb_alpha.predict(recent[FEATURES].values)
+    tr_clip = df.loc[base_tr & df["target_clip"].notna()]
+    tr_shrp = df.loc[base_tr & df["target_sharpe"].notna()]
 
-    tr_sq = tr[(tr["is_shortable"] == 1) & tr["squeeze_label_15pct"].notna()]
+    p_rid_clip = _fit_ridge_pair(tr_clip, recent, "target_clip")
+    p_lgb_clip, _ = _fit_lgb_pair(tr_clip, recent, "target_clip", seed=int(latest_dt.year))
+    p_rid_shrp = _fit_ridge_pair(tr_shrp, recent, "target_sharpe")
+    p_lgb_shrp, _ = _fit_lgb_pair(tr_shrp, recent, "target_sharpe", seed=int(latest_dt.year) + 100)
+
+    recent["live_score_lgb"] = (
+        0.25 * cs_rank_pct(pd.Series(p_lgb_clip, index=recent.index))
+        + 0.25 * cs_rank_pct(pd.Series(p_rid_clip, index=recent.index))
+        + 0.25 * cs_rank_pct(pd.Series(p_lgb_shrp, index=recent.index))
+        + 0.25 * cs_rank_pct(pd.Series(p_rid_shrp, index=recent.index))
+    )
+
+    tr_sq = df.loc[base_tr & df["squeeze_label_15pct"].notna()]
     lgb_sq = lgb.LGBMClassifier(
         n_estimators=120, learning_rate=0.03, max_depth=3, num_leaves=7,
         min_child_samples=60, subsample=0.7, subsample_freq=1, colsample_bytree=0.6,
@@ -370,7 +508,12 @@ def main():
     # Overall OOS Rank IC table
     oos = df[(df["date"] >= "2021-01-01") & df["liquid"] & df["fwd_excess_20d"].notna()]
     ic_summary = {}
-    for col, label in [("pred_rule", "Rule Scorecard"), ("pred_ridge", "Ridge Linear"), ("pred_lgb", "Shallow LightGBM")]:
+    for col, label in [
+        ("pred_rule", "Rule Scorecard"),
+        ("pred_ridge", "Ridge (Shortable Clipped)"),
+        ("pred_lgb", "Shallow LightGBM (Shortable)"),
+        ("pred_tab_v2", "V2 Tabular Dual-Target"),
+    ]:
         daily_ic = oos.groupby("date").apply(
             lambda g: spearmanr(g[col], g["fwd_excess_20d"])[0] if g[col].notna().sum() >= 10 else np.nan
         ).dropna()
@@ -382,22 +525,27 @@ def main():
 
     print("\n=== Out-of-Sample Rank IC (2021-2026, 20D Excess Return) ===")
     for k, v in ic_summary.items():
-        print(f"  {k:18s}: RankIC={v['mean_ic']:+.4f} | ICIR={v['icir']:+.3f} | PosIC={v['pos_ic_pct']:.1f}%")
+        print(f"  {k:28s}: RankIC={v['mean_ic']:+.4f} | ICIR={v['icir']:+.3f} | PosIC={v['pos_ic_pct']:.1f}%")
 
-    # Backtest all 4 strategies on Full Universe & Consumer Sub-Universe
+    v2_kw = dict(
+        top_k=DEFAULT_SHORT_K,
+        long_mode="bench",
+        max_ipo_days=YOUNG_IPO_MAX_DAYS,
+        buffer_mult=HOLD_BUFFER_MULT,
+        real_turnover=True,
+    )
     configs = [
-        ("Rule Scorecard (All)", "pred_rule", 10, False, None),
-        ("Ridge Linear (All)", "pred_ridge", 10, False, None),
-        ("LightGBM (All)", "pred_lgb", 10, False, None),
-        ("LightGBM + SqueezeGuard (All)", "pred_lgb", 10, True, None),
-        ("LightGBM + SqueezeGuard (Consumer)", "pred_lgb", 5, True, lambda d: d["is_consumer"] == 1),
+        ("Rule Scorecard (2800.HK Hedge)", "pred_rule", False, None, {**v2_kw, "borrow_fee_annual": 0.08}),
+        ("V2 Tabular + 2800.HK Hedge (8% Fee)", "pred_tab_v2", False, None, {**v2_kw, "borrow_fee_annual": 0.08}),
+        ("V2 Tabular + 2800.HK (12% Stress)", "pred_tab_v2", False, None, {**v2_kw, "borrow_fee_annual": 0.12}),
+        ("Legacy: IPO Top-K L/S (No 2800.HK)", "pred_tab_v2", False, None, {"top_k": 10, "long_mode": "ipo_topk", "real_turnover": True}),
     ]
 
     summary_rows = []
     bt_tables = {}
-    print("\n=== Realistic 20D Rebalance Backtest (Net of 0.50% RT Cost + 8% Annual Borrow Fee) ===")
-    for label, col, k, sq, flt in configs:
-        bt = run_rebalance_backtest(df, col, top_k=k, use_squeeze_guard=sq, sub_filter=flt)
+    print("\n=== Realistic V2 20D Rebalance Backtest (2800.HK Hedge + Real Turnover + Borrow Fee) ===")
+    for label, col, sq, flt, kw in configs:
+        bt = run_rebalance_backtest(df, col, use_squeeze_guard=sq, sub_filter=flt, **kw)
         bt_tables[label] = bt
         s_ls = perf_stats(bt["ls_net"])
         s_ls_g = perf_stats(bt["ls_gross"])
@@ -416,14 +564,13 @@ def main():
         }
         summary_rows.append(row)
         print(
-            f"  {label:35s} | L/S Net: Ann={s_ls['ann_ret_pct']:+5.1f}% Sh={s_ls['sharpe']:+4.2f} DD={s_ls['max_dd_pct']:+5.1f}% Win={s_ls['win_rate_pct']:4.1f}% "
-            f"| LongNet={s_long['ann_ret_pct']:+5.1f}% ShortNet={s_short['ann_ret_pct']:+5.1f}% | Bench={s_bench['ann_ret_pct']:+5.1f}% | SqHit={sq_hit}%"
+            f"  {label:38s} | L/S Net: Ann={s_ls['ann_ret_pct']:+5.1f}% Sh={s_ls['sharpe']:+4.2f} DD={s_ls['max_dd_pct']:+5.1f}% Win={s_ls['win_rate_pct']:4.1f}% "
+            f"| LongNet={s_long['ann_ret_pct']:+5.1f}% ShortNet={s_short['ann_ret_pct']:+5.1f}% | SqHit={sq_hit}%"
         )
 
-    # Year-by-year breakdown for LightGBM (All) and LightGBM + SqueezeGuard (All)
-    best_bt = bt_tables["LightGBM (All)"]
+    best_bt = bt_tables["V2 Tabular + 2800.HK Hedge (8% Fee)"]
     yearly = {}
-    print("\n=== Year-by-Year OOS Breakdown: LightGBM (All) ===")
+    print("\n=== Year-by-Year OOS Breakdown: V2 Tabular + 2800.HK Hedge (8% Fee) ===")
     for yr, g in best_bt.groupby("year"):
         y_ls = (1 + g["ls_net"]).prod() - 1
         y_l = (1 + g["long_net"]).prod() - 1
@@ -435,15 +582,19 @@ def main():
             "short_net_pct": round(float(y_s * 100), 1),
             "bench_pct": round(float(y_b * 100), 1),
         }
-        print(f"  {yr}: L/S Net={y_ls*100:+6.1f}% | Long Net={y_l*100:+6.1f}% | Short Net={y_s*100:+6.1f}% | 2800.HK Bench={y_b*100:+6.1f}%")
+        print(f"  {yr}: L/S Net={y_ls*100:+6.1f}% | Long(2800)={y_l*100:+6.1f}% | ShortNet={y_s*100:+6.1f}% | 2800.HK Bench={y_b*100:+6.1f}%")
+
+    phase20_8 = eval_20_phases(df, "pred_tab_v2", **{**v2_kw, "borrow_fee_annual": 0.08})
+    phase20_12 = eval_20_phases(df, "pred_tab_v2", **{**v2_kw, "borrow_fee_annual": 0.12})
+    print(f"\n=== 20-Phase Stability (V2 Tabular): 8% Fee -> Ann={phase20_8.get('ann_ret_pct')}% Sh={phase20_8.get('sharpe')} (21-25: Ann={phase20_8.get('ann_2021_2025_pct')}% Sh={phase20_8.get('sharpe_2021_2025')}) ===")
 
     print("\n=== Top 12 LightGBM Feature Importances ===")
     print(imp_df[["mean_imp"]].head(12).to_string())
 
-    # Generate live signals strictly aligned on latest_dt (exclude suspended/stale quotes from Top-15 ranks)
+    # Generate live signals strictly aligned on latest_dt (export Top-30 young short candidates for IB SLB filtering)
     live, latest_dt = generate_live_signals(df)
     live_liq = live[(live["turnover_20d_hkd"] >= MIN_TURNOVER_HKD) & (live["is_stale_quote"] == 0)].copy()
-    live_short_cand = live_liq[live_liq["is_shortable"] == 1].sort_values("live_score_lgb")
+    live_short_cand = select_live_short_candidates(live_liq, "live_score_lgb", n=LIVE_SHORT_EXPORT_N)
     live_long_cand = live_liq.sort_values("live_score_lgb", ascending=False)
     live_food = live[live["is_food18"] == 1].sort_values("live_score_lgb")
 
@@ -451,21 +602,25 @@ def main():
     cols_show = ["symbol", "name", "close", "is_shortable", "days_to_unlock_6m", "live_score_lgb", "live_prob_squeeze", "ma_bear_align"]
     print(live_food[cols_show].to_string(index=False))
 
-    # Save structured results
-    bt_tables["LightGBM (All)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_all.csv"), index=False)
-    bt_tables["LightGBM + SqueezeGuard (All)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_all.csv"), index=False)
-    bt_tables["LightGBM + SqueezeGuard (Consumer)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_consumer.csv"), index=False)
+    # Save structured results (keep CSV filenames compatible with cb-quant)
+    bt_tables["V2 Tabular + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_all.csv"), index=False)
+    bt_tables["V2 Tabular + 2800.HK (12% Stress)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_all.csv"), index=False)
+    bt_tables["Legacy: IPO Top-K L/S (No 2800.HK)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_consumer.csv"), index=False)
     imp_df.to_csv(os.path.join(OUT_DIR, "feature_importance.csv"))
     live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18.csv"), index=False)
     live_long_cand.head(15).to_csv(os.path.join(OUT_DIR, "live_top15_long.csv"), index=False)
-    live_short_cand.head(15).to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
+    live_short_cand.to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
 
     with open(os.path.join(OUT_DIR, "summary.json"), "w") as f:
         json.dump({
+            "strategy_version": "v2_2800_hedge",
             "latest_date": str(latest_dt.date()),
+            "live_latest_date": str(latest_dt.date()),
             "ic_summary": ic_summary,
             "strategies": summary_rows,
             "yearly_best": yearly,
+            "phase20_v2_8pct": phase20_8,
+            "phase20_v2_12pct": phase20_12,
             "top_features": {k: round(float(v), 2) for k, v in imp_df["mean_imp"].head(15).items()},
         }, f, ensure_ascii=False, indent=2, default=float)
     print("\nAll outputs saved to:", OUT_DIR)

@@ -35,6 +35,7 @@ spec.loader.exec_module(bt04)
 
 OUT_DIR = os.path.join(BASE_DIR, "output")
 MODEL_CKPT_PATH = os.path.join(OUT_DIR, "tf_live_models.pt")
+TARGET_VERSION = "v2_shortable_clip"
 FEATURES = bt04.FEATURES
 SEQ_LEN = 20
 
@@ -51,6 +52,7 @@ def _save_live_models(models, seeds, trained_as_of, path=None):
     path = path or MODEL_CKPT_PATH
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = {
+        "target_version": TARGET_VERSION,
         "features": list(FEATURES),
         "seq_len": SEQ_LEN,
         "trained_as_of": str(trained_as_of),
@@ -78,6 +80,8 @@ def _load_live_models(device, infer_date=None, path=None):
         return None
     if not isinstance(ckpt, dict):
         return None
+    if ckpt.get("target_version") != TARGET_VERSION:
+        return None
     if ckpt.get("features") != list(FEATURES) or ckpt.get("seq_len") != SEQ_LEN:
         return None
     trained_as_of = ckpt.get("trained_as_of")
@@ -104,17 +108,8 @@ def _load_live_models(device, infer_date=None, path=None):
 
 
 def _prepare_live_columns(df):
-    """Ensure causal `liquid` and `target_rank` columns exist (matching 04_train_and_backtest.py)."""
-    df = df.sort_values(["date", "symbol"]).reset_index(drop=True)
-    if "liquid" not in df.columns:
-        df["liquid"] = (
-            (df["turnover_20d_hkd"].fillna(0) >= bt04.MIN_TURNOVER_HKD)
-            & (df["days_since_ipo"] >= 20)
-            & (df["is_traded"].fillna(1.0) >= 0.5)
-        )
-    if "target_rank" not in df.columns:
-        df["target_rank"] = df.groupby("date")["fwd_excess_20d"].transform(bt04.cs_rank_pct)
-    return df
+    """Ensure causal `liquid` and V1/V2 target columns exist (matching 04_train_and_backtest.py)."""
+    return bt04.add_causal_targets(df)
 
 
 def _write_live_ensemble_outputs(
@@ -136,9 +131,9 @@ def _write_live_ensemble_outputs(
     live_liq.sort_values("live_ens_rank", ascending=False).head(15).to_csv(
         os.path.join(OUT_DIR, "live_top15_long_ensemble.csv"), index=False
     )
-    live_liq[live_liq["is_shortable"] == 1].sort_values("live_ens_rank").head(15).to_csv(
-        os.path.join(OUT_DIR, "live_top15_short_ensemble.csv"), index=False
-    )
+    bt04.select_live_short_candidates(
+        live_liq, "live_ens_rank", n=bt04.LIVE_SHORT_EXPORT_N, max_ipo_days=bt04.YOUNG_IPO_MAX_DAYS
+    ).to_csv(os.path.join(OUT_DIR, "live_top15_short_ensemble.csv"), index=False)
 
     # Keep LightGBM-only CSVs synchronized on the exact same latest_dt
     live_lgb_df[live_lgb_df["is_food18"] == 1].sort_values("live_score_lgb").to_csv(
@@ -151,9 +146,9 @@ def _write_live_ensemble_outputs(
     live_lgb_liq.sort_values("live_score_lgb", ascending=False).head(15).to_csv(
         os.path.join(OUT_DIR, "live_top15_long.csv"), index=False
     )
-    live_lgb_liq[live_lgb_liq["is_shortable"] == 1].sort_values("live_score_lgb").head(15).to_csv(
-        os.path.join(OUT_DIR, "live_top15_short.csv"), index=False
-    )
+    bt04.select_live_short_candidates(
+        live_lgb_liq, "live_score_lgb", n=bt04.LIVE_SHORT_EXPORT_N, max_ipo_days=bt04.YOUNG_IPO_MAX_DAYS
+    ).to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
 
     if update_summary_only:
         lgb_sum_path = os.path.join(OUT_DIR, "summary.json")
@@ -424,16 +419,16 @@ def main():
             val_end = latest_dt - pd.Timedelta(days=45)
             val_start = val_end - pd.Timedelta(days=135)
             train_end = val_start - pd.Timedelta(days=45)
-            tr_live_mask = (df["date"] <= train_end) & df["liquid"] & has_seq & df["target_rank"].notna()
-            va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & has_seq & df["target_rank"].notna()
+            tr_live_mask = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+            va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
             tr_idx, va_idx = np.where(tr_live_mask)[0], np.where(va_live_mask)[0]
             live_models = []
             live_tf_preds = []
             seeds = [42, 1024]
             for s in seeds:
                 m_live, _ = train_one_fold(
-                    seq_tensor[tr_idx], df["target_rank"].values[tr_idx].astype(np.float32), df["date"].values[tr_idx],
-                    seq_tensor[va_idx], df["target_rank"].values[va_idx].astype(np.float32), df["date"].values[va_idx],
+                    seq_tensor[tr_idx], (df["target_clip"].values[tr_idx] * 3.0).astype(np.float32), df["date"].values[tr_idx],
+                    seq_tensor[va_idx], (df["target_clip"].values[va_idx] * 3.0).astype(np.float32), df["date"].values[va_idx],
                     device=device, seed=s + int(latest_dt.year), epochs=16,
                 )
                 live_models.append(m_live)
@@ -445,7 +440,7 @@ def main():
         live_lgb_df, _ = bt04.generate_live_signals(df)
         tf_map = dict(zip(df.loc[recent_idx, "symbol"], np.mean(live_tf_preds, axis=0)))
         live_lgb_df["live_score_tf"] = live_lgb_df["symbol"].map(tf_map)
-        live_lgb_df["live_ens_rank"] = 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
+        live_lgb_df["live_ens_rank"] = (2.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + (1.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
 
         live_food = _write_live_ensemble_outputs(
             live_lgb_df,
@@ -477,14 +472,14 @@ def main():
         test_start = pd.Timestamp(f"{yr}-01-01")
         test_end = pd.Timestamp(f"{yr}-12-31")
 
-        tr_mask = (df["date"] <= train_end) & df["liquid"] & has_seq & df["target_rank"].notna()
-        va_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & has_seq & df["target_rank"].notna()
+        tr_mask = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+        va_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
         te_mask = (df["date"] >= test_start) & (df["date"] <= test_end) & df["liquid"] & has_seq
 
         tr_idx = np.where(tr_mask)[0]
         va_idx = np.where(va_mask)[0]
         te_idx = np.where(te_mask)[0]
-        if len(tr_idx) < 500 or len(te_idx) == 0:
+        if len(tr_idx) < 300 or len(te_idx) == 0:
             continue
 
         # Multi-seed ensemble (2 seeds per fold) to reduce Transformer initialization variance
@@ -492,8 +487,8 @@ def main():
         val_ics = []
         for s in [42, 1024]:
             model, v_ic = train_one_fold(
-                seq_tensor[tr_idx], df["target_rank"].values[tr_idx].astype(np.float32), df["date"].values[tr_idx],
-                seq_tensor[va_idx], df["target_rank"].values[va_idx].astype(np.float32), df["date"].values[va_idx],
+                seq_tensor[tr_idx], (df["target_clip"].values[tr_idx] * 3.0).astype(np.float32), df["date"].values[tr_idx],
+                seq_tensor[va_idx], (df["target_clip"].values[va_idx] * 3.0).astype(np.float32), df["date"].values[va_idx],
                 device=device, seed=s + yr, epochs=18,
             )
             fold_preds.append(predict_batched(model, seq_tensor[te_idx], device))
@@ -507,30 +502,30 @@ def main():
             lambda g: spearmanr(g["pred_tf"], g["fwd_excess_20d"])[0] if len(g) >= 10 else np.nan
         ).mean()
         ic_lgb = eval_te.groupby("date").apply(
-            lambda g: spearmanr(g["pred_lgb"], g["fwd_excess_20d"])[0] if len(g) >= 10 else np.nan
+            lambda g: spearmanr(g["pred_tab_v2"], g["fwd_excess_20d"])[0] if len(g) >= 10 else np.nan
         ).mean()
-        print(f"  OOS {yr}: val_IC={np.mean(val_ics):+.4f} | Test RankIC: Transformer={ic_tf:+.4f}, LightGBM={ic_lgb:+.4f}")
+        print(f"  OOS {yr}: val_IC={np.mean(val_ics):+.4f} | Test RankIC: Transformer={ic_tf:+.4f}, TabularV2={ic_lgb:+.4f}")
 
-    # Cross-sectional rank-blended Ensemble: 50% LightGBM + 50% Transformer
-    df["rank_lgb"] = df.groupby("date")["pred_lgb"].transform(bt04.cs_rank_pct)
+    # Tri-Model Champion Ensemble: 2/3 Tabular V2 (Ridge+LGB) + 1/3 Temporal Transformer (20D)
+    df["rank_tab"] = df.groupby("date")["pred_tab_v2"].transform(bt04.cs_rank_pct)
     df["rank_tf"] = df.groupby("date")["pred_tf"].transform(bt04.cs_rank_pct)
-    df["pred_ens_50_50"] = 0.5 * df["rank_lgb"] + 0.5 * df["rank_tf"]
-    df["pred_ens_60_40"] = 0.6 * df["rank_lgb"] + 0.4 * df["rank_tf"]
+    df["pred_ens_v2"] = (2.0 / 3.0) * df["rank_tab"] + (1.0 / 3.0) * df["rank_tf"]
+    df["pred_ens_50_50"] = 0.5 * df["rank_tab"] + 0.5 * df["rank_tf"]
 
     print("\n[3/3] Head-to-Head Evaluation (2021-2026 OOS)...")
     oos = df[(df["date"] >= "2021-01-01") & df["liquid"] & df["fwd_excess_20d"].notna() & df["pred_tf"].notna()]
     corr_lgb_tf = oos.groupby("date").apply(
-        lambda g: spearmanr(g["pred_lgb"], g["pred_tf"])[0] if len(g) >= 10 else np.nan
+        lambda g: spearmanr(g["pred_tab_v2"], g["pred_tf"])[0] if len(g) >= 10 else np.nan
     ).mean()
-    print(f"  Avg Daily Rank Correlation (LightGBM vs Transformer): {corr_lgb_tf:+.3f}")
+    print(f"  Avg Daily Rank Correlation (TabularV2 vs Transformer): {corr_lgb_tf:+.3f}")
 
     ic_table = {}
     for col, name in [
-        ("pred_ridge", "Ridge Linear"),
-        ("pred_lgb", "Shallow LightGBM"),
-        ("pred_tf", "Temporal Transformer (20D)"),
-        ("pred_ens_50_50", "Ensemble (50% LGB + 50% TF)"),
-        ("pred_ens_60_40", "Ensemble (60% LGB + 40% TF)"),
+        ("pred_ridge", "Ridge (Shortable Clipped)"),
+        ("pred_lgb", "Shallow LightGBM (Shortable)"),
+        ("pred_tab_v2", "V2 Tabular Dual-Target"),
+        ("pred_tf", "Temporal Transformer V2 (20D)"),
+        ("pred_ens_v2", "V2 Tri-Model (2/3 Tab + 1/3 TF)"),
     ]:
         dic = oos.groupby("date").apply(
             lambda g: spearmanr(g[col], g["fwd_excess_20d"])[0] if g[col].notna().sum() >= 10 else np.nan
@@ -540,22 +535,31 @@ def main():
             "icir": round(float(dic.mean() / (dic.std() + 1e-8)), 3),
             "pos_ic_pct": round(float((dic > 0).mean() * 100), 1),
         }
-        print(f"  {name:30s}: RankIC={dic.mean():+.4f} | ICIR={dic.mean()/(dic.std()+1e-8):+.3f} | PosIC={(dic>0).mean()*100:4.1f}%")
+        print(f"  {name:32s}: RankIC={dic.mean():+.4f} | ICIR={dic.mean()/(dic.std()+1e-8):+.3f} | PosIC={(dic>0).mean()*100:4.1f}%")
 
+    aligned_filter = lambda d: d["has_seq"]
+    v2_kw = dict(
+        top_k=bt04.DEFAULT_SHORT_K,
+        long_mode="bench",
+        max_ipo_days=bt04.YOUNG_IPO_MAX_DAYS,
+        buffer_mult=bt04.HOLD_BUFFER_MULT,
+        real_turnover=True,
+        sub_filter=aligned_filter,
+    )
     bt_configs = [
-        ("Shallow LightGBM", "pred_lgb", 10, False),
-        ("Temporal Transformer (20D)", "pred_tf", 10, False),
-        ("Ensemble (50% LGB + 50% TF)", "pred_ens_50_50", 10, False),
-        ("Ensemble + SqueezeGuard (15%)", "pred_ens_50_50", 10, True),
-        ("Transformer + SqueezeGuard", "pred_tf", 10, True),
+        ("V2 Tri-Model + 2800.HK Hedge (8% Fee)", "pred_ens_v2", False, {**v2_kw, "borrow_fee_annual": 0.08}),
+        ("V2 Tri-Model + 2800.HK (12% Stress)", "pred_ens_v2", False, {**v2_kw, "borrow_fee_annual": 0.12}),
+        ("V2 Tri-Model + SqueezeGuard (8% Fee)", "pred_ens_v2", True, {**v2_kw, "borrow_fee_annual": 0.08}),
+        ("V2 Temporal Transformer (20D) + 2800.HK", "pred_tf", False, {**v2_kw, "borrow_fee_annual": 0.08}),
+        ("V2 Tabular (Ridge+LGB) + 2800.HK", "pred_tab_v2", False, {**v2_kw, "borrow_fee_annual": 0.08}),
+        ("Legacy: Tri-Model IPO L/S (No 2800.HK)", "pred_ens_v2", False, {"top_k": 10, "long_mode": "ipo_topk", "real_turnover": True, "sub_filter": aligned_filter}),
     ]
 
     bt_results = []
     bt_map = {}
-    print("\n=== Realistic 20D Rebalance Backtest (Aligned has_seq Universe, Net of 0.50% RT + 8% Borrow Fee) ===")
-    aligned_filter = lambda d: d["has_seq"]
-    for label, col, k, sq in bt_configs:
-        bt = bt04.run_rebalance_backtest(df, col, top_k=k, use_squeeze_guard=sq, sub_filter=aligned_filter)
+    print("\n=== Realistic V2 20D Rebalance Backtest (Aligned has_seq, 2800.HK Hedge + Real Turnover) ===")
+    for label, col, sq, kw in bt_configs:
+        bt = bt04.run_rebalance_backtest(df, col, use_squeeze_guard=sq, **kw)
         bt_map[label] = bt
         s_ls = bt04.perf_stats(bt["ls_net"])
         s_l = bt04.perf_stats(bt["long_net"])
@@ -569,33 +573,42 @@ def main():
             "sq_hit_pct": sq_hit,
         })
         print(
-            f"  {label:30s} | L/S Net: Ann={s_ls['ann_ret_pct']:+5.1f}% Sh={s_ls['sharpe']:+4.2f} DD={s_ls['max_dd_pct']:+5.1f}% Win={s_ls['win_rate_pct']:4.1f}% "
+            f"  {label:40s} | L/S Net: Ann={s_ls['ann_ret_pct']:+5.1f}% Sh={s_ls['sharpe']:+4.2f} DD={s_ls['max_dd_pct']:+5.1f}% Win={s_ls['win_rate_pct']:4.1f}% "
             f"| Long={s_l['ann_ret_pct']:+5.1f}% Short={s_s['ann_ret_pct']:+5.1f}% | SqHit={sq_hit}%"
         )
 
-    # Year-by-year breakdown for Transformer & Ensemble
+    # Year-by-year breakdown for V2 Champion
     yearly_cmp = {}
-    print("\n=== Year-by-Year L/S Net Return: LightGBM vs Transformer vs Ensemble ===")
+    print("\n=== Year-by-Year L/S Net Return: TabularV2 vs TransformerV2 vs Tri-Model V2 ===")
     for yr in test_years:
-        r_lgb = ((1 + bt_map["Shallow LightGBM"].query("year == @yr")["ls_net"]).prod() - 1) * 100
-        r_tf = ((1 + bt_map["Temporal Transformer (20D)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
-        r_ens = ((1 + bt_map["Ensemble (50% LGB + 50% TF)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
-        r_ens_sq = ((1 + bt_map["Ensemble + SqueezeGuard (15%)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
+        r_lgb = ((1 + bt_map["V2 Tabular (Ridge+LGB) + 2800.HK"].query("year == @yr")["ls_net"]).prod() - 1) * 100
+        r_tf = ((1 + bt_map["V2 Temporal Transformer (20D) + 2800.HK"].query("year == @yr")["ls_net"]).prod() - 1) * 100
+        r_ens = ((1 + bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
+        r_ens_sq = ((1 + bt_map["V2 Tri-Model + 2800.HK (12% Stress)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
         yearly_cmp[yr] = {
             "lgb": round(float(r_lgb), 1),
             "tf": round(float(r_tf), 1),
             "ens": round(float(r_ens), 1),
             "ens_sq": round(float(r_ens_sq), 1),
         }
-        print(f"  {yr}: LGB={r_lgb:+6.1f}% | TF={r_tf:+6.1f}% | Ens(50/50)={r_ens:+6.1f}% | Ens+SqGuard={r_ens_sq:+6.1f}%")
+        print(f"  {yr}: TabV2={r_lgb:+6.1f}% | TF_V2={r_tf:+6.1f}% | TriModel_8%={r_ens:+6.1f}% | TriModel_12%={r_ens_sq:+6.1f}%")
+
+    phase20_summary = {
+        "v2_tri_8pct": bt04.eval_20_phases(df, "pred_ens_v2", **{**v2_kw, "borrow_fee_annual": 0.08}),
+        "v2_tri_12pct": bt04.eval_20_phases(df, "pred_ens_v2", **{**v2_kw, "borrow_fee_annual": 0.12}),
+        "v2_tri_15pct": bt04.eval_20_phases(df, "pred_ens_v2", **{**v2_kw, "borrow_fee_annual": 0.15}),
+        "v2_tab_8pct": bt04.eval_20_phases(df, "pred_tab_v2", **{**v2_kw, "borrow_fee_annual": 0.08}),
+    }
+    p8 = phase20_summary["v2_tri_8pct"]
+    print(f"\n=== 20-Phase Robustness (V2 Tri-Model 8% Fee): ALL Ann={p8.get('ann_ret_pct')}% Sh={p8.get('sharpe')} DD={p8.get('max_dd_pct')}% | 21-25 Ann={p8.get('ann_2021_2025_pct')}% Sh={p8.get('sharpe_2021_2025')} ===")
 
     # Live Transformer + Ensemble predictions strictly aligned on latest_dt (dynamic embargo)
     latest_dt = df["date"].max()
     val_end = latest_dt - pd.Timedelta(days=45)
     val_start = val_end - pd.Timedelta(days=135)
     train_end = val_start - pd.Timedelta(days=45)
-    tr_live_mask = (df["date"] <= train_end) & df["liquid"] & has_seq & df["target_rank"].notna()
-    va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & has_seq & df["target_rank"].notna()
+    tr_live_mask = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+    va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
     tr_idx, va_idx = np.where(tr_live_mask)[0], np.where(va_live_mask)[0]
 
     recent_mask = (df["date"] == latest_dt) & has_seq
@@ -606,8 +619,8 @@ def main():
     live_seeds = [42, 1024]
     for s in live_seeds:
         m_live, _ = train_one_fold(
-            seq_tensor[tr_idx], df["target_rank"].values[tr_idx].astype(np.float32), df["date"].values[tr_idx],
-            seq_tensor[va_idx], df["target_rank"].values[va_idx].astype(np.float32), df["date"].values[va_idx],
+            seq_tensor[tr_idx], (df["target_clip"].values[tr_idx] * 3.0).astype(np.float32), df["date"].values[tr_idx],
+            seq_tensor[va_idx], (df["target_clip"].values[va_idx] * 3.0).astype(np.float32), df["date"].values[va_idx],
             device=device, seed=s + int(latest_dt.year), epochs=16,
         )
         live_models.append(m_live)
@@ -615,15 +628,15 @@ def main():
 
     _save_live_models(live_models, live_seeds, str(latest_dt.date()))
 
-    # Merge with live LightGBM predictions (same single trading date latest_dt)
+    # Merge with live Tabular V2 predictions (same single trading date latest_dt)
     live_lgb_df, _ = bt04.generate_live_signals(df)
     tf_map = dict(zip(df.loc[recent_idx, "symbol"], np.mean(live_tf_preds, axis=0)))
     live_lgb_df["live_score_tf"] = live_lgb_df["symbol"].map(tf_map)
-    live_lgb_df["live_ens_rank"] = 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + 0.5 * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
+    live_lgb_df["live_ens_rank"] = (2.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + (1.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
 
-    bt_map["Temporal Transformer (20D)"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
-    bt_map["Ensemble (50% LGB + 50% TF)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
-    bt_map["Ensemble + SqueezeGuard (15%)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
+    bt_map["V2 Temporal Transformer (20D) + 2800.HK"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
+    bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
+    bt_map["V2 Tri-Model + 2800.HK (12% Stress)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
     live_food = _write_live_ensemble_outputs(
         live_lgb_df,
         latest_dt,
@@ -635,6 +648,7 @@ def main():
     print(live_food[["symbol", "name", "close", "is_shortable", "live_score_lgb", "live_score_tf", "live_ens_rank", "live_prob_squeeze"]].to_string(index=False))
 
     _atomic_json_dump(os.path.join(OUT_DIR, "transformer_summary.json"), {
+        "strategy_version": "v2_2800_hedge",
         "device": str(device),
         "latest_date": str(latest_dt.date()),
         "live_latest_date": str(latest_dt.date()),
@@ -644,6 +658,7 @@ def main():
         "ic_table": ic_table,
         "bt_results": bt_results,
         "yearly_cmp": yearly_cmp,
+        "phase20_summary": phase20_summary,
     })
     lgb_sum_path = os.path.join(OUT_DIR, "summary.json")
     if os.path.isfile(lgb_sum_path):

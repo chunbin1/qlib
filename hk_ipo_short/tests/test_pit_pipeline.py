@@ -169,12 +169,54 @@ def test_transformer_checkpoint_roundtrip_and_feature_guard() -> None:
 
         # Feature mismatch must cleanly return None
         bad_path = os.path.join(td, "bad.pt")
-        torch.save({"features": ["wrong_feat"], "seq_len": m05.SEQ_LEN, "state_dicts": [{}]}, bad_path)
+        torch.save({"target_version": m05.TARGET_VERSION, "features": ["wrong_feat"], "seq_len": m05.SEQ_LEN, "state_dicts": [{}]}, bad_path)
         assert m05._load_live_models(device, path=bad_path) is None
+
+        # Legacy V1 checkpoint without target_version must cleanly return None
+        v1_path = os.path.join(td, "v1.pt")
+        torch.save({"features": list(m05.FEATURES), "seq_len": m05.SEQ_LEN, "state_dicts": [model.state_dict()]}, v1_path)
+        assert m05._load_live_models(device, path=v1_path) is None
 
         # Temporal leakage guard: model trained on 2026-12-11 must be rejected when infer_date=2026-12-01
         assert m05._load_live_models(device, infer_date="2026-12-01", path=ckpt_path) is None
         assert m05._load_live_models(device, infer_date="2026-12-11", path=ckpt_path) is not None
+
+
+def test_v2_index_hedged_backtest_with_buffer_and_real_turnover() -> None:
+    dates = pd.bdate_range("2021-01-04", periods=45)
+    rows = []
+    for sym_idx in range(16):
+        sym = f"HK{sym_idx + 1:05d}"
+        for dt in dates:
+            rows.append({
+                "date": dt,
+                "symbol": sym,
+                "liquid": True,
+                "is_shortable": 1 if sym_idx < 10 else 0,
+                "days_since_ipo": 120 if sym_idx < 8 else 1200,
+                "score": float(sym_idx),
+                "fwd_ret_20d": 0.01 * (sym_idx - 4),
+                "bench_fwd_20d": 0.02,
+                "fwd_max_squeeze_20d": 0.05,
+                "early_exit_20d": 0,
+            })
+    df = pd.DataFrame(rows)
+    bt = m04.run_rebalance_backtest(
+        df,
+        "score",
+        top_k=4,
+        long_mode="bench",
+        max_ipo_days=900,
+        buffer_mult=1.5,
+        real_turnover=True,
+    )
+    assert len(bt) == 3
+    # Period 0 has 100% turnover; periods 1 & 2 keep identical holdings -> 0% turnover
+    assert bt.iloc[0]["short_turnover"] == 1.0
+    assert bt.iloc[1]["short_turnover"] == 0.0
+    # Long leg uses bench_fwd_20d=0.02 (0.0005 entry fee on period 0 only)
+    assert abs(bt.iloc[0]["long_net"] - 0.0195) < 1e-6
+    assert abs(bt.iloc[1]["long_net"] - 0.02) < 1e-6
 
 
 def test_infer_only_end_to_end_flow() -> None:
@@ -242,5 +284,6 @@ if __name__ == "__main__":
     test_pit_shortable_sfc_and_suspended_early_exit()
     test_rebalance_backtest_does_not_drop_suspended_stocks_before_selection()
     test_transformer_checkpoint_roundtrip_and_feature_guard()
+    test_v2_index_hedged_backtest_with_buffer_and_real_turnover()
     test_infer_only_end_to_end_flow()
-    print("ALL 5 PIT & INFER-ONLY TESTS PASSED!")
+    print("ALL 6 PIT & V2 TESTS PASSED!")
