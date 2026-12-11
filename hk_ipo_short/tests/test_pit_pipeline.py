@@ -218,6 +218,21 @@ def test_v2_index_hedged_backtest_with_buffer_and_real_turnover() -> None:
     assert abs(bt.iloc[0]["long_net"] - 0.0195) < 1e-6
     assert abs(bt.iloc[1]["long_net"] - 0.02) < 1e-6
 
+    # Verify select_live_short_candidates matches backtest young-pool vs fallback rule
+    live_rows = []
+    for i in range(20):
+        live_rows.append({"symbol": f"Y{i:02d}", "is_shortable": 1, "days_since_ipo": 200, "score": float(i)})
+    for i in range(5):
+        live_rows.append({"symbol": f"O{i:02d}", "is_shortable": 1, "days_since_ipo": 1200, "score": float(i) - 10.0})
+    live_df = pd.DataFrame(live_rows)
+    # With 20 young (>=15), must NOT include old stocks even though old scores are lower
+    sel_young = m04.select_live_short_candidates(live_df, "score", n=30, max_ipo_days=900, min_young_pool=15)
+    assert len(sel_young) == 20
+    assert all(s.startswith("Y") for s in sel_young["symbol"])
+    # With only 10 young (<15), must fall back to full shortable pool sorted by score
+    sel_fb = m04.select_live_short_candidates(live_df.iloc[10:], "score", n=30, max_ipo_days=900, min_young_pool=15)
+    assert sel_fb.iloc[0]["symbol"].startswith("O")
+
 
 def test_infer_only_end_to_end_flow() -> None:
     import sys

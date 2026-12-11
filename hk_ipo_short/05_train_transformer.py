@@ -125,6 +125,7 @@ def _write_live_ensemble_outputs(
 
     live_liq = live_lgb_df[
         (live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD)
+        & (live_lgb_df["days_since_ipo"] >= 20)
         & (live_lgb_df["is_stale_quote"] == 0)
         & live_lgb_df["live_ens_rank"].notna()
     ]
@@ -141,6 +142,7 @@ def _write_live_ensemble_outputs(
     )
     live_lgb_liq = live_lgb_df[
         (live_lgb_df["turnover_20d_hkd"] >= bt04.MIN_TURNOVER_HKD)
+        & (live_lgb_df["days_since_ipo"] >= 20)
         & (live_lgb_df["is_stale_quote"] == 0)
     ]
     live_lgb_liq.sort_values("live_score_lgb", ascending=False).head(15).to_csv(
@@ -584,14 +586,14 @@ def main():
         r_lgb = ((1 + bt_map["V2 Tabular (Ridge+LGB) + 2800.HK"].query("year == @yr")["ls_net"]).prod() - 1) * 100
         r_tf = ((1 + bt_map["V2 Temporal Transformer (20D) + 2800.HK"].query("year == @yr")["ls_net"]).prod() - 1) * 100
         r_ens = ((1 + bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
-        r_ens_sq = ((1 + bt_map["V2 Tri-Model + 2800.HK (12% Stress)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
+        r_ens_sq = ((1 + bt_map["V2 Tri-Model + SqueezeGuard (8% Fee)"].query("year == @yr")["ls_net"]).prod() - 1) * 100
         yearly_cmp[yr] = {
             "lgb": round(float(r_lgb), 1),
             "tf": round(float(r_tf), 1),
             "ens": round(float(r_ens), 1),
             "ens_sq": round(float(r_ens_sq), 1),
         }
-        print(f"  {yr}: TabV2={r_lgb:+6.1f}% | TF_V2={r_tf:+6.1f}% | TriModel_8%={r_ens:+6.1f}% | TriModel_12%={r_ens_sq:+6.1f}%")
+        print(f"  {yr}: TabV2={r_lgb:+6.1f}% | TF_V2={r_tf:+6.1f}% | TriModel_8%={r_ens:+6.1f}% | TriModel_SqGuard={r_ens_sq:+6.1f}%")
 
     phase20_summary = {
         "v2_tri_8pct": bt04.eval_20_phases(df, "pred_ens_v2", **{**v2_kw, "borrow_fee_annual": 0.08}),
@@ -636,7 +638,7 @@ def main():
 
     bt_map["V2 Temporal Transformer (20D) + 2800.HK"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
     bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
-    bt_map["V2 Tri-Model + 2800.HK (12% Stress)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
+    bt_map["V2 Tri-Model + SqueezeGuard (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
     live_food = _write_live_ensemble_outputs(
         live_lgb_df,
         latest_dt,

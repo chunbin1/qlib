@@ -240,9 +240,10 @@ def fit_predict_walk_forward(df):
         ).mean()
         print(f"  OOS {yr}: train_rows={len(tr_clip):,} test_rows={len(te):,} | RankIC Ridge={ic_rid:+.4f}, LGB={ic_lgb:+.4f}")
 
-    # 4-way equal cross-sectional rank blend for V2 Tabular Champion
+    # 4-way equal cross-sectional rank blend for V2 Tabular Champion (NaN-safe if an early fold skipped Sharpe)
     rk = lambda c: df.groupby("date")[c].transform(cs_rank_pct)
-    df["pred_tab_v2"] = 0.25 * rk("pred_lgb") + 0.25 * rk("pred_ridge") + 0.25 * rk("pred_lgb_shrp") + 0.25 * rk("pred_ridge_shrp")
+    comp_df = pd.concat([rk("pred_lgb"), rk("pred_ridge"), rk("pred_lgb_shrp"), rk("pred_ridge_shrp")], axis=1)
+    df["pred_tab_v2"] = comp_df.mean(axis=1)
 
     imp_df = pd.concat(feat_importances, axis=1)
     imp_df["mean_imp"] = imp_df.mean(axis=1)
@@ -441,16 +442,20 @@ def perf_stats(ret_series, periods_per_year=252.0 / HOLDING_DAYS):
     }
 
 
-def select_live_short_candidates(live_liq, score_col, n=LIVE_SHORT_EXPORT_N, max_ipo_days=YOUNG_IPO_MAX_DAYS):
-    """Select bottom-N shortable candidates prioritizing young IPOs (<=900d), appending older names if < N."""
-    sp = live_liq[live_liq["is_shortable"] == 1].sort_values(score_col)
+def select_live_short_candidates(
+    live_liq,
+    score_col,
+    n=LIVE_SHORT_EXPORT_N,
+    max_ipo_days=YOUNG_IPO_MAX_DAYS,
+    min_young_pool=DEFAULT_SHORT_K,
+):
+    """Select bottom-N shortable candidates using the exact same young-IPO & fallback rule as backtest."""
+    sp = live_liq[live_liq["is_shortable"] == 1]
     if max_ipo_days is not None and "days_since_ipo" in sp.columns:
         young = sp[sp["days_since_ipo"] <= max_ipo_days]
-        if len(young) >= n:
-            return young.head(n)
-        rest = sp[~sp["symbol"].isin(young["symbol"])]
-        return pd.concat([young, rest], ignore_index=True).head(n)
-    return sp.head(n)
+        if len(young) >= min_young_pool:
+            sp = young
+    return sp.sort_values(score_col).head(n)
 
 
 def generate_live_signals(df):
@@ -593,7 +598,11 @@ def main():
 
     # Generate live signals strictly aligned on latest_dt (export Top-30 young short candidates for IB SLB filtering)
     live, latest_dt = generate_live_signals(df)
-    live_liq = live[(live["turnover_20d_hkd"] >= MIN_TURNOVER_HKD) & (live["is_stale_quote"] == 0)].copy()
+    live_liq = live[
+        (live["turnover_20d_hkd"] >= MIN_TURNOVER_HKD)
+        & (live["days_since_ipo"] >= 20)
+        & (live["is_stale_quote"] == 0)
+    ].copy()
     live_short_cand = select_live_short_candidates(live_liq, "live_score_lgb", n=LIVE_SHORT_EXPORT_N)
     live_long_cand = live_liq.sort_values("live_score_lgb", ascending=False)
     live_food = live[live["is_food18"] == 1].sort_values("live_score_lgb")
