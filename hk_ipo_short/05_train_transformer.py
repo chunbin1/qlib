@@ -397,6 +397,19 @@ def main():
         recent_mask = (df["date"] == latest_dt) & has_seq
         recent_idx = np.where(recent_mask)[0]
 
+        ckpt_exists_newer = False
+        if os.path.isfile(MODEL_CKPT_PATH):
+            try:
+                _kw = {"map_location": "cpu"}
+                if "weights_only" in inspect.signature(torch.load).parameters:
+                    _kw["weights_only"] = True
+                _raw = torch.load(MODEL_CKPT_PATH, **_kw)
+                _tas = _raw.get("trained_as_of") if isinstance(_raw, dict) else None
+                if _tas and pd.Timestamp(latest_dt) < pd.Timestamp(_tas):
+                    ckpt_exists_newer = True
+            except Exception:
+                pass
+
         loaded = _load_live_models(device, infer_date=latest_dt)
         if loaded is not None:
             live_models, trained_as_of = loaded
@@ -404,7 +417,10 @@ def main():
             print(f"  Loaded cached Transformer weights (trained_as_of={trained_as_of}, age={age_days}d, n_models={len(live_models)})")
             live_tf_preds = [predict_batched(m, seq_tensor[recent_idx], device) for m in live_models]
         else:
-            print("  No compatible tf_live_models.pt found; bootstrapping live 2-seed fold only...")
+            if ckpt_exists_newer:
+                print("  Existing checkpoint is newer than historical --as-of; bootstrapping temporary live fold without overwriting cache...")
+            else:
+                print("  No compatible tf_live_models.pt found; bootstrapping live 2-seed fold only...")
             val_end = latest_dt - pd.Timedelta(days=45)
             val_start = val_end - pd.Timedelta(days=135)
             train_end = val_start - pd.Timedelta(days=45)
@@ -423,7 +439,8 @@ def main():
                 live_models.append(m_live)
                 live_tf_preds.append(predict_batched(m_live, seq_tensor[recent_idx], device))
             trained_as_of = str(latest_dt.date())
-            _save_live_models(live_models, seeds, trained_as_of)
+            if not ckpt_exists_newer:
+                _save_live_models(live_models, seeds, trained_as_of)
 
         live_lgb_df, _ = bt04.generate_live_signals(df)
         tf_map = dict(zip(df.loc[recent_idx, "symbol"], np.mean(live_tf_preds, axis=0)))
@@ -620,6 +637,7 @@ def main():
     _atomic_json_dump(os.path.join(OUT_DIR, "transformer_summary.json"), {
         "device": str(device),
         "latest_date": str(latest_dt.date()),
+        "live_latest_date": str(latest_dt.date()),
         "models_trained_as_of": str(latest_dt.date()),
         "elapsed_sec": round(time.time() - t0, 1),
         "corr_lgb_tf": round(float(corr_lgb_tf), 3),
@@ -632,6 +650,7 @@ def main():
         with open(lgb_sum_path, "r", encoding="utf-8") as f:
             lgb_sum = json.load(f)
         lgb_sum["latest_date"] = str(latest_dt.date())
+        lgb_sum["live_latest_date"] = str(latest_dt.date())
         _atomic_json_dump(lgb_sum_path, lgb_sum)
     print(f"\nDone in {time.time() - t0:.1f}s -> saved to {OUT_DIR}/transformer_summary.json")
 
