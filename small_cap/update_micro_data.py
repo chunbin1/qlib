@@ -818,6 +818,45 @@ def _build_sz_st_tail(
     return out
 
 
+def _extract_sz_st_events(
+    sz_path: Path,
+    tail_cal: pd.DatetimeIndex,
+    codes: list[str],
+    *,
+    after_ts: pd.Timestamp | None = None,
+) -> dict[pd.Timestamp, dict[str, bool]]:
+    """Extract dated SZ name-change ST transitions mapped onto `tail_cal` trading dates."""
+    events: dict[pd.Timestamp, dict[str, bool]] = {}
+    if not sz_path.is_file() or len(tail_cal) == 0:
+        return events
+    try:
+        sz_df = pd.read_parquet(sz_path)
+    except Exception:
+        return events
+    if sz_df.empty or "变更日期" not in sz_df.columns or "证券代码" not in sz_df.columns:
+        return events
+
+    code_set = set(codes)
+    sz_df = sz_df.copy()
+    sz_df["变更日期"] = pd.to_datetime(sz_df["变更日期"], errors="coerce")
+    sz_df = sz_df.dropna(subset=["变更日期"]).sort_values("变更日期")
+    sz_df["code"] = "SZ" + sz_df["证券代码"].astype(str).str.zfill(6)
+    sz_df = sz_df[sz_df["code"].isin(code_set)]
+
+    t0, t1 = tail_cal[0], tail_cal[-1]
+    lower_mask = (sz_df["变更日期"] > after_ts) if after_ts is not None else (sz_df["变更日期"] >= t0)
+    in_win = sz_df[lower_mask & (sz_df["变更日期"] <= t1)]
+    if in_win.empty:
+        return events
+
+    for _, r in in_win.iterrows():
+        pos = int(tail_cal.searchsorted(r["变更日期"]))
+        if pos < len(tail_cal):
+            dt = tail_cal[pos]
+            events.setdefault(dt, {})[str(r["code"])] = is_st_name(str(r.get("变更后简称") or ""))
+    return events
+
+
 def apply_incremental_panel_update(
     cache_dir: Path,
     *,
@@ -829,6 +868,8 @@ def apply_incremental_panel_update(
     stock_names: dict[str, str] | None = None,
     truncate_after_base: bool = False,
     new_yjbb_files: list[tuple[str, str, Path]] | None = None,
+    name_snapshot_date: str | None = None,
+    apply_live_names_on_latest: bool = True,
 ) -> dict[str, Any]:
     """Incrementally append/overwrite `new_dates` (> `base_date`) across all 20 panels atomically.
 
@@ -1003,26 +1044,35 @@ def apply_incremental_panel_update(
     is_st_micro_new = is_st_micro_tail.loc[new_cal]
 
     base_st_row = panels["is_st"].loc[hist_cal[-1]].astype(bool)
-    is_st_sz_new = _build_sz_st_tail(cache_dir / "st_snapshots" / "sz_change_name.parquet", new_cal, codes, base_st_row)
-    is_st_base_new = pd.DataFrame(
-        np.repeat(base_st_row.values[None, :], n_new, axis=0),
-        index=new_cal,
-        columns=codes,
-        dtype=bool,
+    sz_events_by_dt = _extract_sz_st_events(
+        cache_dir / "st_snapshots" / "sz_change_name.parquet",
+        new_cal,
+        codes,
+        after_ts=hist_cal[-1],
     )
-    is_st_new = (is_st_base_new | is_st_sz_new | is_st_micro_new).astype(bool)
+    is_st_new = pd.DataFrame(False, index=new_cal, columns=codes, dtype=bool)
+    prev_st = base_st_row.copy()
+    for dt_ts in new_cal:
+        cur_st = prev_st.copy()
+        for ev_code, ev_is_st in sz_events_by_dt.get(dt_ts, {}).items():
+            cur_st[ev_code] = ev_is_st
+        cur_st = cur_st | is_st_micro_new.loc[dt_ts]
+        is_st_new.loc[dt_ts] = cur_st
+        prev_st = cur_st
 
     # Only overlay current live exchange names (cn_stock_names.json) on the latest date new_cal[-1]
-    # so earlier appended dates do not leak future ST status.
+    # when new_cal[-1] is current (not a historical backfill), allowing both False->True and True->False (摘帽).
     names_map = stock_names or {}
-    live_st_flags = pd.Series(
-        [is_st_name(names_map[c]) if c in names_map else False for c in codes],
-        index=codes,
-        dtype=bool,
-    )
-    st_names_flagged = int(live_st_flags.sum())
-    if n_new > 0:
-        is_st_new.loc[new_cal[-1]] = is_st_new.loc[new_cal[-1]] | live_st_flags
+    st_names_flagged = 0
+    if n_new > 0 and apply_live_names_on_latest and names_map:
+        latest_str = new_cal[-1].strftime("%Y-%m-%d")
+        if name_snapshot_date is None or latest_str >= name_snapshot_date:
+            for code in codes:
+                if code in names_map:
+                    flagged = is_st_name(names_map[code])
+                    is_st_new.loc[new_cal[-1], code] = flagged
+                    if flagged:
+                        st_names_flagged += 1
     panels["is_st"] = pd.concat([panels["is_st"], is_st_new], axis=0).sort_index().astype(bool)
 
     # 3. Board-aware limit_up / limit_down (exact build_dataset.py formula on [last_hist .. new_end])
@@ -1256,16 +1306,27 @@ def extend_rolling_oos_preds(
 
     ext_date_strs = [ts.strftime("%Y-%m-%d") for ts in target_ts_list]
     model_meta_path = models_dir / "model_meta.json"
-    train_end_ts: pd.Timestamp | None = None
+    candidate_end_dates: list[pd.Timestamp] = []
     if model_meta_path.is_file():
         try:
             model_meta = json.loads(model_meta_path.read_text(encoding="utf-8"))
             if isinstance(model_meta, dict):
-                raw_train_end = model_meta.get("train_end_date") or model_meta.get("fit_end_time")
-                if raw_train_end:
-                    train_end_ts = pd.Timestamp(str(raw_train_end)).normalize()
+                for key in ("train_end_date", "fit_end_time"):
+                    val = model_meta.get(key)
+                    if val:
+                        candidate_end_dates.append(pd.Timestamp(str(val)).normalize())
+                models_info = model_meta.get("models")
+                if isinstance(models_info, dict):
+                    for m_info in models_info.values():
+                        if not isinstance(m_info, dict):
+                            continue
+                        for rkey in ("valid_range", "train_range"):
+                            rng = m_info.get(rkey)
+                            if isinstance(rng, (list, tuple)) and len(rng) > 0 and rng[-1]:
+                                candidate_end_dates.append(pd.Timestamp(str(rng[-1])).normalize())
         except Exception:
-            train_end_ts = None
+            candidate_end_dates = []
+    train_end_ts: pd.Timestamp | None = max(candidate_end_dates) if candidate_end_dates else None
 
     if train_end_ts is not None:
         overlap_dates = [ts.strftime("%Y-%m-%d") for ts in target_ts_list if ts.normalize() <= train_end_ts]
@@ -1412,6 +1473,9 @@ def update_micro_data(
 
         # Apply incremental panel update (overwriting any patched or partial-failure dates cleanly)
         sync_dates = sorted(set(official_new_dates) | {d for d in patched_dates if prev_official_date < d <= official_latest_date})
+        today_str = dt.date.today().isoformat()
+        last_names_refresh = str(meta.get("last_names_refresh") or "") or None
+        is_current_live = (target_date is None) or (target_dt >= today_str)
         panel_res = apply_incremental_panel_update(
             cdir,
             base_date=prev_official_date,
@@ -1421,6 +1485,8 @@ def update_micro_data(
             stock_names=stock_names,
             truncate_after_base=bool(patched_dates) or bool(prev_failed_codes),
             new_yjbb_files=new_yjbb,
+            name_snapshot_date=last_names_refresh,
+            apply_live_names_on_latest=is_current_live,
         )
         official_updated_stocks = int(panel_res["updated_stocks"])
         st_names_flagged = int(panel_res["st_names_flagged"])
@@ -1509,6 +1575,9 @@ def update_micro_data(
                         _merge_benchmarks(bench_path, bench_patch_rows)
 
                     patch_bars = {code: [q] for code, q in today_quotes.items()}
+                    today_str = dt.date.today().isoformat()
+                    last_names_refresh = str(meta.get("last_names_refresh") or "") or None
+                    is_current_live = (target_date is None) or (target_dt >= today_str)
                     patch_res = apply_incremental_panel_update(
                         cdir,
                         base_date=prev_official_date,
@@ -1516,6 +1585,8 @@ def update_micro_data(
                         bars_by_code=patch_bars,
                         stock_names=stock_names,
                         truncate_after_base=False,
+                        name_snapshot_date=last_names_refresh,
+                        apply_live_names_on_latest=is_current_live,
                     )
                     tencent_patched_stocks = int(patch_res["updated_stocks"])
                     st_names_flagged = max(st_names_flagged, int(patch_res["st_names_flagged"]))

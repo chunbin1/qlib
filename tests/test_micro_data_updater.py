@@ -1,6 +1,8 @@
 """Unit & integration tests for Small/Micro-Cap incremental updater, ST filter fix, OOS preds & micro_recommend."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -742,6 +744,138 @@ class TestMicroDataUpdater(unittest.TestCase):
             picked_latest = set(df_latest["code"].tolist())
             self.assertNotIn("SH600238", picked_latest)
             self.assertNotIn("SH688999", picked_latest)
+
+    def test_dated_sz_un_st_flips_true_to_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            qlib_dir, cache_dir = _make_synthetic_cache(Path(td))
+            panels_dir = cache_dir / "panels"
+
+            # Both SZ000001 and SH600000 start as ST on base_date 2026-11-30
+            st_init = pd.read_parquet(panels_dir / "is_st.parquet")
+            base_ts = pd.Timestamp("2026-11-30")
+            st_init.loc[base_ts, "SZ000001"] = True
+            st_init.loc[base_ts, "SH600000"] = True
+            st_init.to_parquet(panels_dir / "is_st.parquet")
+
+            # Dated SZ change-name event: 000001 摘帽 ("*ST平安" -> "平安银行") on 2026-12-02
+            st_snap_dir = cache_dir / "st_snapshots"
+            st_snap_dir.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(
+                [
+                    {
+                        "证券代码": "000001",
+                        "变更日期": "2026-12-02",
+                        "变更后简称": "平安银行",
+                    }
+                ]
+            ).to_parquet(st_snap_dir / "sz_change_name.parquet", index=False)
+
+            prev_rc = pd.read_parquet(panels_dir / "raw_close.parquet").loc[base_ts]
+            new_dates = ["2026-12-01", "2026-12-02", "2026-12-03"]
+            bars_by_code = {}
+            for code in prev_rc.index:
+                px = float(prev_rc[code])
+                bars_by_code[code] = [
+                    {
+                        "date": d_str,
+                        "raw_open": px,
+                        "raw_close": round(px * (1.01 + 0.005 * i), 2),
+                        "raw_high": round(px * (1.02 + 0.005 * i), 2),
+                        "raw_low": px,
+                        "vol_shares": 2_000_000.0,
+                        "turn_pct": 2.0,
+                        "amount_yuan": px * 2_000_000.0,
+                        "corp_meta": {},
+                    }
+                    for i, d_str in enumerate(new_dates)
+                ]
+
+            # Only SH600000 is in live names_map (non-ST), isolating SZ transition on 12-02 and SH un-ST on 12-03
+            umd.apply_incremental_panel_update(
+                cache_dir,
+                base_date="2026-11-30",
+                new_dates=new_dates,
+                bars_by_code=bars_by_code,
+                stock_names={"SH600000": "浦发银行"},
+            )
+            st_after = pd.read_parquet(panels_dir / "is_st.parquet")
+            d1, d2, d3 = [pd.Timestamp(d) for d in new_dates]
+
+            # SZ000001 stays True on 12-01, flips True -> False on dated 摘帽 12-02, stays False on 12-03
+            self.assertTrue(bool(st_after.loc[d1, "SZ000001"]))
+            self.assertFalse(bool(st_after.loc[d2, "SZ000001"]))
+            self.assertFalse(bool(st_after.loc[d3, "SZ000001"]))
+
+            # SH600000 stays True on 12-01 & 12-02, flips True -> False on current new_cal[-1] (12-03) via live name
+            self.assertTrue(bool(st_after.loc[d1, "SH600000"]))
+            self.assertTrue(bool(st_after.loc[d2, "SH600000"]))
+            self.assertFalse(bool(st_after.loc[d3, "SH600000"]))
+
+            # Historical backfill (new_cal[-1] < name_snapshot_date) must NOT apply live names on new_cal[-1]
+            umd.apply_incremental_panel_update(
+                cache_dir,
+                base_date="2026-11-30",
+                new_dates=new_dates,
+                bars_by_code=bars_by_code,
+                stock_names={"SH600000": "浦发银行"},
+                truncate_after_base=True,
+                name_snapshot_date="2026-12-10",
+            )
+            st_backfill = pd.read_parquet(panels_dir / "is_st.parquet")
+            self.assertTrue(bool(st_backfill.loc[d3, "SH600000"]))
+
+    def test_extend_rolling_oos_preds_reads_model_ranges_and_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-08-03", periods=40)]
+            _, cache_dir = _make_synthetic_cache(root, dates=dates)
+            panels = load_panels(cache_dir=cache_dir)
+            feat_names = sorted(build_feature_dict(panels).keys())
+
+            models_dir = root / "models_prod"
+            rolling_dir = root / "models_rolling"
+            rolling_dir.mkdir(parents=True, exist_ok=True)
+            _train_tiny_models(models_dir, feat_names)
+
+            # Overwrite model_meta.json with retrain.py-style train_range / valid_range
+            train_end_expected = dates[-2]
+            (models_dir / "model_meta.json").write_text(
+                json.dumps(
+                    {
+                        "latest_date": dates[-1],
+                        "models": {
+                            "lgb_micro_5d": {
+                                "train_range": [dates[0], dates[-10]],
+                                "valid_range": [dates[-8], dates[-3]],
+                            },
+                            "lgb_micro_10d": {
+                                "train_range": [dates[0], dates[-12]],
+                                "valid_range": [dates[-8], train_end_expected],
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            hist_cal = panels.cal[:-2]
+            pd.DataFrame(0.1, index=hist_cal, columns=panels.codes, dtype="float32").to_parquet(
+                rolling_dir / "pred_lgb_5d.parquet"
+            )
+            pd.DataFrame(-0.1, index=hist_cal, columns=panels.codes, dtype="float32").to_parquet(
+                rolling_dir / "pred_lgb_10d.parquet"
+            )
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                ext_dates = umd.extend_rolling_oos_preds(cache_dir, models_dir=models_dir, rolling_dir=rolling_dir)
+
+            self.assertEqual(ext_dates, [dates[-2], dates[-1]])
+            updater_meta = umd._load_meta(cache_dir)
+            self.assertEqual(updater_meta.get("oos_model_train_end_date"), train_end_expected)
+            self.assertEqual(updater_meta.get("oos_extension_source"), "micro_picker")
+            self.assertEqual(updater_meta.get("oos_extension_dates"), [dates[-2], dates[-1]])
+            self.assertIn(train_end_expected, stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
