@@ -1,0 +1,131 @@
+{
+  "as_of": "2026-12-09",
+  "regime": "Caution",
+  "vol_scale": 1.0298,
+  "long_gross": 0.7208,
+  "short_iwm": 0.8525,
+  "bil_weight": 0.2792,
+  "gld_weight": 0.0,
+  "positions": [
+    {
+      "symbol": "SNDK",
+      "close": 93.42,
+      "weight_dv12": 0.1112,
+      "weight_ew": 0.0481,
+      "apex_score": 3.2239,
+      "fb_sent_20d": -0.2928
+    },
+    {
+      "symbol": "MU",
+      "close": 739.08,
+      "weight_dv12": 0.12,
+      "weight_ew": 0.0481,
+      "apex_score": 2.9516,
+      "fb_sent_20d": 0.1854
+    },
+    {
+      "symbol": "MRNA",
+      "close": 250.36,
+      "weight_dv12": 0.0388,
+      "weight_ew": 0.0481,
+      "apex_score": 2.7161,
+      "fb_sent_20d": 1.3137
+    },
+    {
+      "symbol": "ABBV",
+      "close": 291.54,
+      "weight_dv12": 0.0322,
+      "weight_ew": 0.0481,
+      "apex_score": 2.3321,
+      "fb_sent_20d": 2.319
+    },
+    {
+      "symbol": "V",
+      "close": 439.72,
+      "weight_dv12": 0.0449,
+      "weight_ew": 0.0481,
+      "apex_score": 2.29,
+      "fb_sent_20d": 3.6924
+    },
+    {
+      "symbol": "LLY",
+      "close": 1407.69,
+      "weight_dv12": 0.056,
+      "weight_ew": 0.0481,
+      "apex_score": 2.2279,
+      "fb_sent_20d": 2.7878
+    },
+    {
+      "symbol": "MA",
+      "close": 676.7,
+      "weight_dv12": 0.0353,
+      "weight_ew": 0.0481,
+      "apex_score": 2.2104,
+      "fb_sent_20d": 4.6044
+    },
+    {
+      "symbol": "REGN",
+      "close": 1052.01,
+      "weight_dv12": 0.024,
+      "weight_ew": 0.0481,
+      "apex_score": 2.1978,
+      "fb_sent_20d": 1.2495
+    },
+    {
+      "symbol": "ACN",
+      "close": 243.7,
+      "weight_dv12": 0.0269,
+      "weight_ew": 0.0481,
+      "apex_score": 2.0483,
+      "fb_sent_20d": 0.5265
+    },
+    {
+      "symbol": "DIS",
+      "close": 133.17,
+      "weight_dv12": 0.0337,
+      "weight_ew": 0.0481,
+      "apex_score": 1.8964,
+      "fb_sent_20d": 1.763
+    },
+    {
+      "symbol": "BRK.B",
+      "close": 571.49,
+      "weight_dv12": 0.0438,
+      "weight_ew": 0.0481,
+      "apex_score": 1.8716,
+      "fb_sent_20d": 0.0
+    },
+    {
+      "symbol": "ADP",
+      "close": 321.89,
+      "weight_dv12": 0.0191,
+      "weight_ew": 0.0481,
+      "apex_score": 1.864,
+      "fb_sent_20d": 0.9087
+    },
+    {
+      "symbol": "PSX",
+      "close": 249.67,
+      "weight_dv12": 0.023,
+      "weight_ew": 0.0481,
+      "apex_score": 1.7677,
+      "fb_sent_20d": 0.6323
+    },
+    {
+      "symbol": "UNP",
+      "close": 293.05,
+      "weight_dv12": 0.0248,
+      "weight_ew": 0.0481,
+      "apex_score": 1.7322,
+      "fb_sent_20d": 0.0443
+    },
+    {
+      "symbol": "META",
+      "close": 651.17,
+      "weight_dv12": 0.087,
+      "weight_ew": 0.0481,
+      "apex_score": 1.7063,
+      "fb_sent_20d": -0.5201
+    }
+  ]
+}
