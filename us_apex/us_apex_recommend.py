@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -137,7 +138,10 @@ def main() -> None:
             for _, r in top_df.iterrows()
         ],
     }
-    args.json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    args.json_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_json = args.json_out.with_name(f"{args.json_out.name}.{os.getpid()}.tmp")
+    tmp_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_json.replace(args.json_out)
     print(f"\n[已保存] {args.json_out}")
 
 

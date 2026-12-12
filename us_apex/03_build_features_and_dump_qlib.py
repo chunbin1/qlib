@@ -1,6 +1,7 @@
 """US Apex Step 2: Engineer 80+ multimodal features, dump Qlib binary DB, and run factor IC/spread audit."""
 from __future__ import annotations
 
+import os
 import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -174,7 +175,9 @@ def main() -> None:
     ms["spx_breadth_50"] = above50.sum(axis=1) / univ_s.sum(axis=1).clip(lower=1)
     ms["spx_breadth_200"] = above200.sum(axis=1) / univ_s.sum(axis=1).clip(lower=1)
     ms["spx_cs_disp_20d"] = (close_s / close_s.shift(20) - 1.0).where(univ_s).std(axis=1)
-    ms.to_parquet(CACHE_DIR / "market_state.parquet")
+    tmp_ms = CACHE_DIR / f"market_state.parquet.{os.getpid()}.tmp"
+    ms.to_parquet(tmp_ms)
+    tmp_ms.replace(CACHE_DIR / "market_state.parquet")
     print(f"[MarketState] Saved market_state.parquet ({ms.shape[1]} dims)")
 
     # --- Group A: Quality Momentum & Persistence ---
@@ -445,12 +448,15 @@ def main() -> None:
     feat_cols = [c for c in panel.columns if c not in set(label_cols + meta_cols)]
     print(f"[Features] Built {len(feat_cols)} features on {len(panel):,} rows in {time.time() - t0:.1f}s")
 
-    panel.to_parquet(CACHE_DIR / "us_apex_panel.parquet", index=False)
+    tmp_panel = CACHE_DIR / f"us_apex_panel.parquet.{os.getpid()}.tmp"
+    panel.to_parquet(tmp_panel, index=False)
+    tmp_panel.replace(CACHE_DIR / "us_apex_panel.parquet")
     dump_qlib_bin(panel, calendar, univ_s, feat_cols)
 
-    # --- Factor Audit v2 (2018-2026) ---
+    # --- Factor Audit v2 (2018 ~ latest) ---
     sub18 = panel[panel["date"] >= "2018-01-01"].copy()
-    audit_lines = [f"=== US APEX FACTOR AUDIT v2 (2018-01 ~ 2026-11, {len(feat_cols)} features) ==="]
+    max_d_str = pd.to_datetime(sub18["date"]).max().strftime("%Y-%m") if len(sub18) else "N/A"
+    audit_lines = [f"=== US APEX FACTOR AUDIT v2 (2018-01 ~ {max_d_str}, {len(feat_cols)} features) ==="]
     audit_lines.append(f"{'Feature':<26} | {'H=10 IC(t)':<15} | {'H=20 IC(t)':<15} | {'H=40 IC(t)':<15} | {'H=20 Top20-Bot20 Ann'}")
     audit_lines.append("-" * 98)
 

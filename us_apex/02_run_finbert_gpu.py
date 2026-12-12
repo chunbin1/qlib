@@ -1,8 +1,9 @@
-"""US Apex Step 1b: Batch FinBERT inference on RTX 4070 Ti SUPER (win-gpu)."""
+"""US Apex Step 1b: Incremental & calibrated FinBERT inference (CUDA / Apple MPS / CPU)."""
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import time
 from pathlib import Path
 
@@ -11,44 +12,78 @@ import pandas as pd
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--input", type=Path, default=Path("~/code/qlib/us_apex_gpu/clean_news_for_finbert.parquet").expanduser())
-    parser.add_argument("--output", type=Path, default=Path("~/code/qlib/us_apex_gpu/finbert_scored.parquet").expanduser())
-    parser.add_argument("--model", default="ProsusAI/finbert")
-    parser.add_argument("--batch-size", type=int, default=512)
-    args = parser.parse_args()
+_PT_TO_FROM_RE = re.compile(
+    r"(?:price\s*target|target\s*price|\bPT\b)(?:\b(?:Inc|Co|Corp|Ltd|No|St|Dr)\.|[^.\n]){0,80}?\bto\s*\$?\s*([\d,]+(?:\.\d+)?)\s+from\s+\$?\s*([\d,]+(?:\.\d+)?)",
+    re.I,
+)
+_PT_FROM_TO_RE = re.compile(
+    r"(?:price\s*target|target\s*price|\bPT\b)(?:\b(?:Inc|Co|Corp|Ltd|No|St|Dr)\.|[^.\n]){0,80}?\bfrom\s*\$?\s*([\d,]+(?:\.\d+)?)\s+to\s+\$?\s*([\d,]+(?:\.\d+)?)",
+    re.I,
+)
 
-    t0 = time.time()
-    df = pd.read_parquet(args.input)
-    print(f"[FinBERT] Loaded {len(df):,} headlines from {args.input}")
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"[FinBERT] Device={device}, model={args.model}")
+def _parse_num(raw: str) -> float | None:
+    try:
+        v = float(raw.replace(",", ""))
+        return v if np.isfinite(v) and v > 0 else None
+    except ValueError:
+        return None
+
+
+def calibrate_price_target_score(headline: str, score: float) -> float:
+    """修正 FinBERT 对“Adjusts/Lowers/Raises Price Target to $X from $Y”的数字方向误判。"""
+    if not headline:
+        return float(score)
+    m = _PT_TO_FROM_RE.search(headline)
+    if m:
+        new_pt, old_pt = _parse_num(m.group(1)), _parse_num(m.group(2))
+    else:
+        m2 = _PT_FROM_TO_RE.search(headline)
+        if not m2:
+            return float(score)
+        old_pt, new_pt = _parse_num(m2.group(1)), _parse_num(m2.group(2))
+
+    if new_pt is None or old_pt is None or abs(new_pt - old_pt) < 1e-6:
+        return float(score)
+    mag = max(abs(float(score)), 0.35)
+    return -mag if new_pt < old_pt else mag
+
+
+def _pick_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def _score_headlines(texts: list[str], model_name: str, batch_size: int, device: str) -> np.ndarray:
+    if not texts:
+        return np.zeros((0, 3), dtype=np.float32)
 
     try:
-        tok = AutoTokenizer.from_pretrained(args.model)
-        mdl = AutoModelForSequenceClassification.from_pretrained(args.model).to(device).eval()
+        tok = AutoTokenizer.from_pretrained(model_name)
+        mdl = AutoModelForSequenceClassification.from_pretrained(model_name).to(device).eval()
     except Exception as e:
         print(f"[FinBERT] Direct HF failed ({e}), retrying via hf-mirror.com...")
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-        tok = AutoTokenizer.from_pretrained(args.model, mirror="https://hf-mirror.com")
-        mdl = AutoModelForSequenceClassification.from_pretrained(args.model).to(device).eval()
+        tok = AutoTokenizer.from_pretrained(model_name, mirror="https://hf-mirror.com")
+        mdl = AutoModelForSequenceClassification.from_pretrained(model_name).to(device).eval()
 
     id2label = {int(k): v.lower() for k, v in mdl.config.id2label.items()}
     pos_idx = next(k for k, v in id2label.items() if "pos" in v)
     neg_idx = next(k for k, v in id2label.items() if "neg" in v)
     neu_idx = next(k for k, v in id2label.items() if "neu" in v)
-    print(f"[FinBERT] id2label={id2label}")
+    print(f"[FinBERT] Device={device}, id2label={id2label}, scoring {len(texts):,} headlines...")
 
-    texts = df["headline"].astype(str).tolist()
+    t0 = time.time()
     n = len(texts)
     probs_all = np.zeros((n, 3), dtype=np.float32)
-
     with torch.inference_mode():
-        for start in range(0, n, args.batch_size):
-            batch = texts[start : start + args.batch_size]
+        for start in range(0, n, batch_size):
+            batch = texts[start : start + batch_size]
             enc = tok(batch, padding=True, truncation=True, max_length=64, return_tensors="pt").to(device)
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
                 logits = mdl(**enc).logits
@@ -56,26 +91,81 @@ def main() -> None:
             probs_all[start : start + len(batch), 0] = probs[:, pos_idx]
             probs_all[start : start + len(batch), 1] = probs[:, neg_idx]
             probs_all[start : start + len(batch), 2] = probs[:, neu_idx]
-            if (start // args.batch_size) % 100 == 0:
-                print(f"  processed {min(start + args.batch_size, n):,}/{n:,} ({time.time() - t0:.1f}s)")
+            if (start // batch_size) % 100 == 0 and n > batch_size:
+                print(f"  processed {min(start + batch_size, n):,}/{n:,} ({time.time() - t0:.1f}s)")
+    return probs_all
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", type=Path, default=CACHE_DIR / "clean_news_for_finbert.parquet")
+    parser.add_argument("--output", type=Path, default=CACHE_DIR / "finbert_scored.parquet")
+    parser.add_argument("--existing", type=Path, default=None, help="Existing finbert_scored.parquet for incremental reuse")
+    parser.add_argument("--incremental", action="store_true", help="Reuse cached scores by news id")
+    parser.add_argument("--model", default="ProsusAI/finbert")
+    parser.add_argument("--batch-size", type=int, default=256)
+    args = parser.parse_args()
+
+    t0 = time.time()
+    df = pd.read_parquet(args.input)
+    print(f"[FinBERT] Loaded {len(df):,} headlines from {args.input}")
+
+    existing_path = args.existing or (args.output if args.incremental else None)
+    reused_map: dict[int, tuple[float, float, float]] = {}
+    if existing_path is not None and existing_path.is_file():
+        old_df = pd.read_parquet(existing_path, columns=["id", "p_pos", "p_neg", "p_neu"])
+        for nid, pp, pn, pu in zip(old_df["id"], old_df["p_pos"], old_df["p_neg"], old_df["p_neu"]):
+            reused_map[int(nid)] = (float(pp), float(pn), float(pu))
+        print(f"[FinBERT] Loaded {len(reused_map):,} cached scores from {existing_path}")
+
+    need_mask = ~df["id"].astype(int).isin(reused_map)
+    need_df = df.loc[need_mask].reset_index(drop=True)
+    if len(need_df) > 0:
+        device = _pick_device()
+        bs = 512 if device == "cuda" else args.batch_size
+        probs_new = _score_headlines(need_df["headline"].astype(str).tolist(), args.model, bs, device)
+        for idx, nid in enumerate(need_df["id"].astype(int)):
+            reused_map[int(nid)] = (
+                float(probs_new[idx, 0]),
+                float(probs_new[idx, 1]),
+                float(probs_new[idx, 2]),
+            )
+    else:
+        print("[FinBERT] 0 new headlines to score; applying calibration on cached rows.")
+
+    n = len(df)
+    p_pos = np.empty(n, dtype=np.float32)
+    p_neg = np.empty(n, dtype=np.float32)
+    p_neu = np.empty(n, dtype=np.float32)
+    raw_score = np.empty(n, dtype=np.float32)
+    cal_score = np.empty(n, dtype=np.float32)
+
+    headlines = df["headline"].astype(str).tolist()
+    cal_hits = 0
+    for i, (nid, hl) in enumerate(zip(df["id"].astype(int), headlines)):
+        pp, pn, pu = reused_map[int(nid)]
+        p_pos[i], p_neg[i], p_neu[i] = pp, pn, pu
+        sc = pp - pn
+        raw_score[i] = sc
+        csc = calibrate_price_target_score(hl, sc)
+        if abs(csc - sc) > 1e-6:
+            cal_hits += 1
+        cal_score[i] = csc
 
     out = df[["id", "trade_date", "symbols", "is_earnings", "is_analyst"]].copy()
-    out["p_pos"] = probs_all[:, 0]
-    out["p_neg"] = probs_all[:, 1]
-    out["p_neu"] = probs_all[:, 2]
-    out["fb_score"] = out["p_pos"] - out["p_neg"]
-    out.to_parquet(args.output, index=False)
-    print(f"[FinBERT] Saved {args.output} ({len(out):,} rows) in {time.time() - t0:.1f}s")
+    out["p_pos"] = p_pos
+    out["p_neg"] = p_neg
+    out["p_neu"] = p_neu
+    out["fb_score"] = cal_score
 
-    # Sanity print top 5 positive and top 5 negative
-    tmp = df[["headline"]].copy()
-    tmp["fb_score"] = out["fb_score"].values
-    print("\nTop 5 Positive Headlines:")
-    for _, r in tmp.nlargest(5, "fb_score").iterrows():
-        print(f"  [{r['fb_score']:+.3f}] {r['headline'][:100]}")
-    print("\nTop 5 Negative Headlines:")
-    for _, r in tmp.nsmallest(5, "fb_score").iterrows():
-        print(f"  [{r['fb_score']:+.3f}] {r['headline'][:100]}")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = args.output.with_name(f"{args.output.name}.{os.getpid()}.tmp")
+    out.to_parquet(tmp, index=False)
+    tmp.replace(args.output)
+    print(
+        f"[FinBERT] Saved {args.output} ({len(out):,} rows, new={len(need_df):,}, "
+        f"pt_calibrated={cal_hits:,}) in {time.time() - t0:.1f}s"
+    )
 
 
 if __name__ == "__main__":

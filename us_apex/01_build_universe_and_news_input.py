@@ -1,12 +1,15 @@
 """US Apex Step 1: Build dynamic SPX+NDX universe, clean daily/5m data, and prepare PIT news for FinBERT."""
 from __future__ import annotations
 
+import argparse
 import bisect
 import concurrent.futures
 import gzip
 import json
+import os
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime, time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -21,8 +24,51 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 ET = ZoneInfo("America/New_York")
 START_DATE = "2014-01-01"
-END_DATE = "2026-12-10"
 MACRO_ETFS = ["SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM"]
+
+RENAMES: dict[str, str] = {
+    "FB": "META", "ANTM": "ELV", "ABC": "COR", "BLL": "BALL", "FBHS": "FBIN", "FLT": "CPAY", "GPS": "GAP",
+    "HFC": "DINO", "NLOK": "GEN", "PEAK": "DOC", "PKI": "RVTY", "RE": "EG", "WLTW": "WTW", "FI": "FISV",
+    "DISCA": "WBD", "ERTS": "EA", "HANS": "MNST", "RIMM": "BB", "KFT": "MDLZ", "CTRP": "TCOM",
+    "UAUA": "UAL", "MICC": "TIGO", "VIP": "VEON",
+}
+RENAME_DEPTH = 3
+
+
+def load_rename_map() -> dict[str, str]:
+    table = dict(RENAMES)
+    sym_path = CBQ_DATA / "symbols.json"
+    if sym_path.is_file():
+        try:
+            raw = json.loads(sym_path.read_text(encoding="utf-8"))
+            for old, info in (raw or {}).items():
+                if isinstance(info, dict) and info.get("rename"):
+                    table[str(old).strip().upper()] = str(info["rename"]).strip().upper()
+        except Exception:
+            pass
+    return table
+
+
+def make_renamer(table: dict[str, str] | None = None) -> Callable[[str], str]:
+    mp = load_rename_map() if table is None else table
+
+    def rename(sym: str) -> str:
+        s = sym.strip().upper()
+        for _ in range(RENAME_DEPTH):
+            nxt = mp.get(s)
+            if not nxt or nxt == s:
+                break
+            s = nxt
+        return s
+
+    return rename
+
+
+def _to_parquet_atomic(df: pd.DataFrame, path: Path, *, index: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    df.to_parquet(tmp, index=index)
+    tmp.replace(path)
 
 NOISE_RE = re.compile(
     r"Invested .* In|Would Be Worth|10 Years Ago|20 Years Ago|5 Years Ago|If You Invested|"
@@ -61,7 +107,7 @@ def pick_best_daily_file(sym: str) -> Path | None:
     return None
 
 
-def load_daily_csv(sym: str) -> pd.DataFrame | None:
+def load_daily_csv(sym: str, end_date: str | None = None) -> pd.DataFrame | None:
     p = pick_best_daily_file(sym)
     if p is None:
         return None
@@ -74,14 +120,17 @@ def load_daily_csv(sym: str) -> pd.DataFrame | None:
     df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"]).copy()
     df = df[(df["volume"] > 0) & (df["open"] > 0) & (df["close"] > 0)]
     df = df.drop_duplicates(subset=["date"]).sort_values("date")
-    df = df[(df["date"] >= START_DATE) & (df["date"] <= END_DATE)]
+    df = df[df["date"] >= START_DATE]
+    if end_date:
+        df = df[df["date"] <= end_date]
     if len(df) < 10:
         return None
     df["symbol"] = sym
     return df[["date", "symbol", "open", "high", "low", "close", "volume"]]
 
 
-def load_ndx_snapshots() -> tuple[list[tuple[pd.Timestamp, set[str]]], set[str]]:
+def load_ndx_snapshots(rename: Callable[[str], str] | None = None) -> tuple[list[tuple[pd.Timestamp, set[str]]], set[str]]:
+    ren = rename or make_renamer()
     ndx_dir = CBQ_DATA / "universes" / "NDX"
     snaps: list[tuple[pd.Timestamp, set[str]]] = []
     all_ndx: set[str] = set()
@@ -90,14 +139,14 @@ def load_ndx_snapshots() -> tuple[list[tuple[pd.Timestamp, set[str]]], set[str]]
         if yr < 2014:
             continue
         data = yaml.safe_load(yf.read_text(encoding="utf-8")) or {}
-        cur = {str(t).strip().upper() for t in (data.get("tickers_on_Jan_1") or []) if str(t).strip()}
+        cur = {ren(str(t)) for t in (data.get("tickers_on_Jan_1") or []) if str(t).strip()}
         all_ndx |= cur
         snaps.append((pd.Timestamp(f"{yr}-01-01"), set(cur)))
         changes = data.get("changes") or {}
         for d_str in sorted(changes.keys()):
             ch = changes[d_str] or {}
-            diffs = {str(t).strip().upper() for t in (ch.get("difference") or []) if str(t).strip()}
-            unions = {str(t).strip().upper() for t in (ch.get("union") or []) if str(t).strip()}
+            diffs = {ren(str(t)) for t in (ch.get("difference") or []) if str(t).strip()}
+            unions = {ren(str(t)) for t in (ch.get("union") or []) if str(t).strip()}
             cur = (cur - diffs) | unions
             all_ndx |= cur
             snaps.append((pd.Timestamp(d_str), set(cur)))
@@ -105,8 +154,12 @@ def load_ndx_snapshots() -> tuple[list[tuple[pd.Timestamp, set[str]]], set[str]]
     return snaps, all_ndx
 
 
-def build_universe_and_daily() -> tuple[pd.DatetimeIndex, set[str]]:
+def build_universe_and_daily(
+    end_date: str | None = None,
+    rename: Callable[[str], str] | None = None,
+) -> tuple[pd.DatetimeIndex, set[str]]:
     t0 = time.time()
+    ren = rename or make_renamer()
     spx_df = pd.read_csv(CBQ_DATA / "universes" / "SPX_history.csv")
     spx_df["date"] = pd.to_datetime(spx_df["date"])
     spx_df = spx_df.sort_values("date").reset_index(drop=True)
@@ -117,22 +170,24 @@ def build_universe_and_daily() -> tuple[pd.DatetimeIndex, set[str]]:
     spx_snaps: list[tuple[pd.Timestamp, set[str]]] = []
     all_spx: set[str] = set()
     for _, row in rel_snaps.iterrows():
-        ts = {t.strip().upper() for t in str(row["tickers"]).split(",") if t.strip()}
+        ts = {ren(t) for t in str(row["tickers"]).split(",") if t.strip()}
         all_spx |= ts
         spx_snaps.append((row["date"], ts))
 
-    ndx_snaps, all_ndx = load_ndx_snapshots()
+    ndx_snaps, all_ndx = load_ndx_snapshots(ren)
     all_syms = all_spx | all_ndx | set(MACRO_ETFS)
     print(f"[Universe] SPX={len(all_spx)}, NDX={len(all_ndx)}, Union+ETFs={len(all_syms)}")
 
-    spy_df = load_daily_csv("SPY")
+    spy_df = load_daily_csv("SPY", end_date=end_date)
     assert spy_df is not None and not spy_df.empty
     calendar = pd.DatetimeIndex(spy_df["date"].sort_values().unique())
+    eff_end = calendar[-1].strftime("%Y-%m-%d")
+    print(f"[Daily] Dynamic calendar end_date={eff_end} ({len(calendar)} trading days)")
 
     dfs = []
     missing = []
     for sym in sorted(all_syms):
-        d = load_daily_csv(sym)
+        d = load_daily_csv(sym, end_date=eff_end)
         if d is None:
             missing.append(sym)
         else:
@@ -176,20 +231,20 @@ def build_universe_and_daily() -> tuple[pd.DatetimeIndex, set[str]]:
         if m in univ_mask.columns:
             univ_mask[m] = False
 
-    for yr in range(2015, 2027):
+    for yr in range(2015, int(calendar[-1].year) + 1):
         ym = calendar.year == yr
         if ym.any():
             cnt = univ_mask.loc[ym].sum(axis=1).mean()
             print(f"  {yr}: avg active SPX|NDX with daily data = {cnt:.1f}")
 
-    open_m.to_parquet(CACHE_DIR / "wide_open.parquet")
-    high_m.to_parquet(CACHE_DIR / "wide_high.parquet")
-    low_m.to_parquet(CACHE_DIR / "wide_low.parquet")
-    close_m.to_parquet(CACHE_DIR / "wide_close.parquet")
-    vol_m.to_parquet(CACHE_DIR / "wide_vol.parquet")
-    univ_mask.to_parquet(CACHE_DIR / "wide_univ_mask.parquet")
-    spx_mask.to_parquet(CACHE_DIR / "wide_spx_mask.parquet")
-    ndx_mask.to_parquet(CACHE_DIR / "wide_ndx_mask.parquet")
+    _to_parquet_atomic(open_m, CACHE_DIR / "wide_open.parquet", index=True)
+    _to_parquet_atomic(high_m, CACHE_DIR / "wide_high.parquet", index=True)
+    _to_parquet_atomic(low_m, CACHE_DIR / "wide_low.parquet", index=True)
+    _to_parquet_atomic(close_m, CACHE_DIR / "wide_close.parquet", index=True)
+    _to_parquet_atomic(vol_m, CACHE_DIR / "wide_vol.parquet", index=True)
+    _to_parquet_atomic(univ_mask, CACHE_DIR / "wide_univ_mask.parquet", index=True)
+    _to_parquet_atomic(spx_mask, CACHE_DIR / "wide_spx_mask.parquet", index=True)
+    _to_parquet_atomic(ndx_mask, CACHE_DIR / "wide_ndx_mask.parquet", index=True)
     print(f"[Daily] Saved wide matrices ({len(calendar)} days x {len(valid_cols)} syms) in {time.time() - t0:.1f}s")
     return calendar, valid_cols
 
@@ -280,12 +335,17 @@ def build_5m_cache(valid_cols: set[str]) -> None:
     for col in ["m5_rsj", "m5_close_vwap", "m5_vol_last30_ratio", "m5_smart_money", "m5_late_early_diff", "m5_amihud"]:
         m5[f"{col}_5d"] = g[col].transform(lambda s: s.rolling(5, min_periods=3).mean())
         m5[f"{col}_20d"] = g[col].transform(lambda s: s.rolling(20, min_periods=10).mean())
-    m5.to_parquet(CACHE_DIR / "micro_5m.parquet", index=False)
+    _to_parquet_atomic(m5, CACHE_DIR / "micro_5m.parquet", index=False)
     print(f"[5m] Saved micro_5m.parquet ({len(m5):,} rows) in {time.time() - t0:.1f}s")
 
 
-def build_clean_news(calendar: pd.DatetimeIndex, valid_cols: set[str]) -> None:
+def build_clean_news(
+    calendar: pd.DatetimeIndex,
+    valid_cols: set[str],
+    rename: Callable[[str], str] | None = None,
+) -> None:
     t0 = time.time()
+    ren = rename or make_renamer()
     cal_dates = [d.date() for d in calendar]
     cal_set = set(cal_dates)
 
@@ -316,10 +376,10 @@ def build_clean_news(calendar: pd.DatetimeIndex, valid_cols: set[str]) -> None:
                 if nid in seen:
                     continue
                 seen.add(nid)
-                syms = [s.strip().upper() for s in (obj.get("s") or []) if s.strip()]
+                syms = [ren(s) for s in (obj.get("s") or []) if str(s).strip()]
                 if not syms or len(syms) >= 4:
                     continue
-                rel = [s for s in syms if s in valid_cols]
+                rel = list(dict.fromkeys(s for s in syms if s in valid_cols))
                 if not rel:
                     continue
                 h = (obj.get("h") or "").strip()
@@ -339,15 +399,20 @@ def build_clean_news(calendar: pd.DatetimeIndex, valid_cols: set[str]) -> None:
                     "is_analyst": bool(ANALYST_RE.search(h)),
                 })
     news_df = pd.DataFrame(records)
-    news_df.to_parquet(CACHE_DIR / "clean_news_for_finbert.parquet", index=False)
+    _to_parquet_atomic(news_df, CACHE_DIR / "clean_news_for_finbert.parquet")
     print(f"[News] Saved clean_news_for_finbert.parquet ({len(news_df):,} unique hard headlines) in {time.time() - t0:.1f}s")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="US Apex Step 1: Universe, 5m & PIT News Prep")
+    parser.add_argument("--end-date", default=None, help="Optional max date YYYY-MM-DD (default: latest SPY bar)")
+    args = parser.parse_args()
+
     t_all = time.time()
-    cal, valid_cols = build_universe_and_daily()
+    ren = make_renamer()
+    cal, valid_cols = build_universe_and_daily(end_date=args.end_date, rename=ren)
     build_5m_cache(valid_cols)
-    build_clean_news(cal, valid_cols)
+    build_clean_news(cal, valid_cols, rename=ren)
     print(f"[DONE] Phase 1 local prep finished in {time.time() - t_all:.1f}s")
 
 
