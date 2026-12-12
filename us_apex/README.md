@@ -93,3 +93,9 @@ ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=5 win-gpu "tmux kill-sessio
 ssh win-gpu "tail -n 20 ~/code/qlib/us_apex_gpu/train.log"
 scp win-gpu:~/code/qlib/us_apex_gpu/pred_master_gate.parquet ~/.qlib/us_apex_cache/
 ```
+
+---
+
+### 2026-12-12 迭代实验 A & B 留档（含面向后续 AI 的交接报告）
+- **深度复盘与交接报告**：[`us_apex/experiments/2026-12-12_EXP_A_B_AI_HANDOFF.md`](./experiments/2026-12-12_EXP_A_B_AI_HANDOFF.md)（包含整股 IB 终审总表、`A1_5seed + (rf=10, b=15)` 胜出结论、`Qwen2.5-3B` 全历史新闻解耦悖论归因、WSL2 显存换页/`bf16`+分块/Prefix KV-Cache 踩坑手册，以及本机 `~/.qlib/us_apex_exp/` 52.7 万条全量数据复用索引）
+- **原始文本报告**：[`us_apex/experiments/reports/`](./experiments/reports/)（`exp_a_report.txt`、`stage_b1_report.txt`、`exp_b_full_report.txt`、`cbq_whole_share_report.txt`）
