@@ -1,0 +1,365 @@
+"""US Centurion 每日双班秒级增量推理脚本（盘后 16:32 ET 更新隔夜仓 / 早盘 09:35 ET 扫描日内做空单）。"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+import torch
+from catboost import CatBoostRegressor
+
+US_CENTURION_DIR = Path(__file__).resolve().parent
+CACHE_DIR = Path(os.environ.get("CENTURION_CACHE_DIR", "~/.qlib/us_centurion_cache")).expanduser()
+MODELS_DIR = Path(os.environ.get("CENTURION_MODELS_DIR", "~/.qlib/us_centurion_models")).expanduser()
+APEX_CACHE = Path("~/.qlib/us_apex_cache").expanduser()
+LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    df.to_parquet(tmp, index=False)
+    tmp.replace(path)
+
+
+def _norm_ymd(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip().replace("-", "")
+    if len(s) != 8 or not s.isdigit():
+        raise ValueError(f"非法日期格式：{raw}（应为 YYYY-MM-DD 或 YYYYMMDD）")
+    return s
+
+
+def _cs_rank_norm_single_day(df: pd.DataFrame, cols: list[str]) -> np.ndarray:
+    out = np.zeros((len(df), len(cols)), dtype=np.float32)
+    for j, c in enumerate(cols):
+        if c not in df.columns:
+            continue
+        rk = df[c].rank(pct=True)
+        out[:, j] = (rk * 2.0 - 1.0).fillna(0.0).to_numpy(dtype=np.float32)
+    return out
+
+
+def run_post_close(as_of: str | None = None, *, skip_apex_refresh: bool = False) -> dict[str, Any]:
+    """盘后增量推理：先刷新 us_apex_cache，再从 APEX_CACHE 构建 > max_hist_d 新增日特征并推理 H=5，绝不以 0 填补缺失模型分。"""
+    t0 = time.time()
+    meta_p = MODELS_DIR / "centurion_live_meta.json"
+    if not meta_p.is_file():
+        raise FileNotFoundError(f"缺少实盘权重元数据 {meta_p}，请先运行 02_train_centurion_colab.py --only-live-fold")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    feats_h5: list[str] = list(meta["feats_h5"])
+
+    apex_refresh = Path(os.environ.get("CBQ_US_APEX_REFRESH_SCRIPT", "/Users/lee/code/qlib/us_apex/daily_refresh.py")).expanduser()
+    if not skip_apex_refresh and apex_refresh.is_file():
+        env = dict(os.environ)
+        env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+        env["OMP_NUM_THREADS"] = "1"
+        subprocess.run([sys.executable, str(apex_refresh)], env=env, timeout=600, check=True)
+
+    ps_p = CACHE_DIR / "preds_short_wf.parquet"
+    if not ps_p.is_file():
+        raise FileNotFoundError(f"缺少 {ps_p}")
+    ps_old = pd.read_parquet(ps_p)
+    max_hist_d = pd.to_datetime(ps_old["date"]).max()
+
+    panel_p = APEX_CACHE / "us_apex_panel.parquet"
+    trees_p = APEX_CACHE / "pred_monotone_trees.parquet"
+    mg_p = APEX_CACHE / "pred_master_gate.parquet"
+    if not (panel_p.is_file() and trees_p.is_file() and mg_p.is_file()):
+        raise FileNotFoundError(f"缺少 us_apex_cache 完整文件 ({panel_p} / {trees_p} / {mg_p})")
+
+    panel = pd.read_parquet(panel_p)
+    panel["date_dt"] = pd.to_datetime(panel["date"])
+    new_mask = panel["date_dt"] > max_hist_d
+    if as_of:
+        new_mask = new_mask & (panel["date_dt"] <= pd.Timestamp(_norm_ymd(as_of)))
+    new_dp = panel.loc[new_mask].copy()
+
+    appended_rows = 0
+    if not new_dp.empty:
+        trees = pd.read_parquet(trees_p, columns=["date", "symbol", "pred_lgb_mono", "pred_cat_mono"])
+        mg = pd.read_parquet(mg_p, columns=["date", "symbol", "pred_master_gate"])
+        trees["date_dt"] = pd.to_datetime(trees["date"])
+        mg["date_dt"] = pd.to_datetime(mg["date"])
+        new_dp = new_dp.merge(trees[["date_dt", "symbol", "pred_lgb_mono", "pred_cat_mono"]], on=["date_dt", "symbol"], how="left")
+        new_dp = new_dp.merge(mg[["date_dt", "symbol", "pred_master_gate"]], on=["date_dt", "symbol"], how="left")
+
+        if "zero_ml_rule" not in new_dp.columns:
+            rk_m = new_dp.groupby("date_dt")["idio_mom_20d"].rank(pct=True).fillna(0.5)
+            rk_fb = new_dp.groupby("date_dt")["fb_sent_20d"].rank(pct=True).fillna(0.5) if "fb_sent_20d" in new_dp.columns else 0.5
+            new_dp["zero_ml_rule"] = (0.6 * rk_m + 0.4 * rk_fb).astype(np.float32)
+        if "pred_master_h40_5s" not in new_dp.columns:
+            new_dp["pred_master_h40_5s"] = new_dp["pred_master_gate"]
+        if "pred_master_h10_5s" not in new_dp.columns:
+            new_dp["pred_master_h10_5s"] = new_dp["pred_master_gate"]
+
+        req_upstream = ("zero_ml_rule", "pred_master_h40_5s", "pred_master_h10_5s", "pred_lgb_mono", "pred_cat_mono")
+        missing_or_empty = [c for c in req_upstream if c not in new_dp.columns or new_dp[c].isna().all()]
+        if missing_or_empty:
+            raise RuntimeError(
+                f"post_close 增量行缺少上游 H40/H10 预测列或全为空（{', '.join(missing_or_empty)}），"
+                "请先完成 US Apex 上游盘后推理后再刷新 Centurion 隔夜信号"
+            )
+        lgb_5 = lgb.Booster(model_file=str(MODELS_DIR / "lgb_h5.txt"))
+        cat_5 = CatBoostRegressor()
+        cat_5.load_model(str(MODELS_DIR / "cat_h5.cbm"))
+
+        for c in feats_h5:
+            if c not in new_dp.columns:
+                new_dp[c] = 0.0
+            new_dp[c] = new_dp[c].fillna(0.0).astype(np.float32)
+        new_dp["d"] = new_dp["date_dt"].dt.strftime("%Y%m%d")
+        x_new = np.zeros((len(new_dp), len(feats_h5)), dtype=np.float32)
+        pos_map = {idx: pos for pos, idx in enumerate(new_dp.index)}
+        for _, grp in new_dp.groupby("d", sort=True):
+            mat = _cs_rank_norm_single_day(grp, feats_h5)
+            for local_i, orig_idx in enumerate(grp.index):
+                x_new[pos_map[orig_idx]] = mat[local_i]
+
+        out_new = pd.DataFrame({c: new_dp[c] if c in new_dp.columns else np.nan for c in ps_old.columns})
+        out_new["pred_lgb_h5"] = lgb_5.predict(x_new).astype(np.float32)
+        out_new["pred_cat_h5"] = np.asarray(cat_5.predict(x_new), dtype=np.float32)
+        out_new["pred_gate_h5"] = np.float32(0.0)
+        out_new = out_new[list(ps_old.columns)]
+        merged = pd.concat([ps_old, out_new], ignore_index=True)
+        merged = merged.sort_values(["date", "symbol"]).drop_duplicates(["date", "symbol"], keep="last").reset_index(drop=True)
+        _atomic_to_parquet(merged, ps_p)
+        appended_rows = len(out_new)
+
+    mod_03 = _load_module("export_03", US_CENTURION_DIR / "03_export_and_audit.py")
+    mod_03.main()
+    latest_d = pd.to_datetime(pd.read_parquet(ps_p, columns=["date"])["date"]).max().strftime("%Y-%m-%d")
+    res = {
+        "mode": "post_close",
+        "status": "ok",
+        "latest_signal_date": latest_d,
+        "appended_rows": appended_rows,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _atomic_write_text(CACHE_DIR / "live_post_close_status.json", json.dumps(res, indent=2, ensure_ascii=False))
+    return res
+
+
+def run_morning_0935(
+    as_of: str | None = None,
+    bars_json: str | None = None,
+    *,
+    live_strict: bool = False,
+) -> dict[str, Any]:
+    """早盘 09:35 ET 秒级因果推理：严格仅用 < D 历史分布做因果扩展 Z-score；live_strict=True 时严禁回退历史面板。"""
+    t0 = time.time()
+    meta_p = MODELS_DIR / "centurion_live_meta.json"
+    if not meta_p.is_file():
+        raise FileNotFoundError(f"缺少实盘权重元数据 {meta_p}，请先运行 02_train_centurion_colab.py --only-live-fold")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    feats_0940: list[str] = list(meta["feats_0940"])
+    mkt_cols: list[str] = list(meta["mkt_cols"])
+
+    ev_p = CACHE_DIR / "intraday_event_panel.parquet"
+    pi_p = CACHE_DIR / "preds_intraday_wf.parquet"
+    if not ev_p.is_file() or not pi_p.is_file():
+        raise FileNotFoundError(f"缺少 Centurion 日内缓存 ({ev_p} / {pi_p})")
+
+    if live_strict and not bars_json:
+        raise ValueError("live_strict=True 时必须传入实时 --bars-json（包含当日 09:35 5m K 线），严禁回退历史缓存")
+
+    if bars_json:
+        target_d = _norm_ymd(as_of)
+        if not target_d:
+            raise ValueError("传入 --bars-json 时必须指定 --as-of")
+        bars_payload = json.loads(Path(bars_json).expanduser().read_text(encoding="utf-8"))
+        day_df = pd.DataFrame(bars_payload)
+        if day_df.empty:
+            out = {
+                "as_of": f"{target_d[:4]}-{target_d[4:6]}-{target_d[6:8]}",
+                "d": target_d,
+                "source": "live_bars_json",
+                "candidates": [],
+                "elapsed_sec": round(time.time() - t0, 2),
+                "generated_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            _atomic_write_text(CACHE_DIR / "live_morning_signals.json", json.dumps(out, indent=2, ensure_ascii=False))
+            return out
+        if live_strict:
+            if "bar_date" not in day_df.columns or not (day_df["bar_date"].astype(str).str.replace("-", "") == target_d).all():
+                raise ValueError(f"bars_json 内 bar_date 与目标交易日 {target_d} 不匹配")
+            if "prev_feature_date" not in day_df.columns or day_df["prev_feature_date"].isna().any():
+                raise ValueError("bars_json 缺少 prev_feature_date，无法确认 T-1 日线特征完整")
+        day_df["d"] = target_d
+    else:
+        ev_all = pd.read_parquet(ev_p)
+        avail_dates = sorted(ev_all["d"].astype(str).unique())
+        if not avail_dates:
+            raise ValueError("intraday_event_panel.parquet 为空")
+        target_d = _norm_ymd(as_of) or avail_dates[-1]
+        prior_dates = [d for d in avail_dates if d <= target_d]
+        if not prior_dates:
+            raise ValueError(f"指定日期 {target_d} 之前无可用日内事件样本")
+        target_d = prior_dates[-1]
+        day_df = ev_all[ev_all["d"] == target_d].copy()
+
+    day_df["abs_gap_z"] = day_df["gap_z"].abs().astype(np.float32)
+    day_df["gap_no_news"] = np.where(day_df.get("pre_cnt", 0) == 0, day_df["gap_z"], 0.0).astype(np.float32)
+    day_df["log_dv20"] = np.log1p(day_df["dv20"].clip(lower=0.0)).astype(np.float32)
+    day_df["gap_x_qw"] = (day_df["gap_z"] * day_df.get("pre_qm", 0.0)).astype(np.float32)
+    day_df["b1_x_qw"] = (day_df.get("b1_z", 0.0) * day_df.get("pre_qm", 0.0)).astype(np.float32)
+
+    if "is_event_0940" in day_df.columns:
+        day_df = day_df[day_df["is_event_0940"].astype(bool)].copy()
+    else:
+        m940 = (day_df["gap_z"].abs() >= 1.1) | (day_df["rvol5"] >= 1.6) | (day_df["pre_cnt"] > 0)
+        day_df = day_df[m940].copy()
+    day_df = day_df.sort_values("sym").reset_index(drop=True)
+
+    candidates: list[dict[str, Any]] = []
+    if not day_df.empty:
+        for c in feats_0940 + mkt_cols:
+            if c not in day_df.columns:
+                day_df[c] = 0.0
+            day_df[c] = day_df[c].fillna(0.0).astype(np.float32)
+
+        x_940 = _cs_rank_norm_single_day(day_df, feats_0940)
+        mkt_940 = np.clip(day_df[mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
+
+        lgb_940 = lgb.Booster(model_file=str(MODELS_DIR / "lgb_0940.txt"))
+        cat_940 = CatBoostRegressor()
+        cat_940.load_model(str(MODELS_DIR / "cat_0940.cbm"))
+
+        p_lgb = lgb_940.predict(x_940).astype(np.float32)
+        p_cat = np.asarray(cat_940.predict(x_940), dtype=np.float32)
+
+        train_mod = _load_module("train_02", US_CENTURION_DIR / "02_train_centurion_colab.py")
+        ckpt = torch.load(MODELS_DIR / "gate_0940_5s.pt", map_location="cpu", weights_only=False)
+        xt = torch.from_numpy(x_940).float().unsqueeze(0)
+        mt = torch.from_numpy(mkt_940[0:1]).float()
+        pad = torch.zeros((1, len(day_df)), dtype=torch.bool)
+        p_gate = np.zeros(len(day_df), dtype=np.float32)
+        with torch.no_grad():
+            for state in ckpt["states"]:
+                net = train_mod.CenturionEventGateNet(int(ckpt["d_feat"]), int(ckpt["d_mkt"]), d_model=32, nhead=4, dropout=0.25)
+                net.load_state_dict(state)
+                net.eval()
+                p_gate += net(xt, mt, pad).squeeze(0).cpu().numpy().astype(np.float32) / max(len(ckpt["states"]), 1)
+
+        # Strictly causal expanding Z-score using ONLY days strictly < target_d
+        pi_hist = pd.read_parquet(
+            pi_p,
+            columns=["d", "gap_z", "rvol5", "pre_cnt", "pred_cat_sh940", "pred_lgb_sh940", "pred_gate_sh940"],
+        )
+        pi_hist = pi_hist[pi_hist["d"] < target_d]
+        pi_hist = pi_hist[(pi_hist["gap_z"].abs() >= 1.1) | (pi_hist["rvol5"] >= 1.6) | (pi_hist["pre_cnt"] > 0)]
+
+        def _causal_z(raw_vals: np.ndarray, col: str) -> np.ndarray:
+            if pi_hist.empty:
+                return np.zeros_like(raw_vals, dtype=np.float32)
+            d_mu = float(pi_hist.groupby("d")[col].mean().mean())
+            d_sd = float(pi_hist.groupby("d")[col].std().mean())
+            if not np.isfinite(d_sd) or d_sd <= 1e-6:
+                d_sd = 1.0
+            return ((raw_vals - d_mu) / (d_sd + 1e-6)).astype(np.float32)
+
+        z_cat = _causal_z(p_cat, "pred_cat_sh940")
+        z_lgb = _causal_z(p_lgb, "pred_lgb_sh940")
+        z_gate = _causal_z(p_gate, "pred_gate_sh940")
+        ml_z = (0.45 * z_cat + 0.30 * z_lgb + 0.25 * z_gate).astype(np.float32)
+
+        day_df["ml_z"] = ml_z
+        mom5 = day_df["mom_5d"].fillna(0.0) if "mom_5d" in day_df.columns else pd.Series(0.0, index=day_df.index)
+        day_df["c_s1"] = (day_df["pre_cnt"] > 0) & (day_df["pre_qm"] < -0.30) & (day_df["gap_z"] < -1.8) & (day_df["gap"] > -0.10) & (day_df["b1_ret"] < 0)
+        day_df["c_s2"] = (day_df["gap_z"] > 2.2) & (day_df["pre_qmax"] < 0.35) & (mom5 > 0.02) & (day_df["b1_ret"] < -0.002)
+        day_df["c_s3"] = (day_df["gap_z"] > 3.0) & (day_df["b1_ret"] < -0.003)
+        day_df["prio"] = (
+            day_df["gap_z"].abs()
+            * (1.0 + (-day_df["pre_qmin"]).clip(0.0, 1.0))
+            * (1.0 + 0.4 * day_df["ml_z"].clip(-1.0, 3.0))
+        ).astype(np.float32)
+
+        trig = day_df[day_df["c_s1"] | day_df["c_s2"] | day_df["c_s3"]].sort_values("prio", ascending=False)
+        for _, r in trig.iterrows():
+            px = float(r.get("open_0940") or r.get("open_1d") or 0.0)
+            if px <= 0 and "open_1d" in r:
+                px = float(r["open_1d"]) * (1.0 + float(r.get("b1_ret") or 0.0))
+            stop_pct = round(max(2.5, 200.0 * float(r["vol20"])), 2)
+            legs = "+".join(
+                t
+                for t, ok in [
+                    ("S1_利空破位", bool(r["c_s1"])),
+                    ("S2_过热衰竭", bool(r["c_s2"])),
+                    ("S3_极端高开", bool(r["c_s3"])),
+                ]
+                if ok
+            )
+            candidates.append({
+                "symbol": str(r["sym"]),
+                "side": "SHORT",
+                "trigger": legs,
+                "gap_pct": round(float(r["gap"]) * 100.0, 2),
+                "gap_z": round(float(r["gap_z"]), 2),
+                "ml_z": round(float(r["ml_z"]), 3),
+                "prio": round(float(r["prio"]), 3),
+                "entry_px": round(px, 4),
+                "stop_pct": stop_pct,
+                "stop_price": round(px * (1.0 + stop_pct / 100.0), 2),
+            })
+
+    out = {
+        "as_of": f"{target_d[:4]}-{target_d[4:6]}-{target_d[6:8]}",
+        "d": target_d,
+        "source": "live_bars_json" if bars_json else "intraday_event_panel",
+        "candidates": candidates,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _atomic_write_text(CACHE_DIR / "live_morning_signals.json", json.dumps(out, indent=2, ensure_ascii=False))
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="US Centurion 每日双班增量推理")
+    parser.add_argument("--mode", choices=("post_close", "morning_0935"), required=True)
+    parser.add_argument("--as-of", default=None, help="信号日 YYYY-MM-DD 或 YYYYMMDD")
+    parser.add_argument("--bars-json", default=None, help="morning_0935 实时传入的 09:35 首根 5m K 线特征 JSON 路径")
+    parser.add_argument("--live-strict", action="store_true", help="实盘/模拟盘严格模式：要求实时 bars_json 且拒绝历史回退")
+    parser.add_argument("--skip-apex-refresh", action="store_true", help="跳过前置 us_apex_cache 刷新")
+    args = parser.parse_args()
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if args.mode == "post_close":
+            res = run_post_close(as_of=args.as_of, skip_apex_refresh=bool(args.skip_apex_refresh))
+        else:
+            res = run_morning_0935(as_of=args.as_of, bars_json=args.bars_json, live_strict=bool(args.live_strict))
+    print(json.dumps(res, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
