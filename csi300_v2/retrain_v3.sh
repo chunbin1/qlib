@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# CSI 300 V3 Live-Fold Retrain Entrypoint (GPU-safe per GEMINI.md).
+#
+# Policy:
+#   1. If local CUDA GPU is available -> train single live fold locally on CUDA & refresh live signals.
+#   2. Else if remote `win-gpu` SSH host with NVIDIA GPU is reachable -> sync bundle & train on `win-gpu`,
+#      pull weights back into ~/.qlib/csi300_v2_models/, and run local CPU inference (`export_v3_live.py --infer`).
+#   3. Else unless `--allow-cpu` is explicitly passed -> FAIL LOUDLY (exit 2) so automated jobs
+#      NEVER silently peg local Mac CPU; print exact Colab GPU command.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+ALLOW_CPU=0
+EXTRA_ARGS=()
+for arg in "$@"; do
+  if [[ "$arg" == "--allow-cpu" ]]; then
+    ALLOW_CPU=1
+  else
+    EXTRA_ARGS+=("$arg")
+  fi
+done
+
+if [[ -n "${QLIB_PYTHON:-}" && -x "$QLIB_PYTHON" ]]; then
+  PYTHON="$QLIB_PYTHON"
+elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
+  PYTHON="$REPO_ROOT/.venv/bin/python"
+elif [[ -x "$HOME/code/qlib/.venv/bin/python" ]]; then
+  PYTHON="$HOME/code/qlib/.venv/bin/python"
+else
+  echo "Error: 未找到 Qlib .venv Python 环境" >&2
+  exit 1
+fi
+
+export KMP_DUPLICATE_LIB_OK=TRUE
+export OMP_NUM_THREADS=1
+
+DATA_DIR="${CBQ_QLIB_V3_CACHE_DIR:-$HOME/.qlib/csi300_v2_cache}"
+MODELS_DIR="${CBQ_QLIB_V3_MODELS_DIR:-$HOME/.qlib/csi300_v2_models}"
+
+# 1) Local CUDA GPU check
+if "$PYTHON" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+  echo "[retrain_v3] 检测到本机 CUDA GPU，开始训练 CSI 300 V3 Live Fold..."
+  "$PYTHON" -u "$SCRIPT_DIR/export_v3_live.py" \
+    --train-live-fold \
+    --cache-dir "$DATA_DIR" \
+    --models-dir "$MODELS_DIR" \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  echo "[retrain_v3] 正在刷新 V3 实时信号合约..."
+  "$PYTHON" -u "$SCRIPT_DIR/export_v3_live.py" --infer --cache-dir "$DATA_DIR" --models-dir "$MODELS_DIR"
+  exit 0
+fi
+
+# 2) Remote win-gpu SSH check (non-interactive, 5s timeout)
+if [[ "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "nvidia-smi -L >/dev/null 2>&1" 2>/dev/null; then
+  echo "[retrain_v3] 检测到远程 win-gpu (CUDA) 可达，通过 SSH 调度 V3 Live Fold 训练..."
+  REMOTE_TMP="~/code/qlib/.v3_live_retrain_tmp"
+  LOCAL_STAGE_DIR="$(mktemp -d)"
+  _cleanup_remote_and_stage() {
+    rm -rf "$LOCAL_STAGE_DIR"
+    ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "rm -rf $REMOTE_TMP" >/dev/null 2>&1 || true
+  }
+  trap _cleanup_remote_and_stage EXIT
+
+  EXTRA_QUOTED=""
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    for a in "${EXTRA_ARGS[@]}"; do
+      EXTRA_QUOTED+=" $(printf '%q' "$a")"
+    done
+  fi
+
+  ssh -o BatchMode=yes win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out"
+  scp -q -o BatchMode=yes \
+    "$DATA_DIR/csi300_v2_dataset.parquet" \
+    "$DATA_DIR/csi300_v2_meta.json" \
+    "$DATA_DIR/csi300_v3_extra_features.parquet" \
+    "$DATA_DIR/csi300_v3_meta.json" \
+    "$DATA_DIR/benchmark_regime.parquet" \
+    "win-gpu:$REMOTE_TMP/data/"
+  ssh -o BatchMode=yes win-gpu "cd ~/code/qlib && KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 .venv/bin/python -u csi300_v2/export_v3_live.py --train-live-fold --cache-dir $REMOTE_TMP/data --models-dir $REMOTE_TMP/out${EXTRA_QUOTED} && tar -czf $REMOTE_TMP/v3_live_models.tar.gz -C $REMOTE_TMP/out ."
+  scp -q -o BatchMode=yes "win-gpu:$REMOTE_TMP/v3_live_models.tar.gz" "$LOCAL_STAGE_DIR/v3_live_models.tar.gz"
+  mkdir -p "$LOCAL_STAGE_DIR/extracted"
+  tar -xzf "$LOCAL_STAGE_DIR/v3_live_models.tar.gz" -C "$LOCAL_STAGE_DIR/extracted"
+  if [[ ! -f "$LOCAL_STAGE_DIR/extracted/v3_live_meta.json" ]]; then
+    echo "[retrain_v3] ERROR: 远端产物校验失败，缺少 v3_live_meta.json，已中止覆盖本地模型目录。" >&2
+    exit 1
+  fi
+  mkdir -p "$MODELS_DIR"
+  cp -a "$LOCAL_STAGE_DIR/extracted/." "$MODELS_DIR/"
+  echo "[retrain_v3] 已校验并拉回新权重至 $MODELS_DIR，正在刷新本地 V3 实时信号合约..."
+  "$PYTHON" -u "$SCRIPT_DIR/export_v3_live.py" --infer --cache-dir "$DATA_DIR" --models-dir "$MODELS_DIR"
+  exit 0
+fi
+
+# 3) Explicit CPU override only
+if [[ "$ALLOW_CPU" == "1" ]]; then
+  echo "[retrain_v3] 已显式指定 --allow-cpu，开始本机 CPU 训练（预计耗时较长）..."
+  "$PYTHON" -u "$SCRIPT_DIR/export_v3_live.py" \
+    --train-live-fold --allow-cpu \
+    --cache-dir "$DATA_DIR" \
+    --models-dir "$MODELS_DIR" \
+    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  "$PYTHON" -u "$SCRIPT_DIR/export_v3_live.py" --infer --cache-dir "$DATA_DIR" --models-dir "$MODELS_DIR"
+  exit 0
+fi
+
+echo "[retrain_v3] ERROR: 未检测到可用 CUDA GPU（本机无 CUDA 且远程 win-gpu 不可达）。" >&2
+echo "[retrain_v3] 按算力安全规范禁止在本地 Mac CPU 静默重训 V3 深度模型（MasterV3 + GRUV3 × 3 seeds）。" >&2
+echo "[retrain_v3] 请开启 win-gpu 或在 Colab GPU 执行：python csi300_v2/export_v3_live.py --train-live-fold --cache-dir <data> --models-dir <out>（如确需强制本机 CPU，请手动附加 --allow-cpu）。" >&2
+exit 2
