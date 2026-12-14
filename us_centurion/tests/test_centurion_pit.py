@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import sys
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import pandas as pd
 
@@ -121,10 +125,165 @@ def test_daily_refresh_morning_0935_causal():
     print(f"daily_refresh morning_0935 check passed: {len(res['candidates'])} candidates on {res['d']}")
 
 
+def test_news_window_nyse_halfday_20170703():
+    # 2017-07-03 is a NYSE early-close half-day (closes 13:00 ET); Jul 4 is a holiday.
+    tdates = ["20170703", "20170705", "20170706"]
+    et_dates = [
+        "20170703",  # 09:20:00 -> pre_0925 of 20170703
+        "20170703",  # 09:40:00 -> morning_0955 of 20170703
+        "20170703",  # 12:59:59 -> excluded (before 13:00 early close)
+        "20170703",  # 13:00:00 -> pre_0925 of 20170705
+        "20170703",  # 15:01:00 -> pre_0925 of 20170705 (TSLA deliveries regression)
+    ]
+    et_hms = [92000, 94000, 125959, 130000, 150100]
+    pre_d, morn_d = mod.assign_news_window(et_dates, et_hms, tdates)
+    assert pre_d == ["20170703", "", "", "20170705", "20170705"]
+    assert morn_d == ["", "20170703", "", "", ""]
+
+
+def test_build_news_buckets_pipe_multisymbol_fb_restore_and_updated_at():
+    import gzip
+    import json
+    import tempfile
+
+    tdates = ["20170703", "20170705", "20250415", "20250416", "20250417"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        news_dir = tmp / "news"
+        news_dir.mkdir()
+
+        # Raw news files including multi-symbol AMD|NVDA, half-day TSLA, and edited record with u > t
+        with gzip.open(news_dir / "201707.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": 9701001,
+                "t": "2017-07-03T19:01:00Z",  # 15:01 ET on NYSE half-day -> pre_0925 of 20170705
+                "h": "Tesla Reports Q2 Deliveries",
+                "s": ["TSLA"],
+                "a": "Benzinga",
+            }) + "\n")
+
+        with gzip.open(news_dir / "202504.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": 42941939,
+                "t": "2025-04-16T12:00:00Z",  # 08:00 ET -> pre_0925 of 20250416
+                "h": "White House Restricts Nvidia and AMD AI Chip Exports",
+                "s": ["AMD", "NVDA"],
+                "a": "Benzinga",
+            }) + "\n")
+            fh.write(json.dumps({
+                "id": 42941940,
+                "t": "2025-04-16T12:15:00Z",  # 08:15 ET -> pre_0925 of 20250416
+                "h": "Apple and Microsoft Expand Cloud Partnership",
+                "s": ["AAPL", "MSFT"],
+                "a": "Benzinga",
+            }) + "\n")
+            fh.write(json.dumps({
+                "id": 42941941,
+                "t": "2025-04-16T13:24:00Z",  # 09:24 ET (pre_0925)
+                "u": "2025-04-16T13:27:00Z",  # +180s (<=300s), updated 09:27 ET -> MUST move to morning_0955!
+                "h": "Meta Updates AI Spending Outlook",
+                "s": ["META"],
+                "a": "Benzinga",
+            }) + "\n")
+            fh.write(json.dumps({
+                "id": 42941942,
+                "t": "2025-04-16T13:10:00Z",  # 09:10 ET
+                "u": "2025-04-16T13:40:00Z",  # +1800s (>300s) -> retroactive edit MUST be dropped!
+                "h": "Retroactively Edited Headline Must Drop",
+                "s": ["META"],
+                "a": "Benzinga",
+            }) + "\n")
+            fh.write(json.dumps({
+                "id": 42941943,
+                "t": "2025-04-16T12:20:00Z",  # 08:20 ET -> SQ must resolve to XYZ via clean_news_record
+                "h": "Block Expands Merchant Payments Network",
+                "s": ["SQ"],
+                "a": "Benzinga",
+            }) + "\n")
+
+        with gzip.open(news_dir / "201611.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": 9601001,
+                "t": "2016-11-01T13:00:00Z",  # Pre-2022 WTW (Weight Watchers) -> MUST be dropped!
+                "h": "Weight Watchers Posts Q3 Earnings Beat",
+                "s": ["WTW"],
+                "a": "Benzinga",
+            }) + "\n")
+
+        # qwen_scored_full with fb_score overwritten by qwen_raw (100% identical) + stale symbols
+        qwen_df = pd.DataFrame([
+            {"id": 9601001, "symbols": "WTW", "qwen_raw": 0.90, "fb_score": 0.90, "is_earnings": True, "is_analyst": False},
+            {"id": 9701001, "symbols": "TSLA", "qwen_raw": 0.40, "fb_score": 0.40, "is_earnings": False, "is_analyst": False},
+            {"id": 42941939, "symbols": "AMD|NVDA", "qwen_raw": -0.80, "fb_score": -0.80, "is_earnings": False, "is_analyst": False},
+            {"id": 42941940, "symbols": "AAPL,MSFT", "qwen_raw": 0.55, "fb_score": 0.55, "is_earnings": False, "is_analyst": True},
+            {"id": 42941941, "symbols": "META", "qwen_raw": 0.20, "fb_score": 0.20, "is_earnings": True, "is_analyst": False},
+            {"id": 42941942, "symbols": "META", "qwen_raw": 0.99, "fb_score": 0.99, "is_earnings": False, "is_analyst": False},
+            {"id": 42941943, "symbols": "SQ", "qwen_raw": 0.35, "fb_score": 0.35, "is_earnings": False, "is_analyst": False},
+        ])
+        finbert_df = pd.DataFrame([
+            {"id": 9601001, "fb_score": 0.85},
+            {"id": 9701001, "fb_score": 0.15},
+            {"id": 42941939, "fb_score": -0.45},
+            {"id": 42941940, "fb_score": 0.30},
+            {"id": 42941941, "fb_score": 0.05},
+            {"id": 42941942, "fb_score": 0.95},
+            {"id": 42941943, "fb_score": 0.25},
+        ])
+        qwen_p = tmp / "qwen_scored_full.parquet"
+        fb_p = tmp / "finbert_scored.parquet"
+        qwen_df.to_parquet(qwen_p, index=False)
+        finbert_df.to_parquet(fb_p, index=False)
+
+        pre_df, morn_df = mod.build_news_buckets(
+            ["20161031", "20161101", "20161102"] + tdates,
+            qwen_path=qwen_p,
+            finbert_path=fb_p,
+            news_dir=news_dir,
+        )
+
+        # AMD|NVDA MUST explode to BOTH AMD and NVDA with true FinBERT fb_score (-0.45, not -0.80)
+        for sym in ("AMD", "NVDA"):
+            row = pre_df[(pre_df["d"] == "20250416") & (pre_df["sym"] == sym)]
+            assert len(row) == 1, f"Missing {sym} from AMD|NVDA explosion!"
+            assert np.isclose(row.iloc[0]["pre_qm"], -0.80)
+            assert np.isclose(row.iloc[0]["pre_fbm"], -0.45)
+
+        # AAPL,MSFT comma-separated backward compatibility also works
+        for sym in ("AAPL", "MSFT"):
+            row = pre_df[(pre_df["d"] == "20250416") & (pre_df["sym"] == sym)]
+            assert len(row) == 1
+            assert np.isclose(row.iloc[0]["pre_fbm"], 0.30)
+
+        # TSLA on 2017-07-03 15:01 ET maps to next trading day 20170705 pre_0925
+        tsla = pre_df[(pre_df["d"] == "20170705") & (pre_df["sym"] == "TSLA")]
+        assert len(tsla) == 1
+        assert np.isclose(tsla.iloc[0]["pre_fbm"], 0.15)
+
+        # META with u=09:27 ET (lag=180s <= 300s) MUST land in morning_0955, NOT pre_0925;
+        # id=42941942 (lag=1800s > 300s) MUST be dropped so morning_0955 has cnt=1 and fbm=0.05
+        assert len(pre_df[(pre_df["d"] == "20250416") & (pre_df["sym"] == "META")]) == 0
+        meta_m = morn_df[(morn_df["d"] == "20250416") & (morn_df["sym"] == "META")]
+        assert len(meta_m) == 1
+        assert meta_m.iloc[0]["morn_cnt"] == 1
+        assert np.isclose(meta_m.iloc[0]["morn_fbm"], 0.05)
+
+        # P0-2: 2016 WTW ticker-reuse row MUST be strictly dropped
+        assert len(pre_df[pre_df["sym"] == "WTW"]) == 0
+        assert len(morn_df[morn_df["sym"] == "WTW"]) == 0
+
+        # P0-2: raw SQ MUST resolve to XYZ via clean_news_record (ignoring stale qwen["symbols"]="SQ")
+        assert len(pre_df[pre_df["sym"] == "SQ"]) == 0
+        xyz_row = pre_df[(pre_df["d"] == "20250416") & (pre_df["sym"] == "XYZ")]
+        assert len(xyz_row) == 1
+        assert np.isclose(xyz_row.iloc[0]["pre_fbm"], 0.25)
+
+
 if __name__ == "__main__":
     test_pessimistic_stop_gap_through()
     test_news_window_boundaries_and_weekend_folding()
     test_0940_event_filter_excludes_morn_only_rows()
     test_built_cache_pit_invariants()
     test_daily_refresh_morning_0935_causal()
+    test_news_window_nyse_halfday_20170703()
+    test_build_news_buckets_pipe_multisymbol_fb_restore_and_updated_at()
     print("ALL CENTURION PIT TESTS PASSED.")

@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import bisect
+import os
 from datetime import datetime, time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 import pandas as pd
@@ -179,6 +183,232 @@ def test_merge_predictions_preserves_ablation_when_missing() -> None:
     assert np.isclose(row_03["pred_no5m_mono"], 0.33)
 
 
+def _load_apex_mod(name: str, filename: str):
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location(name, str(root / filename))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_news_halfday_pre2014_drop_and_parquet_schema() -> None:
+    import gzip
+    import json
+    import tempfile
+    from datetime import date, timezone
+
+    m01 = _load_apex_mod("m01_pit_news", "01_build_universe_and_news_input.py")
+    cal = pd.DatetimeIndex([
+        "2014-01-02",
+        "2014-01-03",
+        "2017-07-03",
+        "2017-07-05",
+        "2017-07-06",
+        "2024-06-03",
+        "2024-06-04",
+    ])
+    cal_dates = [d.date() for d in cal]
+    cal_set = set(cal_dates)
+
+    # 2017-07-03 is NYSE half-day (closes 13:00 ET = 17:00 UTC in EDT)
+    ts_before_half = datetime(2017, 7, 3, 16, 59, 0, tzinfo=timezone.utc)  # 12:59 ET
+    ts_after_half = datetime(2017, 7, 3, 19, 1, 0, tzinfo=timezone.utc)    # 15:01 ET
+    assert m01.map_trade_date(ts_before_half, cal_dates, cal_set=cal_set) == date(2017, 7, 3)
+    assert m01.map_trade_date(ts_after_half, cal_dates, cal_set=cal_set) == date(2017, 7, 5)
+
+    # Pre-2014 record (id=3490756 from 2013-04-11) MUST be strictly dropped (< cal_dates[0])
+    ts_pre2014 = datetime(2013, 4, 11, 15, 0, 0, tzinfo=timezone.utc)
+    assert m01.map_trade_date(ts_pre2014, cal_dates, cal_set=cal_set) is None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        news_dir = tmp / "news"
+        news_dir.mkdir()
+        out_p = tmp / "clean_news_for_finbert.parquet"
+
+        with gzip.open(news_dir / "201304.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": 3490756,
+                "t": "2013-04-11T15:00:00Z",
+                "h": "Caterpillar Reports Strong Dealer Sales",
+                "s": ["CAT", "PEP"],
+                "a": "Benzinga Newsdesk",
+            }) + "\n")
+
+        with gzip.open(news_dir / "201707.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": 9701001,
+                "t": "2017-07-03T19:01:00Z",
+                "h": "Tesla Reports Q2 Deliveries Of 22,000 Vehicles",
+                "s": ["TSLA"],
+                "a": "Benzinga Newsdesk",
+            }) + "\n")
+
+        with gzip.open(news_dir / "202406.jsonl.gz", "wt", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "id": 42941939,
+                "t": "2024-06-03T14:00:00Z",
+                "h": "White House Tightens AI Chip Export Rules Impacting Nvidia and AMD",
+                "s": ["AMD", "NVDA"],
+                "a": "Benzinga Newsdesk",
+            }) + "\n")
+            fh.write(json.dumps({
+                "id": 42941940,
+                "t": "2024-06-03T14:05:00Z",
+                "h": "If You Invested $1000 In Nvidia 10 Years Ago",
+                "s": ["NVDA"],
+                "a": "Benzinga Insights",
+            }) + "\n")
+
+        df = m01.build_clean_news(
+            cal,
+            {"CAT", "PEP", "TSLA", "AMD", "NVDA"},
+            news_dir=news_dir,
+            output_path=out_p,
+        )
+        disk = pd.read_parquet(out_p)
+        assert len(df) == 2 and len(disk) == 2
+        assert 3490756 not in set(disk["id"].tolist())
+        assert 42941940 not in set(disk["id"].tolist())
+        assert {"symbols", "symbols_list", "pit_ts_utc"}.issubset(set(disk.columns))
+
+        tsla_row = disk[disk["id"] == 9701001].iloc[0]
+        assert pd.Timestamp(tsla_row["trade_date"]) == pd.Timestamp("2017-07-05")
+        assert tsla_row["symbols"] == "TSLA"
+        assert list(tsla_row["symbols_list"]) == ["TSLA"]
+        assert pd.notna(tsla_row["pit_ts_utc"])
+
+        chip_row = disk[disk["id"] == 42941939].iloc[0]
+        assert chip_row["symbols"] == "AMD|NVDA"
+        assert list(chip_row["symbols_list"]) == ["AMD", "NVDA"]
+
+
+def test_ticker_reuse_rejection_and_pit_renames() -> None:
+    m01 = _load_apex_mod("m01_pit_reuse", "01_build_universe_and_news_input.py")
+
+    # Reused tickers BEFORE their effective date MUST be rejected (return None)
+    assert m01.resolve_pit_symbol("WTW", "2016-05-01") is None
+    assert m01.resolve_pit_symbol("COR", "2016-05-01") is None
+    assert m01.resolve_pit_symbol("DOC", "2016-05-01") is None
+    assert m01.resolve_pit_symbol("FI", "2016-05-01") is None
+
+    # Pre-rename original tickers and post-reuse tickers MUST resolve cleanly
+    assert m01.resolve_pit_symbol("WLTW", "2016-05-01") == "WTW"
+    assert m01.resolve_pit_symbol("WTW", "2022-06-01") == "WTW"
+    assert m01.resolve_pit_symbol("ABC", "2016-05-01") == "COR"
+    assert m01.resolve_pit_symbol("COR", "2023-10-01") == "COR"
+    assert m01.resolve_pit_symbol("PEAK", "2022-05-01") == "DOC"
+    assert m01.resolve_pit_symbol("DOC", "2024-05-01") == "DOC"
+    assert m01.resolve_pit_symbol("FI", "2023-07-01") == "FISV"
+    assert m01.resolve_pit_symbol("SQ", "2020-05-01") == "XYZ"
+    assert m01.resolve_pit_symbol("BRK/B", "2024-05-01") == "BRK.B"
+
+    # clean_news_record rejects collided 2016 WTW/COR/DOC/FI rows
+    for sym in ("WTW", "COR", "DOC", "FI"):
+        rec = m01.clean_news_record(
+            {
+                "id": 1001,
+                "t": "2016-05-01T14:00:00Z",
+                "h": f"{sym} Reports Quarterly Results",
+                "s": [sym],
+                "a": "Benzinga Newsdesk",
+            },
+            valid_symbols={"WTW", "COR", "DOC", "FISV"},
+            file_ym="201605",
+        )
+        assert rec is None, f"Collided ticker {sym} in 2016 should have been rejected"
+
+
+def test_finbert_score_stdin_contract() -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    m02 = _load_apex_mod("m02_stdin_pit", "02_run_finbert_gpu.py")
+
+    # Fast deterministic unit check of score_records + empty list handling
+    assert m02.score_records([]) == {"model": "ProsusAI/finbert", "scores": []}
+    fake = m02.score_records(
+        [
+            {"id": 1, "headline": "UBS Adjusts Price Target on XRAY to $13 From $17"},
+            {"id": 2, "headline": "Apple Q2 EPS $2.01 Beats $1.94 Estimate"},
+        ],
+        scorer=lambda texts, mdl, bs, dev: np.array(
+            [[0.85, 0.05, 0.10], [0.90, 0.02, 0.08]], dtype=np.float32
+        ),
+    )
+    assert fake["model"] == "ProsusAI/finbert"
+    assert len(fake["scores"]) == 2
+    assert fake["scores"][0]["fb_score"] <= -0.35
+    assert fake["scores"][1]["fb_score"] > 0.80
+
+    # End-to-end CLI --score-stdin check with real ProsusAI/finbert
+    script = Path(__file__).resolve().parent.parent / "02_run_finbert_gpu.py"
+    env = dict(os.environ)
+    env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+    env["OMP_NUM_THREADS"] = "1"
+    payload = [
+        {"id": 101, "headline": "Apple Q2 EPS $2.01 Beats $1.94 Estimate"},
+        {"id": 102, "headline": "UBS Adjusts Price Target on XRAY to $13 From $17"},
+    ]
+    proc = subprocess.run(
+        [sys.executable, str(script), "--score-stdin"],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+        timeout=120,
+    )
+    out = json.loads(proc.stdout)
+    assert out["model"] == "ProsusAI/finbert"
+    assert len(out["scores"]) == 2
+    by_id = {row["id"]: row for row in out["scores"]}
+    for nid in (101, 102):
+        row = by_id[nid]
+        assert {"id", "p_pos", "p_neg", "p_neu", "fb_score"}.issubset(set(row.keys()))
+        assert abs((row["p_pos"] + row["p_neg"] + row["p_neu"]) - 1.0) < 1e-3
+    assert by_id[102]["fb_score"] <= -0.35
+
+
+def test_symbols_json_schema_path_and_bbby_exclusion() -> None:
+    """P1-2 regression: universes/symbols.json kind=='rename'->'to', exclude BBBY & missing-CSV targets."""
+    import json
+    import tempfile
+
+    m01 = _load_apex_mod("m01_syms_json", "01_build_universe_and_news_input.py")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        (tmp / "universes").mkdir()
+        (tmp / "ib").mkdir()
+        (tmp / "ib" / "NEWCO_1d_10y.csv").write_text("date,open,high,low,close,volume\n" + "20250102,10,11,9,10,1000\n" * 10, encoding="utf-8")
+        (tmp / "ib" / "NXH_1d_10y.csv").write_text("date,open,high,low,close,volume\n" + "20250102,10,11,9,10,1000\n" * 10, encoding="utf-8")
+        (tmp / "universes" / "symbols.json").write_text(
+            json.dumps({
+                "OLDCO": {"kind": "rename", "to": "NEWCO"},
+                "BBBY": {"kind": "rename", "to": "NXH"},
+                "GHOST": {"kind": "rename", "to": "NO_CSV_TARGET"},
+            }),
+            encoding="utf-8",
+        )
+        orig_data = m01.CBQ_DATA
+        try:
+            m01.CBQ_DATA = tmp
+            rmap = m01.load_rename_map()
+            assert rmap.get("OLDCO") == "NEWCO"
+            assert "BBBY" not in rmap
+            assert "GHOST" not in rmap
+
+            extra = m01._load_extra_news_renames(valid_cols={"NEWCO", "NXH"})
+            assert extra == {"OLDCO": "NEWCO"}
+        finally:
+            m01.CBQ_DATA = orig_data
+
+
 if __name__ == "__main__":
     test_corrupt_para_filtered()
     test_news_1600_et_cutoff()
@@ -189,4 +419,7 @@ if __name__ == "__main__":
     test_tail_unlabeled_dates_have_valid_predictions()
     test_master_incremental_mkt_z_matches_full()
     test_merge_predictions_preserves_ablation_when_missing()
+    test_news_halfday_pre2014_drop_and_parquet_schema()
+    test_ticker_reuse_rejection_and_pit_renames()
+    test_finbert_score_stdin_contract()
     print("ALL US APEX PIT TESTS PASSED!")

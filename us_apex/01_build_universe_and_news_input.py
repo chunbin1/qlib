@@ -2,27 +2,31 @@
 from __future__ import annotations
 
 import argparse
-import bisect
 import concurrent.futures
 import gzip
 import json
 import os
-import re
+import sys
 import time
 from collections.abc import Callable
-from datetime import datetime, time as dtime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import yaml
 
-CBQ_DATA = Path("/Users/lee/code/cb-quant/data")
+CBQ_ROOT = Path(os.getenv("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
+_CBQ_SRC = CBQ_ROOT / "src"
+if _CBQ_SRC.is_dir() and str(_CBQ_SRC) not in sys.path:
+    sys.path.insert(0, str(_CBQ_SRC))
+
+from cb_quant import news_core
+
+CBQ_DATA = Path(os.getenv("CBQ_DATA_DIR", str(CBQ_ROOT / "data"))).expanduser()
 CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-ET = ZoneInfo("America/New_York")
+ET = news_core.ET
 START_DATE = "2014-01-01"
 MACRO_ETFS = ["SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM"]
 
@@ -35,15 +39,36 @@ RENAMES: dict[str, str] = {
 RENAME_DEPTH = 3
 
 
+def _symbols_json_path() -> Path | None:
+    for p in (CBQ_DATA / "universes" / "symbols.json", CBQ_DATA / "symbols.json"):
+        if p.is_file():
+            return p
+    return None
+
+
+def _extract_rename_target(info: object) -> str | None:
+    if not isinstance(info, dict):
+        return None
+    if info.get("kind") == "rename" and info.get("to"):
+        return str(info["to"]).strip().upper()
+    if info.get("rename"):
+        return str(info["rename"]).strip().upper()
+    return None
+
+
 def load_rename_map() -> dict[str, str]:
     table = dict(RENAMES)
-    sym_path = CBQ_DATA / "symbols.json"
-    if sym_path.is_file():
+    sym_path = _symbols_json_path()
+    if sym_path is not None:
         try:
             raw = json.loads(sym_path.read_text(encoding="utf-8"))
             for old, info in (raw or {}).items():
-                if isinstance(info, dict) and info.get("rename"):
-                    table[str(old).strip().upper()] = str(info["rename"]).strip().upper()
+                target = _extract_rename_target(info)
+                k = str(old).strip().upper()
+                if not k or not target or k == "BBBY":
+                    continue
+                if pick_best_daily_file(target) is not None:
+                    table[k] = target
         except Exception:
             pass
     return table
@@ -70,29 +95,38 @@ def _to_parquet_atomic(df: pd.DataFrame, path: Path, *, index: bool = False) -> 
     df.to_parquet(tmp, index=index)
     tmp.replace(path)
 
-NOISE_RE = re.compile(
-    r"Invested .* In|Would Be Worth|10 Years Ago|20 Years Ago|5 Years Ago|If You Invested|"
-    r"Ex-Dividend|Dividend Date|Porsche|Net Worth|Fun Fact|Here's How Much|"
-    r"Earnings Preview|Preview:|A Preview Of|Earnings Outlook For|Unusual Options|Options Activity|"
-    r"Short Interest|Whales|Analyst Ratings for|Analysts Have This to Say|What Analysts Are Saying|"
-    r"Price Over Earnings|P/E|Looking Into|A Look Into|How Is The Market Feeling|Stands With Analysts|"
-    r"Analyst Expectations for|Earnings Scheduled|Stocks Moving|Mid-Day|Mid-Afternoon|Pre-Market|"
-    r"Premarket|After-Hours|Movers|Trading Higher|Trading Lower|Shares Are|Final Trades|"
-    r"Insiders Are|Stocks To Watch|\d+ Stocks|Market Update|What's Going On With|Why .* Shares|"
-    r"Here's Why|Is It Time|Should You|Benzinga's|Price Action:|Technical Alert|Debt\b|Market Cap|"
-    r"Dividend Yield|Peers|Short Sellers",
-    re.I,
-)
-BOT_AUTHORS = {"Benzinga Insights", "Benzinga Neuro"}
-EARN_RE = re.compile(
-    r"\b(?:Q[1-4]|EPS|Earnings|Sales|Revenues?|Guidance|Outlook|Forecast)\b.*\b(?:Beats?|Miss(?:es)?|Raises?|Lowers?|Cuts?|Reports?|Tops?|In-Line)\b"
-    r"|\bReports Q[1-4]\b|\bRaises (?:FY|Guidance|Outlook)|\bCuts (?:FY|Guidance|Outlook)",
-    re.I,
-)
-ANALYST_RE = re.compile(
-    r"\b(?:Upgrades?|Downgrades?|Price Target|Initiates|Maintains|Reiterates|Outperform|Overweight|Underperform|Underweight)\b",
-    re.I,
-)
+NOISE_RE = news_core.NOISE_RE
+BOT_AUTHORS = news_core.BOT_AUTHORS
+ROUNDUP_MAX_SYMBOLS = news_core.ROUNDUP_MAX_SYMBOLS
+EARN_RE = news_core.EARN_RE
+ANALYST_RE = news_core.ANALYST_RE
+resolve_pit_symbol = news_core.resolve_pit_symbol
+clean_news_record = news_core.clean_news_record
+map_trade_date = news_core.map_trade_date
+
+
+def _load_extra_news_renames(valid_cols: set[str] | None = None) -> dict[str, str] | None:
+    sym_path = _symbols_json_path()
+    if sym_path is None:
+        return None
+    extra: dict[str, str] = {}
+    pit_known = set(getattr(news_core, "PIT_RENAMES", ()))
+    try:
+        raw = json.loads(sym_path.read_text(encoding="utf-8"))
+        for old, info in (raw or {}).items():
+            target = _extract_rename_target(info)
+            k = str(old).strip().upper()
+            if not k or not target or k == "BBBY" or k in pit_known:
+                continue
+            if valid_cols is not None:
+                if target not in valid_cols:
+                    continue
+            elif pick_best_daily_file(target) is None:
+                continue
+            extra[k] = target
+    except Exception:
+        return None
+    return extra or None
 
 
 def pick_best_daily_file(sym: str) -> Path | None:
@@ -343,27 +377,24 @@ def build_clean_news(
     calendar: pd.DatetimeIndex,
     valid_cols: set[str],
     rename: Callable[[str], str] | None = None,
-) -> None:
+    *,
+    news_dir: Path | None = None,
+    output_path: Path | None = None,
+    extra_renames: dict[str, str] | None = None,
+    reject_edited_lag_sec: float = 300.0,
+) -> pd.DataFrame:
     t0 = time.time()
-    ren = rename or make_renamer()
+    del rename  # News PIT ticker resolution is governed by cb_quant.news_core.
     cal_dates = [d.date() for d in calendar]
     cal_set = set(cal_dates)
-
-    def map_td(utc_str: str) -> pd.Timestamp | None:
-        try:
-            dt_utc = datetime.fromisoformat(utc_str.replace("Z", "+00:00"))
-        except Exception:
-            return None
-        dt_et = dt_utc.astimezone(ET)
-        d = dt_et.date()
-        if d in cal_set and dt_et.time() < dtime(16, 0, 0):
-            return pd.Timestamp(d)
-        idx = bisect.bisect_right(cal_dates, d)
-        return pd.Timestamp(cal_dates[idx]) if idx < len(cal_dates) else None
+    eff_extra_renames = _load_extra_news_renames(valid_cols=valid_cols) if extra_renames is None else extra_renames
+    src_dir = news_dir if news_dir is not None else (CBQ_DATA / "news")
+    out_path = output_path if output_path is not None else (CACHE_DIR / "clean_news_for_finbert.parquet")
 
     seen: set[int] = set()
-    records = []
-    for f in sorted((CBQ_DATA / "news").glob("20*.jsonl.gz")):
+    records: list[dict[str, object]] = []
+    for f in sorted(src_dir.glob("20*.jsonl.gz")):
+        file_ym = f.name[:6] if len(f.name) >= 6 and f.name[:6].isdigit() else None
         with gzip.open(f, "rt", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 if not line.strip():
@@ -372,35 +403,50 @@ def build_clean_news(
                     obj = json.loads(line)
                 except Exception:
                     continue
-                nid = obj.get("id")
+                raw_id = obj.get("id")
+                if raw_id is None:
+                    continue
+                try:
+                    nid = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
                 if nid in seen:
                     continue
+                rec = news_core.clean_news_record(
+                    obj,
+                    valid_symbols=valid_cols,
+                    file_ym=file_ym,
+                    reject_edited_lag_sec=reject_edited_lag_sec,
+                    extra_renames=eff_extra_renames,
+                )
+                if rec is None:
+                    continue
+                pit_ts = rec["pit_ts_utc"]
+                td_date = news_core.map_trade_date(pit_ts, cal_dates, cal_set=cal_set)
+                if td_date is None:
+                    continue
+                rel = list(rec["symbols"])
                 seen.add(nid)
-                syms = [ren(s) for s in (obj.get("s") or []) if str(s).strip()]
-                if not syms or len(syms) >= 4:
-                    continue
-                rel = list(dict.fromkeys(s for s in syms if s in valid_cols))
-                if not rel:
-                    continue
-                h = (obj.get("h") or "").strip()
-                a = (obj.get("a") or "").strip()
-                if not h or a in BOT_AUTHORS or NOISE_RE.search(h):
-                    continue
-                td = map_td(obj.get("t") or "")
-                if td is None:
-                    continue
                 records.append({
-                    "id": int(nid),
-                    "trade_date": td,
+                    "id": int(rec["id"]),
+                    "trade_date": pd.Timestamp(td_date),
+                    "pit_ts_utc": pd.Timestamp(pit_ts),
                     "symbols": "|".join(rel),
-                    "headline": h,
-                    "author": a,
-                    "is_earnings": bool(EARN_RE.search(h)),
-                    "is_analyst": bool(ANALYST_RE.search(h)),
+                    "symbols_list": rel,
+                    "headline": rec["headline"],
+                    "author": rec["author"],
+                    "is_earnings": bool(rec["is_earnings"]),
+                    "is_analyst": bool(rec["is_analyst"]),
                 })
-    news_df = pd.DataFrame(records)
-    _to_parquet_atomic(news_df, CACHE_DIR / "clean_news_for_finbert.parquet")
-    print(f"[News] Saved clean_news_for_finbert.parquet ({len(news_df):,} unique hard headlines) in {time.time() - t0:.1f}s")
+
+    cols = [
+        "id", "trade_date", "pit_ts_utc", "symbols", "symbols_list",
+        "headline", "author", "is_earnings", "is_analyst",
+    ]
+    news_df = pd.DataFrame(records, columns=cols)
+    _to_parquet_atomic(news_df, out_path)
+    print(f"[News] Saved {out_path.name} ({len(news_df):,} unique hard headlines) in {time.time() - t0:.1f}s")
+    return news_df
 
 
 def main() -> None:

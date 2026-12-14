@@ -11,23 +11,29 @@ Strict PIT invariants:
 """
 from __future__ import annotations
 
-import bisect
-import glob
 import gzip
 import json
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
-ET = ZoneInfo("America/New_York")
+_CBQ_ROOT = Path(os.getenv("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
+_CBQ_SRC = _CBQ_ROOT / "src"
+if _CBQ_SRC.is_dir() and str(_CBQ_SRC) not in sys.path:
+    sys.path.insert(0, str(_CBQ_SRC))
+
+from cb_quant import news_core
+
+ET = news_core.ET
 APEX_CACHE = Path(os.getenv("QLIB_US_APEX_CACHE", "~/.qlib/us_apex_cache")).expanduser()
 EXP_DIR = Path(os.getenv("QLIB_US_APEX_EXP", "~/.qlib/us_apex_exp")).expanduser()
 CENTURION_CACHE = Path(os.getenv("QLIB_US_CENTURION_CACHE", "~/.qlib/us_centurion_cache")).expanduser()
-_CBQ_DATA_ROOT = Path(os.getenv("CBQ_DATA_DIR", "~/code/cb-quant/data")).expanduser()
+_CBQ_DATA_ROOT = Path(os.getenv("CBQ_DATA_DIR", str(_CBQ_ROOT / "data"))).expanduser()
 IB_DIR = Path(os.getenv("CBQ_IB_DIR", str(_CBQ_DATA_ROOT / "ib"))).expanduser()
 ALPACA_DIR = Path(os.getenv("CBQ_ALPACA_DIR", str(_CBQ_DATA_ROOT / "alpaca"))).expanduser()
 NEWS_DIR = Path(os.getenv("CBQ_NEWS_DIR", str(_CBQ_DATA_ROOT / "news"))).expanduser()
@@ -83,53 +89,129 @@ def assign_news_window(
 ) -> tuple[list[str], list[str]]:
     """Assign each ET timestamp to strictly causal `pre_0925` or `morning_0955` buckets.
 
-    Rules:
-    - Trading day <= 09:25:00 ET -> same-day `pre_0925`
-    - Trading day 09:25:01..09:55:00 ET -> same-day `morning_0955`
-    - Trading day >= 16:00:00 ET -> next trading day's `pre_0925`
-    - Non-trading day (weekend/holiday) at any time -> next trading day's `pre_0925`
-    - Trading day 09:55:01..15:59:59 ET -> excluded from morning buckets
+    Delegates to `cb_quant.news_core.assign_centurion_window` so NYSE 13:00 ET
+    early-close half-days and regular 16:00 ET closes share one Single Source of Truth.
     """
-    tdate_set = set(all_tdates)
-    pre_d: list[str] = []
-    morn_d: list[str] = []
-    for ds, hms in zip(et_dates, et_hms):
-        ds_s = str(ds)
-        hms_i = int(hms)
-        if ds_s not in tdate_set:
-            idx = bisect.bisect_right(all_tdates, ds_s)
-            pre_d.append(all_tdates[idx] if idx < len(all_tdates) else "")
-            morn_d.append("")
-        elif hms_i <= 92500:
-            pre_d.append(ds_s)
-            morn_d.append("")
-        elif hms_i >= 160000:
-            idx = bisect.bisect_right(all_tdates, ds_s)
-            pre_d.append(all_tdates[idx] if idx < len(all_tdates) else "")
-            morn_d.append("")
-        elif 92501 <= hms_i <= 95500:
-            pre_d.append("")
-            morn_d.append(ds_s)
-        else:
-            pre_d.append("")
-            morn_d.append("")
-    return pre_d, morn_d
+    return news_core.assign_centurion_window(
+        [str(d) for d in et_dates],
+        [int(h) for h in et_hms],
+        list(all_tdates),
+    )
 
 
-def build_news_buckets(all_tdates: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load Qwen+FinBERT news scores joined with exact UTC publish timestamps (`t`) -> ET causal windows."""
-    qwen = pd.read_parquet(EXP_DIR / "exp_b/qwen_scored_full.parquet")
-    id_to_ts: dict[int, str] = {}
-    for ym_f in sorted(NEWS_DIR.glob("20*.jsonl.gz")):
+def _restore_true_fb_score(qwen: pd.DataFrame, finbert_path: Path | None = None) -> pd.DataFrame:
+    """When qwen_scored_full.parquet has fb_score overwritten by qwen_raw, join true FinBERT fb_score by id."""
+    if qwen.empty or "qwen_raw" not in qwen.columns:
+        return qwen
+    fb_p = finbert_path if finbert_path is not None else (APEX_CACHE / "finbert_scored.parquet")
+    if not fb_p.is_file():
+        return qwen
+
+    needs_fix = "fb_score" not in qwen.columns
+    if not needs_fix:
+        qr = pd.to_numeric(qwen["qwen_raw"], errors="coerce")
+        fb = pd.to_numeric(qwen["fb_score"], errors="coerce")
+        valid = qr.notna() & fb.notna()
+        if valid.any():
+            same_rate = float(np.isclose(qr[valid], fb[valid], atol=1e-6).mean())
+            needs_fix = same_rate > 0.90
+
+    if not needs_fix:
+        return qwen
+
+    fb_df = pd.read_parquet(fb_p, columns=["id", "fb_score"]).drop_duplicates(subset=["id"], keep="last")
+    fb_map = fb_df.set_index("id")["fb_score"]
+    out = qwen.copy()
+    joined = out["id"].map(fb_map)
+    if "fb_score" in out.columns:
+        out["fb_score"] = joined.where(joined.notna(), out["fb_score"])
+    else:
+        out["fb_score"] = joined
+    return out
+
+
+def _load_extra_news_renames() -> dict[str, str] | None:
+    sym_path = _CBQ_DATA_ROOT / "universes" / "symbols.json"
+    if not sym_path.is_file():
+        sym_path = _CBQ_DATA_ROOT / "symbols.json"
+    if not sym_path.is_file():
+        return None
+    extra: dict[str, str] = {}
+    pit_known = set(getattr(news_core, "PIT_RENAMES", ()))
+    try:
+        raw = json.loads(sym_path.read_text(encoding="utf-8"))
+        for old, info in (raw or {}).items():
+            if not isinstance(info, dict):
+                continue
+            target = info.get("to") if info.get("kind") == "rename" else info.get("rename")
+            if not target:
+                continue
+            k = str(old).strip().upper()
+            v = str(target).strip().upper()
+            if k and v and k != "BBBY" and k not in pit_known:
+                extra[k] = v
+    except Exception:
+        return None
+    return extra or None
+
+
+def build_news_buckets(
+    all_tdates: list[str],
+    *,
+    qwen_path: Path | None = None,
+    finbert_path: Path | None = None,
+    news_dir: Path | None = None,
+    extra_renames: dict[str, str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load Qwen+FinBERT news scores joined with PIT-cleaned raw news -> ET causal windows."""
+    qp = qwen_path if qwen_path is not None else (EXP_DIR / "exp_b/qwen_scored_full.parquet")
+    nd = news_dir if news_dir is not None else NEWS_DIR
+    eff_extra_renames = _load_extra_news_renames() if extra_renames is None else extra_renames
+
+    qwen = pd.read_parquet(qp)
+    qwen = _restore_true_fb_score(qwen, finbert_path=finbert_path)
+
+    seen_ids: set[int] = set()
+    id_to_ts: dict[int, datetime] = {}
+    id_to_syms: dict[int, list[str]] = {}
+    for ym_f in sorted(nd.glob("20*.jsonl.gz")):
         ym = ym_f.name[:6]
-        if not ("201609" <= ym <= "202612"):
+        if ym < "201609":
             continue
-        with gzip.open(ym_f, "rt", encoding="utf-8") as fp:
+        with gzip.open(ym_f, "rt", encoding="utf-8", errors="replace") as fp:
             for line in fp:
-                o = json.loads(line)
-                id_to_ts[int(o["id"])] = str(o["t"])
+                if not line.strip():
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                raw_id = o.get("id")
+                if raw_id is None:
+                    continue
+                try:
+                    nid = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if nid in seen_ids:
+                    continue
+                seen_ids.add(nid)
+                rec = news_core.clean_news_record(
+                    o,
+                    file_ym=ym,
+                    reject_edited_lag_sec=300.0,
+                    extra_renames=eff_extra_renames,
+                )
+                if rec is None:
+                    continue
+                id_to_ts[nid] = rec["pit_ts_utc"]
+                id_to_syms[nid] = rec["symbols"]
 
     qwen = qwen[qwen["id"].isin(id_to_ts)].copy()
+    if qwen.empty:
+        empty = pd.DataFrame(columns=["d", "sym"])
+        return empty, empty
+
     et_t = pd.to_datetime(qwen["id"].map(id_to_ts), utc=True).dt.tz_convert(ET)
     qwen["is_earnings"] = qwen["is_earnings"].astype(float)
     qwen["is_analyst"] = qwen["is_analyst"].astype(float)
@@ -145,12 +227,11 @@ def build_news_buckets(all_tdates: list[str]) -> tuple[pd.DataFrame, pd.DataFram
         s2 = sub[(sub[d_col] >= START_DATE) & (sub[d_col] <= END_DATE)].copy()
         if s2.empty:
             return pd.DataFrame(columns=["d", "sym"])
-        if isinstance(s2["symbols"].iloc[0], str):
-            s2["sym"] = s2["symbols"].str.split(",")
-        else:
-            s2["sym"] = s2["symbols"]
+        s2["sym"] = s2["id"].map(id_to_syms)
         s2 = s2.explode("sym")
-        s2["sym"] = s2["sym"].astype(str).str.strip()
+        s2 = s2[s2["sym"].notna() & (s2["sym"] != "")].copy()
+        if s2.empty:
+            return pd.DataFrame(columns=["d", "sym"])
         g = (
             s2.groupby([d_col, "sym"], as_index=False)
             .agg(

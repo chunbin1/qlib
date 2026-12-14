@@ -2,10 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import os
 import re
+import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 import pandas as pd
@@ -59,24 +67,56 @@ def _pick_device() -> str:
     return "cpu"
 
 
-def _score_headlines(texts: list[str], model_name: str, batch_size: int, device: str) -> np.ndarray:
-    if not texts:
-        return np.zeros((0, 3), dtype=np.float32)
+_FINBERT_CACHE: dict[tuple[str, str], tuple[Any, Any]] = {}
+
+
+def _load_finbert(model_name: str, device: str):
+    key = (model_name, device)
+    cached = _FINBERT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    try:
+        tok = AutoTokenizer.from_pretrained(model_name, local_files_only=True)
+        mdl = AutoModelForSequenceClassification.from_pretrained(model_name, local_files_only=True).to(device).eval()
+        _FINBERT_CACHE[key] = (tok, mdl)
+        return tok, mdl
+    except Exception:
+        pass
 
     try:
         tok = AutoTokenizer.from_pretrained(model_name)
         mdl = AutoModelForSequenceClassification.from_pretrained(model_name).to(device).eval()
+        _FINBERT_CACHE[key] = (tok, mdl)
+        return tok, mdl
     except Exception as e:
-        print(f"[FinBERT] Direct HF failed ({e}), retrying via hf-mirror.com...")
+        print(f"[FinBERT] Direct HF failed ({e}), retrying via hf-mirror.com...", file=sys.stderr)
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
         tok = AutoTokenizer.from_pretrained(model_name, mirror="https://hf-mirror.com")
         mdl = AutoModelForSequenceClassification.from_pretrained(model_name).to(device).eval()
+        _FINBERT_CACHE[key] = (tok, mdl)
+        return tok, mdl
+
+
+def _score_headlines(
+    texts: list[str],
+    model_name: str,
+    batch_size: int,
+    device: str,
+    *,
+    log_stream: Any = None,
+) -> np.ndarray:
+    if not texts:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    stream = sys.stdout if log_stream is None else log_stream
+    tok, mdl = _load_finbert(model_name, device)
 
     id2label = {int(k): v.lower() for k, v in mdl.config.id2label.items()}
     pos_idx = next(k for k, v in id2label.items() if "pos" in v)
     neg_idx = next(k for k, v in id2label.items() if "neg" in v)
     neu_idx = next(k for k, v in id2label.items() if "neu" in v)
-    print(f"[FinBERT] Device={device}, id2label={id2label}, scoring {len(texts):,} headlines...")
+    print(f"[FinBERT] Device={device}, id2label={id2label}, scoring {len(texts):,} headlines...", file=stream)
 
     t0 = time.time()
     n = len(texts)
@@ -92,8 +132,60 @@ def _score_headlines(texts: list[str], model_name: str, batch_size: int, device:
             probs_all[start : start + len(batch), 1] = probs[:, neg_idx]
             probs_all[start : start + len(batch), 2] = probs[:, neu_idx]
             if (start // batch_size) % 100 == 0 and n > batch_size:
-                print(f"  processed {min(start + batch_size, n):,}/{n:,} ({time.time() - t0:.1f}s)")
+                print(f"  processed {min(start + batch_size, n):,}/{n:,} ({time.time() - t0:.1f}s)", file=stream)
     return probs_all
+
+
+def score_records(
+    records: list[dict[str, Any]],
+    *,
+    model_name: str = "ProsusAI/finbert",
+    batch_size: int = 256,
+    device: str | None = None,
+    scorer: Callable[[list[str], str, int, str], np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Score [{"id": int, "headline": str}, ...] with FinBERT + price-target calibration.
+
+    All diagnostics are redirected to sys.stderr so stdout remains clean JSON.
+    """
+    if not isinstance(records, list):
+        raise ValueError("Expected a JSON list of {'id': int, 'headline': str} records")
+
+    headlines = [str(item.get("headline") or "") for item in records]
+    ids = [int(item["id"]) for item in records]
+    if not records:
+        return {"model": model_name, "scores": []}
+
+    eff_device = device or _pick_device()
+    eff_bs = 512 if eff_device == "cuda" else batch_size
+    with contextlib.redirect_stdout(sys.stderr):
+        if scorer is not None:
+            probs = scorer(headlines, model_name, eff_bs, eff_device)
+        else:
+            probs = _score_headlines(headlines, model_name, eff_bs, eff_device, log_stream=sys.stderr)
+
+    scores: list[dict[str, Any]] = []
+    for i, (nid, hl) in enumerate(zip(ids, headlines)):
+        pp = float(probs[i, 0])
+        pn = float(probs[i, 1])
+        pu = float(probs[i, 2])
+        fb = calibrate_price_target_score(hl, pp - pn)
+        scores.append({
+            "id": nid,
+            "p_pos": pp,
+            "p_neg": pn,
+            "p_neu": pu,
+            "fb_score": float(fb),
+        })
+    return {"model": model_name, "scores": scores}
+
+
+def _run_score_stdin(model_name: str, batch_size: int) -> None:
+    raw_in = sys.stdin.read().strip()
+    payload = json.loads(raw_in) if raw_in else []
+    result = score_records(payload, model_name=model_name, batch_size=batch_size)
+    sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def main() -> None:
@@ -102,9 +194,14 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=CACHE_DIR / "finbert_scored.parquet")
     parser.add_argument("--existing", type=Path, default=None, help="Existing finbert_scored.parquet for incremental reuse")
     parser.add_argument("--incremental", action="store_true", help="Reuse cached scores by news id")
+    parser.add_argument("--score-stdin", action="store_true", help="Read JSON headlines from stdin and write FinBERT scores JSON to stdout")
     parser.add_argument("--model", default="ProsusAI/finbert")
     parser.add_argument("--batch-size", type=int, default=256)
     args = parser.parse_args()
+
+    if args.score_stdin:
+        _run_score_stdin(args.model, args.batch_size)
+        return
 
     t0 = time.time()
     df = pd.read_parquet(args.input)
@@ -152,7 +249,11 @@ def main() -> None:
             cal_hits += 1
         cal_score[i] = csc
 
-    out = df[["id", "trade_date", "symbols", "is_earnings", "is_analyst"]].copy()
+    keep_cols = ["id", "trade_date", "symbols", "is_earnings", "is_analyst"]
+    for extra in ("symbols_list", "pit_ts_utc"):
+        if extra in df.columns:
+            keep_cols.append(extra)
+    out = df[keep_cols].copy()
     out["p_pos"] = p_pos
     out["p_neg"] = p_neg
     out["p_neu"] = p_neu
