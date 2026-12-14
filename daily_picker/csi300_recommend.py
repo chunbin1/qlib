@@ -783,6 +783,9 @@ def build_ranking_table(
     if has_both and blend in ("zscore70", "zscore50", "rank50", "rank70"):
         primary_col = f"{blend}_rank"
         primary_score_col = f"{blend}_score"
+    elif has_both and blend == "v3_v1_open50":
+        primary_col = "zscore70_rank"
+        primary_score_col = "zscore70_score"
     elif "transformer_rank" in df.columns and blend != "lightgbm":
         primary_col = "transformer_rank"
         primary_score_col = "transformer_score"
@@ -883,6 +886,7 @@ BLEND_LABELS = {
     "rank70_rank": "双模型综合评分 Rank 70/30（70% Transformer + 30% LightGBM）",
     "transformer_rank": "Transformer 单模型（20因子×20日序列）",
     "lightgbm_rank": "LightGBM 单模型（Alpha158 全量158因子）",
+    "v3_v1_open50_rank": "V3+V1 Open 50/50（进攻稳健主力 · 次日开盘）",
 }
 
 
@@ -1033,9 +1037,9 @@ def main() -> None:
     parser.add_argument("--model", choices=["both", "transformer", "lightgbm"], default="both", help="运行的模型（默认 both）")
     parser.add_argument(
         "--blend",
-        choices=["zscore70", "rank50", "zscore50", "rank70", "transformer", "lightgbm"],
+        choices=["zscore70", "rank50", "zscore50", "rank70", "transformer", "lightgbm", "v3_v1_open50"],
         default="zscore70",
-        help="主排序综合评分方式（默认 zscore70；Top20 集中持仓推荐 rank50）",
+        help="主排序综合评分方式（默认 zscore70；Top20 进攻稳健主力推荐 v3_v1_open50）",
     )
     parser.add_argument("--topk", type=int, default=50, help="组合持股数（默认 50，与动态池最优回测口径一致）")
     parser.add_argument("--n-drop", type=int, default=5, help="单日最大换股数（默认 5）")
@@ -1109,6 +1113,64 @@ def main() -> None:
     )
     holdings = load_holdings(args.holdings, picker_dir)
 
+    md_path = out_dir / f"picks_{eval_date}.md"
+    csv_path = out_dir / f"picks_{eval_date}.csv"
+    tmp_csv = csv_path.with_name(f".{csv_path.name}.tmp.{os.getpid()}")
+    df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
+    os.replace(tmp_csv, csv_path)
+
+    # Refresh V3+V1 Open50/50 live signals & enrich picks CSV when V3 live-fold models are installed
+    v3_models_dir = Path(os.environ.get("CSI300_V3_MODELS_DIR", "~/.qlib/csi300_v2_models")).expanduser()
+    v3_cache_dir = Path(os.environ.get("CSI300_V3_CACHE_DIR", "~/.qlib/csi300_v2_cache")).expanduser()
+    v3_script = repo_root / "csi300_v2" / "export_v3_live.py"
+    _out_str = str(out_dir.resolve())
+    _is_tmp_out = _out_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
+    _require_v3 = args.blend == "v3_v1_open50"
+
+    if _require_v3 or (not _is_tmp_out and (v3_models_dir / "v3_live_meta.json").is_file() and v3_script.is_file()):
+        if _require_v3 and not ((v3_models_dir / "v3_live_meta.json").is_file() and v3_script.is_file()):
+            raise RuntimeError(
+                f"--blend v3_v1_open50 需要已安装的 V3 实盘模型与导出脚本，但缺失: "
+                f"meta={v3_models_dir / 'v3_live_meta.json'}, script={v3_script}"
+            )
+        try:
+            sys.path.insert(0, str(repo_root / "csi300_v2"))
+            import export_v3_live as ev3
+
+            v3_res = ev3.run_export(
+                qlib_data_dir=qlib_dir,
+                cache_dir=v3_cache_dir,
+                models_dir=v3_models_dir,
+                rolling_dir=Path("~/.qlib/models/rolling_2020_2026").expanduser(),
+                small_cap_panels_dir=Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser(),
+                picks_dir=out_dir,
+                end_date=eval_date,
+                enrich_picks=True,
+            )
+            print(
+                f"[V3] 已同步 V3+V1 Open50/50 实时信号至 {v3_res['date_max']} "
+                f"（耗时 {v3_res['elapsed_sec']}s，已补齐 {len(v3_res['enriched_picks_dates'])} 日 CSV）",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            if _require_v3:
+                raise RuntimeError(f"--blend v3_v1_open50 实时信号同步失败，禁止静默降级为 V1：{exc}") from exc
+            print(f"[警告] V3+V1 Open50/50 实时信号同步失败（不影响 V1 推荐）：{exc}", file=sys.stderr)
+
+    if _require_v3:
+        enriched_df = pd.read_csv(csv_path, encoding="utf-8-sig")
+        if (
+            "v3_v1_open50_rank" not in enriched_df.columns
+            or "v3_v1_open50_score" not in enriched_df.columns
+            or enriched_df["v3_v1_open50_rank"].notna().sum() == 0
+        ):
+            raise RuntimeError(
+                f"--blend v3_v1_open50 导出后 {csv_path.name} 仍缺少有效 v3_v1_open50_rank/score，禁止静默降级！"
+            )
+        df = enriched_df.sort_values(["v3_v1_open50_rank", "avg_rank"]).reset_index(drop=True)
+        primary_col = "v3_v1_open50_rank"
+        primary_score_col = "v3_v1_open50_score"
+
     report_md = format_markdown_report(
         eval_date=eval_date,
         fetch_info=fetch_info,
@@ -1121,11 +1183,9 @@ def main() -> None:
         primary_score_col=primary_score_col,
         model_meta=model_meta,
     )
-
-    md_path = out_dir / f"picks_{eval_date}.md"
-    csv_path = out_dir / f"picks_{eval_date}.csv"
-    md_path.write_text(report_md, encoding="utf-8")
-    df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    tmp_md = md_path.with_name(f".{md_path.name}.tmp.{os.getpid()}")
+    tmp_md.write_text(report_md, encoding="utf-8")
+    os.replace(tmp_md, md_path)
 
     print(f"[3/3] 已生成报告：\n  - {md_path}\n  - {csv_path}\n", file=sys.stderr)
     print(report_md)
