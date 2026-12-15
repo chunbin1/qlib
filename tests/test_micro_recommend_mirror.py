@@ -379,3 +379,54 @@ def test_mirror_output_files_atomically_replaces_dangling_symlink(tmp_path: Path
     assert copied == [dangling]
     assert not dangling.is_symlink()
     assert dangling.read_text(encoding="utf-8") == "code\nSZ000001\n"
+
+
+def test_micro_recommend_use_data_hub_forwards_patch_flag_and_extends_v1_preds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2 regression: --use-data-hub forwards allow_snapshot_patch and calls extend_rolling_oos_preds."""
+    cache_dir, models_dir, date_str = _build_micro_recommend_fixture(tmp_path)
+    out_dir = tmp_path / "out"
+    rolling_dir = tmp_path / "rolling"
+    rolling_dir.mkdir(parents=True, exist_ok=True)
+    v2_cache_dir = tmp_path / "v2_cache"
+    v2_models_dir = tmp_path / "v2_models"
+
+    captured_hub: dict[str, object] = {}
+    captured_ext: dict[str, object] = {}
+
+    def _fake_update_micro_panels(**kwargs: object) -> dict[str, object]:
+        captured_hub.update(kwargs)
+        return {"final_end_date": date_str, "appended_dates": [date_str]}
+
+    def _fake_extend_rolling_oos_preds(cdir: Path, **kwargs: object) -> list[str]:
+        captured_ext["cdir"] = cdir
+        captured_ext.update(kwargs)
+        return [date_str]
+
+    import cn_data_hub.pipelines.micro_panels as mp_mod
+
+    monkeypatch.setattr(mp_mod, "update_micro_panels", _fake_update_micro_panels)
+    monkeypatch.setattr(micro_recommend, "extend_rolling_oos_preds", _fake_extend_rolling_oos_preds)
+
+    csv_path = micro_recommend.generate_micro_picks(
+        out_dir=out_dir,
+        target_date=date_str,
+        cache_dir=cache_dir,
+        models_dir=models_dir,
+        rolling_dir=rolling_dir,
+        v2_cache_dir=v2_cache_dir,
+        v2_models_dir=v2_models_dir,
+        skip_fetch=False,
+        no_tencent_patch=True,
+        use_data_hub=True,
+        skip_v2=True,
+    )
+
+    assert csv_path.is_file()
+    assert captured_hub["allow_snapshot_patch"] is False
+    assert captured_ext["cdir"] == cache_dir
+    assert captured_ext["models_dir"] == models_dir
+    assert captured_ext["rolling_dir"] == rolling_dir
+    assert captured_ext["recompute_dates"] == {date_str}
+

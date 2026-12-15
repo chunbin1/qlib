@@ -12,6 +12,7 @@ import pandas as pd
 
 from .adjust import detect_unannotated_split
 from .calendar import CN_TZ, cn_now, is_bar_final
+from .codes import board as board_of
 from .codes import is_index
 from .providers.base import (
     Capability,
@@ -22,6 +23,7 @@ from .providers.base import (
     ProviderNotReady,
 )
 from .schema import BarsResult, Constituents, InstrumentInfo, Snapshot, empty_bars
+from .universe import is_st_name
 
 INDEX_CODE = "SH000300"
 CLOSE_REL_TOL = 1e-4
@@ -509,6 +511,59 @@ class ProviderChain:
             if uni:
                 return dict(uni)
         self._warn("universe_unavailable")
+        return {}
+
+    def all_universe(
+        self,
+        *,
+        include_bj: bool = False,
+        fallback_codes: Sequence[str] = (),
+    ) -> dict[str, InstrumentInfo]:
+        """Full A-share universe (Main ``SH60/SZ00``, ChiNext ``SZ30``, STAR ``SH68``; optionally ``BJ``).
+
+        Queries ``Capability.UNIVERSE`` providers with ``board="all"`` (Hithink primary); if no universe
+        provider supports ``"all"`` or all fail, falls back to ``snapshots(fallback_codes)`` (Tencent
+        ``qt.gtimg.cn``) when ``fallback_codes`` is supplied.
+        """
+        for p in self._active(Capability.UNIVERSE):
+            try:
+                uni = p.fetch_universe("all")
+            except NotSupported:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._mark_unhealthy(p, exc)
+                continue
+            if uni:
+                filtered = {
+                    c: info
+                    for c, info in sorted(uni.items())
+                    if info.board != "index" and (include_bj or info.board != "bj")
+                }
+                if filtered:
+                    return filtered
+
+        if fallback_codes:
+            snaps = self.snapshots(fallback_codes)
+            if snaps:
+                out: dict[str, InstrumentInfo] = {}
+                for c, s in sorted(snaps.items()):
+                    b = board_of(c)
+                    if b == "index" or (not include_bj and b == "bj"):
+                        continue
+                    if not s.name:
+                        continue
+                    out[c] = InstrumentInfo(
+                        code=c,
+                        name=s.name,
+                        list_date=None,
+                        is_st=is_st_name(s.name),
+                        board=b,
+                    )
+                if out:
+                    self._warn("all_universe_snapshot_fallback")
+                    return out
+
+        self._warn("all_universe_unavailable")
         return {}
 
     def csi300_constituents(self, local_fallback: Sequence[str] = ()) -> Constituents:

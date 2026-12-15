@@ -446,6 +446,13 @@ class HithinkProvider(BaseProvider):
         return sorted(d for d in days if start <= d <= end)
 
     def fetch_universe(self, board: str = "star") -> dict[str, InstrumentInfo]:
+        """Fetch active A-share instruments from ``/api/meta/tickers/list``.
+
+        Supports ``board="all"`` (all active boards) or a single board name (``"star"``, ``"chinext"``,
+        ``"main_sh"``, ``"main_sz"``, ``"bj"``). Note: Hithink ``daily-k-10d`` and ``meta/tickers/list``
+        do not expose ``turnover_rate``, ``float_shares``, or ``circ_mv``; pipelines that require
+        turnover/float metrics supplement them via Tencent quotes or historical float_shares ffill.
+        """
         out: dict[str, InstrumentInfo] = {}
         limit, offset = 1000, 0
         while True:

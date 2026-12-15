@@ -24,6 +24,7 @@ from small_cap.update_micro_data import (
     DEFAULT_MODELS_DIR,
     DEFAULT_ROLLING_DIR,
     NAMES_FILENAME,
+    extend_rolling_oos_preds,
     is_st_name,
     update_micro_data,
 )
@@ -137,6 +138,10 @@ def generate_micro_picks(
     rolling_dir: Path | None = None,
     no_tencent_patch: bool = False,
     main_out_dir: Path = MAIN_OUT_DIR,
+    use_data_hub: bool = False,
+    skip_v2: bool = False,
+    v2_cache_dir: Path | None = None,
+    v2_models_dir: Path | None = None,
 ) -> Path:
     out_dir = Path(out_dir).expanduser()
     main_out_dir = Path(main_out_dir).expanduser()
@@ -144,41 +149,82 @@ def generate_micro_picks(
     qdir = cdir.parent
     mdir = Path(models_dir or MODEL_DIR).expanduser()
     rdir = Path(rolling_dir or DEFAULT_ROLLING_DIR).expanduser()
+    v2_cdir = Path(v2_cache_dir or (Path.home() / ".qlib" / "small_cap_v2_cache")).expanduser()
+    v2_mdir = Path(v2_models_dir or (Path.home() / ".qlib" / "small_cap_v2_models")).expanduser()
     names_path = qdir / NAMES_FILENAME
 
     update_info: dict[str, Any] = {"skipped": bool(skip_fetch)}
     if not skip_fetch:
         print(f"[Micro Picks] Updating Small/Micro-Cap panels in {cdir}...", flush=True)
-        try:
-            update_info = update_micro_data(
-                target_date=target_date,
-                cache_dir=cdir,
-                qlib_dir=qdir,
-                models_dir=mdir,
-                rolling_dir=rdir,
-                allow_tencent_patch=not no_tencent_patch,
-            )
-            print(
-                f"[Micro Picks] Data update done: latest={update_info.get('latest_date')}, "
-                f"official={update_info.get('official_updated_stocks', 0)}, "
-                f"tx_patched={update_info.get('tencent_patched_stocks', 0)}, "
-                f"st_flagged={update_info.get('st_names_flagged', 0)}, "
-                f"preds_ext={len(update_info.get('preds_extended_dates') or [])} "
-                f"({update_info.get('elapsed_sec', 0)}s)",
-                flush=True,
-            )
-        except Exception as exc:
-            has_local_panels = (cdir / "panels" / "raw_close.parquet").is_file() and (
-                cdir / "benchmarks.parquet"
-            ).is_file()
-            if not has_local_panels:
-                raise
-            print(
-                f"[Micro Picks][警告] 行情更新失败（{exc}），回退使用本地小微盘缓存数据。",
-                file=sys.stderr,
-                flush=True,
-            )
-            update_info = {"fallback_local": True, "error": str(exc)}
+        hub_done = False
+        if use_data_hub:
+            try:
+                from cn_data_hub.pipelines.micro_panels import update_micro_panels
+
+                update_info = update_micro_panels(
+                    target_date=target_date,
+                    cache_dir=cdir,
+                    v2_cache_dir=v2_cdir,
+                    allow_snapshot_patch=not no_tencent_patch,
+                )
+                hub_done = True
+                try:
+                    preds_extended_dates = extend_rolling_oos_preds(
+                        cdir,
+                        models_dir=mdir,
+                        rolling_dir=rdir,
+                        recompute_dates=set(update_info.get("appended_dates") or []),
+                    )
+                    update_info["preds_extended_dates"] = preds_extended_dates
+                except Exception as pred_exc:
+                    print(
+                        f"[Micro Picks][警告] 扩展 V1 OOS 预测失败（不影响面板与选股）：{pred_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                print(
+                    f"[Micro Picks] cn_data_hub micro_panels update done: "
+                    f"latest={update_info.get('final_end_date') or update_info.get('latest_date')}, "
+                    f"preds_ext={len(update_info.get('preds_extended_dates') or [])}",
+                    flush=True,
+                )
+            except Exception as hub_exc:
+                print(
+                    f"[Micro Picks][警告] cn_data_hub 更新失败（{hub_exc}），回退至 legacy update_micro_data。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if not hub_done:
+            try:
+                update_info = update_micro_data(
+                    target_date=target_date,
+                    cache_dir=cdir,
+                    qlib_dir=qdir,
+                    models_dir=mdir,
+                    rolling_dir=rdir,
+                    allow_tencent_patch=not no_tencent_patch,
+                )
+                print(
+                    f"[Micro Picks] Data update done: latest={update_info.get('latest_date')}, "
+                    f"official={update_info.get('official_updated_stocks', 0)}, "
+                    f"tx_patched={update_info.get('tencent_patched_stocks', 0)}, "
+                    f"st_flagged={update_info.get('st_names_flagged', 0)}, "
+                    f"preds_ext={len(update_info.get('preds_extended_dates') or [])} "
+                    f"({update_info.get('elapsed_sec', 0)}s)",
+                    flush=True,
+                )
+            except Exception as exc:
+                has_local_panels = (cdir / "panels" / "raw_close.parquet").is_file() and (
+                    cdir / "benchmarks.parquet"
+                ).is_file()
+                if not has_local_panels:
+                    raise
+                print(
+                    f"[Micro Picks][警告] 行情更新失败（{exc}），回退使用本地小微盘缓存数据。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                update_info = {"fallback_local": True, "error": str(exc)}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     panels = load_panels(cache_dir=cdir)
@@ -375,6 +421,29 @@ def generate_micro_picks(
         elif out_dir.resolve() == main_out_dir.resolve():
             print(f"[micro_recommend] Skipped mirroring (same directory: {main_out_dir})", flush=True)
 
+    # Emit SmallCap V2 picks right after V1 picks when V2 live models are installed (never breaks legacy V1)
+    if not skip_v2 and (v2_mdir / "v2_live_meta.json").is_file():
+        try:
+            from small_cap_v2.export_v2_live import generate_v2_picks
+
+            generate_v2_picks(
+                target_date=date_str,
+                skip_fetch=True,
+                update_data=False,
+                raw_cache_dir=cdir,
+                v2_cache_dir=v2_cdir,
+                models_dir=v2_mdir,
+                out_dir=out_dir,
+                mirror_main=mirror_main,
+                main_out_dir=main_out_dir,
+            )
+        except Exception as v2_exc:
+            print(
+                f"[micro_recommend][警告] SmallCap V2 选股导出失败（{v2_exc}），V1 选股已完整保留。",
+                file=sys.stderr,
+                flush=True,
+            )
+
     return csv_path
 
 
@@ -388,6 +457,10 @@ def main() -> None:
     parser.add_argument("--rolling-dir", type=Path, default=DEFAULT_ROLLING_DIR, help="Rolling OOS predictions directory")
     parser.add_argument("--no-tencent-patch", action="store_true", help="Disable same-day Tencent post-close patch")
     parser.add_argument("--mirror-main", action="store_true", help="Mirror outputs to /Users/lee/code/qlib/outputs/micro_picks")
+    parser.add_argument("--use-data-hub", action="store_true", help="Use cn_data_hub.pipelines.micro_panels for panel updates")
+    parser.add_argument("--skip-v2", action="store_true", help="Skip SmallCap V2 picks export")
+    parser.add_argument("--v2-cache-dir", type=Path, default=None, help="small_cap_v2_cache directory")
+    parser.add_argument("--v2-models-dir", type=Path, default=None, help="small_cap_v2_models directory")
     args = parser.parse_args()
 
     generate_micro_picks(
@@ -399,6 +472,10 @@ def main() -> None:
         models_dir=args.models_dir,
         rolling_dir=args.rolling_dir,
         no_tencent_patch=args.no_tencent_patch,
+        use_data_hub=args.use_data_hub,
+        skip_v2=args.skip_v2,
+        v2_cache_dir=args.v2_cache_dir,
+        v2_models_dir=args.v2_models_dir,
     )
 
 
