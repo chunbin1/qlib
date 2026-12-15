@@ -758,9 +758,17 @@ def test_p0_q3_failed_code_advances_official_end_date_and_backfills_cells_withou
     assert res1["official_end_date"] == "2026-04-21"
     assert res1["failed_codes_since"] == {"SH688001": "2026-04-20"}
 
-    # Capture Day 1 healthy turn_pct and raw_close (must NOT be truncated/lost on Day 2!)
-    tp_d1 = pd.read_parquet(cdir / "panels" / "turn_pct.parquet").loc[pd.Timestamp("2026-04-21"), "SH600001"]
-    assert float(tp_d1) == pytest.approx(3.75)
+    # Capture FULL Day 1 frames for all healthy stocks across all 20 panels & 4 exec_aux_panels (strict I1!)
+    healthy_cols = [c for c in STOCKS if c != "SH688001"]
+    d1_panels_healthy = {
+        n: pd.read_parquet(cdir / "panels" / f"{n}.parquet").loc[: pd.Timestamp("2026-04-21"), healthy_cols].copy()
+        for n in PANEL_DTYPES
+    }
+    d1_aux_healthy = {
+        n: pd.read_parquet(v2dir / "exec_aux_panels" / f"{n}.parquet").loc[: pd.Timestamp("2026-04-21"), healthy_cols].copy()
+        for n in EXEC_AUX_DTYPES
+    }
+    assert float(d1_panels_healthy["turn_pct"].loc[pd.Timestamp("2026-04-21"), "SH600001"]) == pytest.approx(3.75)
 
     # Day 2 (2026-04-22): SH688001 recovers with valid bars for 2026-04-20..2026-04-22; quote_supp no longer has 2026-04-21!
     good_star = make_raw_bars(
@@ -785,9 +793,13 @@ def test_p0_q3_failed_code_advances_official_end_date_and_backfills_cells_withou
     assert res2["failed_codes_since"] == {}
     assert res2["backfilled_codes"] == ["SH688001"]
 
-    # Healthy stock SH600001 kept its exact Day 1 turn_pct=3.75 (proving zero global truncate!)
-    tp_after = pd.read_parquet(cdir / "panels" / "turn_pct.parquet")
-    assert float(tp_after.loc[pd.Timestamp("2026-04-21"), "SH600001"]) == pytest.approx(3.75)
+    # Strict I1 full-frame check: ALL healthy stock columns on <= 2026-04-21 are bit-for-bit identical across all 20 panels + 4 exec_aux!
+    for name, before_h in d1_panels_healthy.items():
+        after_h = pd.read_parquet(cdir / "panels" / f"{name}.parquet").loc[before_h.index, healthy_cols]
+        assert after_h.equals(before_h), f"I1 violation on healthy columns in panels/{name}"
+    for name, before_a in d1_aux_healthy.items():
+        after_a = pd.read_parquet(v2dir / "exec_aux_panels" / f"{name}.parquet").loc[before_a.index, healthy_cols]
+        assert after_a.equals(before_a), f"I1 violation on healthy columns in exec_aux_panels/{name}"
 
     # Previously failed SH688001 cells on 2026-04-21 are backfilled in BOTH panels and exec_aux_panels!
     rc_after = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
@@ -909,4 +921,161 @@ def test_p1_q4_yjbb_auto_refresh_throttle_dynamic_ipo_long_halt_resumption_and_s
         yjbb_fetcher=_mock_yjbb,
     )
     assert yjbb_calls == []
+
+
+def test_p1_1_retry_failure_preserves_main_batch_bar_and_failed_since(tmp_path: Path) -> None:
+    """P1-1 regression: when main batch succeeds for today but historical retry fails, today's bar MUST be written and since preserved."""
+    cdir, v2dir = _seed_store(tmp_path)
+    assert v2dir is not None
+    rc_hist = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    p_star = float(rc_hist.iloc[-1]["SH688001"])
+
+    # Day 1 (2026-04-21): SH688001 fails I3 volume guard -> NaN on 2026-04-21, failed_codes_since={"SH688001": "2026-04-20"}
+    bad_star = make_raw_bars(
+        ["2026-04-20", "2026-04-21"],
+        [p_star, p_star * 1.02],
+        volume=[1_000_000.0, 10_000.0],
+        amount=[p_star * 1_000_000.0, p_star * 1.02 * 1_000_000.0],
+        prev_close=p_star,
+    )
+    bars_d1 = _build_bars_for_store(cdir, new_dates=["2026-04-21"], overrides={"SH688001": bad_star})
+    chain1 = ProviderChain([FakeProvider("hithink", bars=bars_d1)], now_fn=lambda: datetime(2026, 4, 21, 17, 0, tzinfo=CN_TZ))
+    res1 = update_micro_panels(
+        target_date="2026-04-21",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain1,
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+    assert res1["failed_codes_since"] == {"SH688001": "2026-04-20"}
+
+    # Day 2 (2026-04-22): main batch [2026-04-21..2026-04-22] succeeds for SH688001,
+    # BUT wider historical retry [2026-04-20..2026-04-22] fails (raises ProviderError)!
+    main_star_d2 = make_raw_bars(
+        ["2026-04-22"],
+        [p_star * 1.04],
+        volume=1_000_000.0,
+        prev_close=p_star * 1.02,
+    )
+    bars_d2 = _build_bars_for_store(cdir, new_dates=["2026-04-22"], overrides={"SH688001": main_star_d2})
+
+    class _FailWideRetryProvider(FakeProvider):
+        def fetch_daily_bars(self, codes, start, end):
+            if start <= "2026-04-20" and list(codes) == ["SH688001"]:
+                raise ProviderError("deep history retry temporarily unavailable")
+            return super().fetch_daily_bars(codes, start, end)
+
+    chain2 = ProviderChain(
+        [_FailWideRetryProvider("hithink", bars=bars_d2)],
+        now_fn=lambda: datetime(2026, 4, 22, 17, 0, tzinfo=CN_TZ),
+    )
+    res2 = update_micro_panels(
+        target_date="2026-04-22",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain2,
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+
+    rc_after = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    # Today's good main-batch bar MUST be written (not clobbered to NaN by failed retry!)
+    assert float(rc_after.loc[pd.Timestamp("2026-04-22"), "SH688001"]) == pytest.approx(p_star * 1.04, rel=1e-4)
+    # Historical hole on 2026-04-21 remains NaN and failed_codes_since stays preserved for future retry
+    assert pd.isna(rc_after.loc[pd.Timestamp("2026-04-21"), "SH688001"])
+    assert res2["failed_codes_since"] == {"SH688001": "2026-04-20"}
+
+
+def test_p1_2_truncated_retry_retains_or_advances_failed_since(tmp_path: Path) -> None:
+    """P1-2 regression: truncated retry bars must NEVER pop failed_codes_since prematurely."""
+    cdir, v2dir = _seed_store(tmp_path)
+    assert v2dir is not None
+    rc_hist = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    p_star = float(rc_hist.iloc[-1]["SH688001"])
+
+    # Fail SH688001 on Day 1 (2026-04-21) and Day 2 (2026-04-22) so we have 2 historical holes: 2026-04-21 & 2026-04-22
+    bad_d1 = make_raw_bars(
+        ["2026-04-20", "2026-04-21"],
+        [p_star, p_star * 1.01],
+        volume=[1_000_000.0, 10_000.0],
+        amount=[p_star * 1_000_000.0, p_star * 1.01 * 1_000_000.0],
+        prev_close=p_star,
+    )
+    bars_d1 = _build_bars_for_store(cdir, new_dates=["2026-04-21"], overrides={"SH688001": bad_d1})
+    update_micro_panels(
+        target_date="2026-04-21",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=ProviderChain([FakeProvider("hithink", bars=bars_d1)], now_fn=lambda: datetime(2026, 4, 21, 17, 0, tzinfo=CN_TZ)),
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+
+    bad_d2 = make_raw_bars(
+        ["2026-04-20", "2026-04-21", "2026-04-22"],
+        [p_star, p_star * 1.01, p_star * 1.02],
+        volume=[1_000_000.0, 10_000.0, 10_000.0],
+        amount=[p_star * 1_000_000.0, p_star * 1.01 * 1_000_000.0, p_star * 1.02 * 1_000_000.0],
+        prev_close=p_star,
+    )
+    bars_d2 = _build_bars_for_store(cdir, new_dates=["2026-04-22"], overrides={"SH688001": bad_d2})
+    res_d2 = update_micro_panels(
+        target_date="2026-04-22",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=ProviderChain([FakeProvider("hithink", bars=bars_d2)], now_fn=lambda: datetime(2026, 4, 22, 17, 0, tzinfo=CN_TZ)),
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+    assert res_d2["failed_codes_since"] == {"SH688001": "2026-04-20"}
+
+    # Case A (head truncation on Day 3 2026-04-23): retry only returns [2026-04-22, 2026-04-23] (missing 2026-04-21!)
+    head_trunc = make_raw_bars(
+        ["2026-04-22", "2026-04-23"],
+        [p_star * 1.02, p_star * 1.03],
+        volume=1_000_000.0,
+        prev_close=p_star * 1.01,
+    )
+    bars_d3 = _build_bars_for_store(cdir, new_dates=["2026-04-23"], overrides={"SH688001": head_trunc})
+    res_d3 = update_micro_panels(
+        target_date="2026-04-23",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=ProviderChain([FakeProvider("hithink", bars=bars_d3)], now_fn=lambda: datetime(2026, 4, 23, 17, 0, tzinfo=CN_TZ)),
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+    # since MUST stay at 2026-04-20 (not popped!) while today's 2026-04-23 bar is written cleanly
+    assert res_d3["failed_codes_since"] == {"SH688001": "2026-04-20"}
+    rc_d3 = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    assert float(rc_d3.loc[pd.Timestamp("2026-04-23"), "SH688001"]) == pytest.approx(p_star * 1.03, rel=1e-4)
+
+    # Case B (tail truncation retry): provider returns [2026-04-20, 2026-04-21] ONLY (fills 2026-04-21, still missing 2026-04-22!)
+    tail_trunc = make_raw_bars(
+        ["2026-04-20", "2026-04-21"],
+        [p_star, p_star * 1.01],
+        volume=1_000_000.0,
+        prev_close=p_star,
+    )
+    bars_d3_retry = _build_bars_for_store(cdir, new_dates=[], overrides={"SH688001": tail_trunc})
+    res_d3_retry = update_micro_panels(
+        target_date="2026-04-23",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=ProviderChain([FakeProvider("hithink", bars=bars_d3_retry)], now_fn=lambda: datetime(2026, 4, 23, 18, 0, tzinfo=CN_TZ)),
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+    rc_d3_retry = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    assert float(rc_d3_retry.loc[pd.Timestamp("2026-04-21"), "SH688001"]) == pytest.approx(p_star * 1.01, rel=1e-4)
+    assert pd.isna(rc_d3_retry.loc[pd.Timestamp("2026-04-22"), "SH688001"])
+    # since MUST advance to 2026-04-21 (right before remaining hole 2026-04-22), NOT be popped!
+    assert res_d3_retry["failed_codes_since"] == {"SH688001": "2026-04-21"}
 
