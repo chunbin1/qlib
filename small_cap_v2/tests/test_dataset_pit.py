@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-REPO_ROOT = Path("/Users/lee/code/qlib")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -690,9 +690,10 @@ def test_materialized_exec_aux_panels_and_target_spotcheck() -> None:
     assert ind_map.dtypes.unique().tolist() == [np.dtype("int16")]
     assert int(ind_map.values.min()) >= -1
 
-    # Verify regime table schema & 2020-2026 completeness
+    # Verify regime table schema & 2020-2026 completeness (regime is built during dataset build, so it is a prefix of live panels)
     regime = pd.read_parquet(DEFAULT_OUT_DIR / "small_cap_v2_regime.parquet")
-    assert regime.index.equals(expected_idx)
+    assert len(regime) > 0 and len(regime) <= len(expected_idx)
+    assert regime.index.equals(expected_idx[:len(regime)])
     assert list(regime.columns) == REGIME_COLS
     assert not np.isinf(regime.values).any()
     reg_2020_26 = regime.loc["2020-01-01":]
@@ -725,3 +726,57 @@ def test_materialized_exec_aux_panels_and_target_spotcheck() -> None:
             assert np.isclose(row.y_5d_close, float(adj_close.iloc[t + 6][c]) / ac_t1 - 1.0, atol=1e-5)
         assert bool(row.is_limit_up_t1_open) == bool(lu_open.iloc[t + 1][c])
         assert bool(row.is_limit_down_t1_open) == bool(ld_open.iloc[t + 1][c])
+
+
+def test_build_pit_filters_first_notice_dates_parquet_and_prefers_ledger(tmp_path: Path) -> None:
+    """P0-Q2 regression: yjbb/first_notice_dates.parquet must not crash glob and must override overwritten notice dates."""
+    yjbb_dir = tmp_path / "yjbb"
+    yjbb_dir.mkdir(parents=True)
+
+    # Quarter 20250930 has EastMoney +1yr overwritten 最新公告日期 (2026-10-28, outside valid window -> would fall back to 2025-11-01)
+    pd.DataFrame(
+        [
+            {
+                "股票代码": "600001",
+                "最新公告日期": "2026-10-28",
+                "每股收益": 0.5,
+                "营业总收入-营业总收入": 6e8,
+                "营业总收入-同比增长": 10.0,
+                "营业总收入-季度环比增长": 5.0,
+                "净利润-净利润": 5e7,
+                "净利润-同比增长": 12.0,
+                "净利润-季度环比增长": 3.0,
+                "每股净资产": 4.0,
+                "净资产收益率": 11.0,
+                "每股经营现金流量": 0.6,
+                "销售毛利率": 30.0,
+                "所处行业": "银行",
+            }
+        ]
+    ).to_parquet(yjbb_dir / "20250930.parquet", index=False)
+
+    # Non-YYYYMMDD ledger file in the SAME directory (previously crashed with KeyError: '股票代码')
+    pd.DataFrame(
+        [{"code": "SH600001", "quarter": "20250930", "first_notice_date": "2025-10-20"}]
+    ).to_parquet(yjbb_dir / "first_notice_dates.parquet", index=False)
+
+    cal = pd.bdate_range("2025-10-15", "2025-11-05")
+    codes = ["SH600001"]
+    px = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
+    mv = pd.DataFrame(2e9, index=cal, columns=codes, dtype="float32")
+    ld = pd.DataFrame(1500, index=cal, columns=codes, dtype="int32")
+
+    feats, _, _, _, notice_panel, _, stats = build_pit_fundamental_and_industry_panels(
+        cal=cal,
+        codes=codes,
+        yjbb_dir=yjbb_dir,
+        raw_close=px,
+        adj_close=px,
+        circ_mv=mv,
+        listed_days=ld,
+    )
+    assert stats["source_counts"]["first_notice_ledger"] == 1
+    # Strict NOTICE_DATE < trade_date: 2025-10-20 still NaN, 2025-10-21 effective (before statutory 2025-11-01!)
+    assert pd.isna(notice_panel.loc[pd.Timestamp("2025-10-20"), "SH600001"])
+    assert pd.Timestamp(notice_panel.loc[pd.Timestamp("2025-10-21"), "SH600001"]) == pd.Timestamp("2025-10-20")
+    assert np.isfinite(feats["pit_bp"].loc[pd.Timestamp("2025-10-21"), "SH600001"])

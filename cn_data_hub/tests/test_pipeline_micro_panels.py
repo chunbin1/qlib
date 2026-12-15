@@ -416,12 +416,16 @@ def test_i3_star_volume_guard_and_i6_anchor_mismatch(tmp_path: Path) -> None:
     )
     assert "SH688001" in res["failed_codes"]
     assert "SH600001" in res["failed_codes"]
-    # Reliability rule: official_end_date MUST NOT advance when active stocks failed!
-    assert res["official_end_date"] == "2026-04-20"
+    assert res["failed_codes_since"] == {"SH600001": "2026-04-20", "SH688001": "2026-04-20"}
+    # P0-Q3 strict I1: global official_end_date advances normally (never locks up or truncates healthy stocks!)
+    assert res["official_end_date"] == "2026-04-21"
     # Corrupted bars were NOT written into raw_close
     rc_after = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
     assert pd.isna(rc_after.loc[pd.Timestamp("2026-04-21"), "SH688001"])
     assert pd.isna(rc_after.loc[pd.Timestamp("2026-04-21"), "SH600001"])
+    # Healthy stocks were written cleanly on 2026-04-21
+    assert pd.notna(rc_after.loc[pd.Timestamp("2026-04-21"), "SZ000001"])
+    assert pd.notna(rc_after.loc[pd.Timestamp("2026-04-21"), "SZ300001"])
 
 
 # ---------------------------------------------------------------------------
@@ -721,4 +725,188 @@ def test_apply_pit_ledger_ttm_monotonicity_and_long_gap(tmp_path: Path) -> None:
     # SH600000: late 2024Q4 filed after 2025Q1 must NOT overwrite active 2025Q1 BPS=3.0
     assert float(pit_new["pit_bps"].loc[pd.Timestamp("2025-04-28"), "SH600000"]) == pytest.approx(3.0)
     assert bool(exact_risk.loc[pd.Timestamp("2025-04-28"), "SH600000"]) is False
+
+
+def test_p0_q3_failed_code_advances_official_end_date_and_backfills_cells_without_truncate(tmp_path: Path) -> None:
+    """P0-Q3 regression: single-stock failure must NOT lock official_end_date or truncate healthy history next day."""
+    cdir, v2dir = _seed_store(tmp_path)
+    assert v2dir is not None
+    rc_hist = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    p_star = float(rc_hist.iloc[-1]["SH688001"])
+
+    # Day 1 (2026-04-21): SH688001 fails I3 volume guard; other 3 stocks succeed with specific quote turn_pct=3.75
+    bad_star = make_raw_bars(
+        ["2026-04-20", "2026-04-21"],
+        [p_star, p_star * 1.02],
+        volume=[1_000_000.0, 10_000.0],
+        amount=[p_star * 1_000_000.0, p_star * 1.02 * 1_000_000.0],
+        prev_close=p_star,
+    )
+    bars_d1 = _build_bars_for_store(cdir, new_dates=["2026-04-21"], overrides={"SH688001": bad_star})
+    chain1 = ProviderChain([FakeProvider("hithink", bars=bars_d1)], now_fn=lambda: datetime(2026, 4, 21, 17, 0, tzinfo=CN_TZ))
+    res1 = update_micro_panels(
+        target_date="2026-04-21",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain1,
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {
+            "SH600001": {"name": "正常股", "date": "2026-04-21", "turn_pct": 3.75, "circ_mv_yi": 5.5}
+        },
+    )
+    assert res1["official_end_date"] == "2026-04-21"
+    assert res1["failed_codes_since"] == {"SH688001": "2026-04-20"}
+
+    # Capture Day 1 healthy turn_pct and raw_close (must NOT be truncated/lost on Day 2!)
+    tp_d1 = pd.read_parquet(cdir / "panels" / "turn_pct.parquet").loc[pd.Timestamp("2026-04-21"), "SH600001"]
+    assert float(tp_d1) == pytest.approx(3.75)
+
+    # Day 2 (2026-04-22): SH688001 recovers with valid bars for 2026-04-20..2026-04-22; quote_supp no longer has 2026-04-21!
+    good_star = make_raw_bars(
+        ["2026-04-20", "2026-04-21", "2026-04-22"],
+        [p_star, p_star * 1.02, p_star * 1.04],
+        volume=1_000_000.0,
+        prev_close=p_star,
+    )
+    bars_d2 = _build_bars_for_store(cdir, new_dates=["2026-04-22"], overrides={"SH688001": good_star})
+    chain2 = ProviderChain([FakeProvider("hithink", bars=bars_d2)], now_fn=lambda: datetime(2026, 4, 22, 17, 0, tzinfo=CN_TZ))
+    res2 = update_micro_panels(
+        target_date="2026-04-22",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain2,
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+    assert res2["official_end_date"] == "2026-04-22"
+    assert res2["failed_codes"] == []
+    assert res2["failed_codes_since"] == {}
+    assert res2["backfilled_codes"] == ["SH688001"]
+
+    # Healthy stock SH600001 kept its exact Day 1 turn_pct=3.75 (proving zero global truncate!)
+    tp_after = pd.read_parquet(cdir / "panels" / "turn_pct.parquet")
+    assert float(tp_after.loc[pd.Timestamp("2026-04-21"), "SH600001"]) == pytest.approx(3.75)
+
+    # Previously failed SH688001 cells on 2026-04-21 are backfilled in BOTH panels and exec_aux_panels!
+    rc_after = pd.read_parquet(cdir / "panels" / "raw_close.parquet")
+    ao_after = pd.read_parquet(v2dir / "exec_aux_panels" / "adj_open.parquet")
+    assert float(rc_after.loc[pd.Timestamp("2026-04-21"), "SH688001"]) == pytest.approx(p_star * 1.02, rel=1e-4)
+    assert float(rc_after.loc[pd.Timestamp("2026-04-22"), "SH688001"]) == pytest.approx(p_star * 1.04, rel=1e-4)
+    assert np.isfinite(ao_after.loc[pd.Timestamp("2026-04-21"), "SH688001"])
+    assert np.isfinite(ao_after.loc[pd.Timestamp("2026-04-22"), "SH688001"])
+
+
+def test_p1_q4_yjbb_auto_refresh_throttle_dynamic_ipo_long_halt_resumption_and_stale_st_guard(tmp_path: Path) -> None:
+    """P1-Q4 regression: filing-window yjbb throttle, new IPO column expansion, >120d halt resumption + limit_up, stale names ST guard."""
+    # Seed 135 historical days so we can simulate a >120 trading day halt on SZ000001
+    hist_dates = pd.bdate_range("2025-10-01", periods=135).strftime("%Y-%m-%d").tolist()
+    cdir, v2dir = _seed_store(tmp_path, dates=hist_dates)
+    assert v2dir is not None
+
+    # Simulate SZ000001 halted for the last 125 days (> ACTIVE_LOOKBACK_TRADING_DAYS=120!)
+    pdir = cdir / "panels"
+    rc_df = pd.read_parquet(pdir / "raw_close.parquet")
+    amt_df = pd.read_parquet(pdir / "amount_yuan.parquet")
+    st_df = pd.read_parquet(pdir / "is_st.parquet")
+    pre_halt_px = float(rc_df.iloc[9]["SZ000001"])
+    rc_df.iloc[10:, rc_df.columns.get_loc("SZ000001")] = np.nan
+    amt_df.iloc[10:, amt_df.columns.get_loc("SZ000001")] = 0.0
+    # Mark SH600001 as already ST on hist[-1], while stale cn_stock_names.json still has non-ST name!
+    st_df.iloc[-1, st_df.columns.get_loc("SH600001")] = True
+    write_parquet_atomic(rc_df, pdir / "raw_close.parquet")
+    write_parquet_atomic(amt_df, pdir / "amount_yuan.parquet")
+    write_parquet_atomic(st_df, pdir / "is_st.parquet")
+    (cdir.parent / "cn_stock_names.json").write_text('{"SH600001": "旧正常名称"}', encoding="utf-8")
+
+    last_hist = hist_dates[-1]
+    next_day = (pd.Timestamp(last_hist) + pd.offsets.BDay(1)).strftime("%Y-%m-%d")
+
+    # Resumption bar for long-halted SZ000001 hits +10% limit-up relative to pre_halt_px!
+    resumed_px = round(pre_halt_px * 1.10, 2)
+    sz_resumed = pd.DataFrame(
+        [
+            {
+                "date": next_day,
+                "open": resumed_px,
+                "high": resumed_px,
+                "low": resumed_px,
+                "close": resumed_px,
+                "preclose": pre_halt_px,
+                "volume": 1_000_000.0,
+                "amount": resumed_px * 1_000_000.0,
+                "pctChg": 10.0,
+                "source": "fake",
+                "preclose_source": "exchange",
+                "is_final": True,
+            }
+        ]
+    )
+    # Brand-new IPO SH600999 listed on next_day
+    ipo_bar = make_raw_bars([next_day], [25.0], volume=2_000_000.0, prev_close=24.0, source="fake")
+
+    bars = _build_bars_for_store(cdir, new_dates=[next_day], overrides={"SZ000001": sz_resumed})
+    bars["SH600999"] = ipo_bar
+
+    # Exchange universe includes long-halted SZ000001 + new IPO SH600999, omits SH600001 (so SH600001 only has stale cache!)
+    uni = {
+        "SZ000001": InstrumentInfo("SZ000001", "复牌深市", "2010-01-01", False, "main_sz"),
+        "SZ300001": InstrumentInfo("SZ300001", "创业股", "2015-01-01", False, "chinext"),
+        "SH688001": InstrumentInfo("SH688001", "科创股", "2020-01-01", False, "star"),
+        "SH600999": InstrumentInfo("SH600999", "新上市股", next_day, False, "main_sh"),
+    }
+
+    yjbb_calls: list[str] = []
+
+    def _mock_yjbb(q: str) -> pd.DataFrame:
+        yjbb_calls.append(q)
+        return pd.DataFrame(
+            [{"股票代码": "600001", "股票简称": "测试", "每股净资产": 5.0, "净资产收益率": 10.0, "营业总收入-营业总收入": 5e8, "净利润-净利润": 5e7, "最新公告日期": next_day}]
+        )
+
+    chain = ProviderChain([FakeProvider("hithink", bars=bars, universe=uni)], now_fn=lambda: datetime(2026, 4, 21, 17, 0, tzinfo=CN_TZ))
+
+    # next_day is in April filing window (~2026-04-08): refresh_yjbb=None MUST auto-refresh yjbb!
+    res = update_micro_panels(
+        target_date=next_day,
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain,
+        refresh_yjbb=None,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+        yjbb_fetcher=_mock_yjbb,
+    )
+    assert len(yjbb_calls) >= 1
+    assert "SH600999" in res["new_ipo_codes"]
+
+    # Verify IPO SH600999 expanded into BOTH panels and exec_aux_panels!
+    rc_after = pd.read_parquet(pdir / "raw_close.parquet")
+    ao_after = pd.read_parquet(v2dir / "exec_aux_panels" / "adj_open.parquet")
+    assert "SH600999" in rc_after.columns and float(rc_after.loc[pd.Timestamp(next_day), "SH600999"]) == pytest.approx(25.0)
+    assert "SH600999" in ao_after.columns and np.isfinite(ao_after.loc[pd.Timestamp(next_day), "SH600999"])
+
+    # Verify >120d halted SZ000001 resumed AND limit_up detected via ffill/preclose!
+    lu_after = pd.read_parquet(pdir / "limit_up.parquet")
+    assert float(rc_after.loc[pd.Timestamp(next_day), "SZ000001"]) == pytest.approx(resumed_px)
+    assert bool(lu_after.loc[pd.Timestamp(next_day), "SZ000001"]) is True
+
+    # Verify stale cn_stock_names.json did NOT erase SH600001's is_st=True!
+    st_after = pd.read_parquet(pdir / "is_st.parquet")
+    assert bool(st_after.loc[pd.Timestamp(next_day), "SH600001"]) is True
+
+    # Daily throttle: running again on the SAME day must NOT re-fetch yjbb!
+    yjbb_calls.clear()
+    update_micro_panels(
+        target_date=next_day,
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain,
+        refresh_yjbb=None,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+        yjbb_fetcher=_mock_yjbb,
+    )
+    assert yjbb_calls == []
 

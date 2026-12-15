@@ -127,6 +127,26 @@ def mirror_output_files(files: Iterable[Path], target_dir: Path) -> list[Path]:
     return copied
 
 
+def _resolve_v2_cache_dir(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    raw = (
+        os.environ.get("CBQ_QLIB_MICRO_V2_CACHE_DIR", "").strip()
+        or os.environ.get("CBQ_SMALL_CAP_V2_CACHE_DIR", "").strip()
+    )
+    return Path(raw).expanduser() if raw else (Path.home() / ".qlib" / "small_cap_v2_cache")
+
+
+def _resolve_v2_models_dir(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    raw = (
+        os.environ.get("CBQ_QLIB_MICRO_V2_MODELS_DIR", "").strip()
+        or os.environ.get("CBQ_SMALL_CAP_V2_MODELS_DIR", "").strip()
+    )
+    return Path(raw).expanduser() if raw else (Path.home() / ".qlib" / "small_cap_v2_models")
+
+
 def generate_micro_picks(
     out_dir: Path = OUT_DIR,
     *,
@@ -138,8 +158,9 @@ def generate_micro_picks(
     rolling_dir: Path | None = None,
     no_tencent_patch: bool = False,
     main_out_dir: Path = MAIN_OUT_DIR,
-    use_data_hub: bool = False,
+    use_data_hub: bool = True,
     skip_v2: bool = False,
+    require_v2: bool = False,
     v2_cache_dir: Path | None = None,
     v2_models_dir: Path | None = None,
 ) -> Path:
@@ -149,8 +170,8 @@ def generate_micro_picks(
     qdir = cdir.parent
     mdir = Path(models_dir or MODEL_DIR).expanduser()
     rdir = Path(rolling_dir or DEFAULT_ROLLING_DIR).expanduser()
-    v2_cdir = Path(v2_cache_dir or (Path.home() / ".qlib" / "small_cap_v2_cache")).expanduser()
-    v2_mdir = Path(v2_models_dir or (Path.home() / ".qlib" / "small_cap_v2_models")).expanduser()
+    v2_cdir = _resolve_v2_cache_dir(v2_cache_dir)
+    v2_mdir = _resolve_v2_models_dir(v2_models_dir)
     names_path = qdir / NAMES_FILENAME
 
     update_info: dict[str, Any] = {"skipped": bool(skip_fetch)}
@@ -421,28 +442,40 @@ def generate_micro_picks(
         elif out_dir.resolve() == main_out_dir.resolve():
             print(f"[micro_recommend] Skipped mirroring (same directory: {main_out_dir})", flush=True)
 
-    # Emit SmallCap V2 picks right after V1 picks when V2 live models are installed (never breaks legacy V1)
-    if not skip_v2 and (v2_mdir / "v2_live_meta.json").is_file():
-        try:
-            from small_cap_v2.export_v2_live import generate_v2_picks
+    # Emit SmallCap V2 picks right after V1 picks when V2 live models are installed
+    if not skip_v2:
+        v2_meta_file = v2_mdir / "v2_live_meta.json"
+        if v2_meta_file.is_file():
+            try:
+                from small_cap_v2.export_v2_live import generate_v2_picks
 
-            generate_v2_picks(
-                target_date=date_str,
-                skip_fetch=True,
-                update_data=False,
-                raw_cache_dir=cdir,
-                v2_cache_dir=v2_cdir,
-                models_dir=v2_mdir,
-                out_dir=out_dir,
-                mirror_main=mirror_main,
-                main_out_dir=main_out_dir,
-            )
-        except Exception as v2_exc:
+                generate_v2_picks(
+                    target_date=date_str,
+                    skip_fetch=True,
+                    update_data=False,
+                    raw_cache_dir=cdir,
+                    v2_cache_dir=v2_cdir,
+                    models_dir=v2_mdir,
+                    out_dir=out_dir,
+                    mirror_main=mirror_main,
+                    main_out_dir=main_out_dir,
+                )
+            except Exception as v2_exc:
+                print(
+                    f"[micro_recommend][警告] SmallCap V2 选股导出失败（{v2_exc}），V1 选股已完整保留。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if require_v2:
+                    raise
+        else:
             print(
-                f"[micro_recommend][警告] SmallCap V2 选股导出失败（{v2_exc}），V1 选股已完整保留。",
+                f"[micro_recommend][警告] 未找到 SmallCap V2 模型元数据 {v2_meta_file}，跳过 V2 选股导出。",
                 file=sys.stderr,
                 flush=True,
             )
+            if require_v2:
+                raise FileNotFoundError(f"SmallCap V2 live model metadata missing: {v2_meta_file}")
 
     return csv_path
 
@@ -457,8 +490,21 @@ def main() -> None:
     parser.add_argument("--rolling-dir", type=Path, default=DEFAULT_ROLLING_DIR, help="Rolling OOS predictions directory")
     parser.add_argument("--no-tencent-patch", action="store_true", help="Disable same-day Tencent post-close patch")
     parser.add_argument("--mirror-main", action="store_true", help="Mirror outputs to /Users/lee/code/qlib/outputs/micro_picks")
-    parser.add_argument("--use-data-hub", action="store_true", help="Use cn_data_hub.pipelines.micro_panels for panel updates")
+    parser.add_argument(
+        "--use-data-hub",
+        dest="use_data_hub",
+        action="store_true",
+        help="Use cn_data_hub.pipelines.micro_panels for panel updates (default)",
+    )
+    parser.add_argument(
+        "--no-data-hub",
+        dest="use_data_hub",
+        action="store_false",
+        help="Disable cn_data_hub and use legacy small_cap/update_micro_data.py",
+    )
+    parser.set_defaults(use_data_hub=True)
     parser.add_argument("--skip-v2", action="store_true", help="Skip SmallCap V2 picks export")
+    parser.add_argument("--require-v2", action="store_true", help="Fail loudly if SmallCap V2 export is missing or errors")
     parser.add_argument("--v2-cache-dir", type=Path, default=None, help="small_cap_v2_cache directory")
     parser.add_argument("--v2-models-dir", type=Path, default=None, help="small_cap_v2_models directory")
     args = parser.parse_args()
@@ -474,6 +520,7 @@ def main() -> None:
         no_tencent_patch=args.no_tencent_patch,
         use_data_hub=args.use_data_hub,
         skip_v2=args.skip_v2,
+        require_v2=args.require_v2,
         v2_cache_dir=args.v2_cache_dir,
         v2_models_dir=args.v2_models_dir,
     )

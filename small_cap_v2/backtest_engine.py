@@ -37,6 +37,7 @@ import pandas as pd
 RAW_CACHE_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
 V2_CACHE_DIR = Path("/Users/lee/.qlib/small_cap_v2_cache")
 CHINEXT_20PCT_DATE = pd.Timestamp("2020-08-24")
+ANCHOR_DATE = pd.Timestamp("2019-01-02")
 
 ExecMode = Literal["NextOpen", "NextClose"]
 SleeveType = Literal["cash_mmf", "csi300_index", "csi300_v3v1"]
@@ -165,13 +166,19 @@ def derive_open_limit_masks(
     cal: pd.DatetimeIndex,
     codes: list[str],
     eps: float = 0.002,
+    *,
+    adj_open: pd.DataFrame | None = None,
+    adj_close: pd.DataFrame | None = None,
+    amount_yuan: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compute board-aware open-price limit-up / limit-down lock masks.
 
     Main Board (SH60/SZ00): 10% (ST: 5%)
     ChiNext (SZ30): 10% before 2020-08-24, 20% on/after 2020-08-24
     STAR (SH68): 20%
-    Uses previous valid raw_close (`raw_close.ffill().shift(1)`) so resumption days are handled.
+    Uses previous valid raw_close (`raw_close.ffill().shift(1)`) so resumption days are handled,
+    and switches to `adj_open` vs `prev_adj_close` on ex-dividend / split dates
+    (`|af_t / af_{t-1} - 1| >= 0.005`) when `adj_open` and `adj_close` are provided.
     """
     lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
     star_cols = [c for c in codes if c.startswith("SH68")]
@@ -189,8 +196,26 @@ def derive_open_limit_masks(
 
     prev_raw_close = raw_close.ffill().shift(1)
     valid = prev_raw_close.notna() & (prev_raw_close > 0) & raw_open.notna() & (raw_open > 0)
-    limit_up_open = (valid & (raw_open >= prev_raw_close * (1.0 + lim_pct - eps))).fillna(False)
-    limit_down_open = (valid & (raw_open <= prev_raw_close * (1.0 - lim_pct + eps))).fillna(False)
+    if amount_yuan is not None:
+        valid = valid & (amount_yuan > 0)
+
+    up_raw = raw_open >= prev_raw_close * (1.0 + lim_pct - eps)
+    dn_raw = raw_open <= prev_raw_close * (1.0 - lim_pct + eps)
+
+    if adj_open is not None and adj_close is not None:
+        prev_ac = adj_close.ffill().shift(1)
+        adj_factor = (adj_close / raw_close.where(raw_close > 0)).replace([np.inf, -np.inf], np.nan)
+        prev_af = adj_factor.ffill().shift(1)
+        af_chg = (adj_factor / prev_af.where(prev_af > 0) - 1.0).abs()
+        is_corp_action = (af_chg >= 0.005).fillna(False)
+
+        up_adj = (adj_open > 0) & (prev_ac > 0) & (adj_open >= prev_ac * (1.0 + lim_pct - eps))
+        dn_adj = (adj_open > 0) & (prev_ac > 0) & (adj_open <= prev_ac * (1.0 - lim_pct + eps))
+        limit_up_open = (valid & up_raw.where(~is_corp_action, up_adj)).fillna(False).astype(bool)
+        limit_down_open = (valid & dn_raw.where(~is_corp_action, dn_adj)).fillna(False).astype(bool)
+    else:
+        limit_up_open = (valid & up_raw).fillna(False).astype(bool)
+        limit_down_open = (valid & dn_raw).fillna(False).astype(bool)
     return limit_up_open, limit_down_open
 
 
@@ -221,35 +246,93 @@ def load_v2_panels(
     limit_down_close = pd.read_parquet(pdir / "limit_down.parquet").reindex(index=cal, columns=codes).fillna(False).astype(bool)
     listed_days = pd.read_parquet(pdir / "listed_days.parquet").reindex(index=cal, columns=codes)
 
-    def _opt_panel(path: Path) -> pd.DataFrame | None:
+    def _read_raw_opt(path: Path) -> pd.DataFrame | None:
         if path.is_file():
-            return pd.read_parquet(path).reindex(index=cal, columns=codes)
+            df = pd.read_parquet(path)
+            df.index = pd.to_datetime(df.index).tz_localize(None)
+            return df
         return None
+
+    def _opt_panel(path: Path) -> pd.DataFrame | None:
+        raw = _read_raw_opt(path)
+        return raw.reindex(index=cal, columns=codes) if raw is not None else None
+
+    def _overlay_aux_with_tail_fallback(
+        raw_aux: pd.DataFrame | None,
+        fallback_fn,
+        *,
+        dtype: str,
+        fill_bool: bool = False,
+    ) -> pd.DataFrame:
+        if raw_aux is None or len(raw_aux) == 0:
+            res = fallback_fn()
+            return res.eq(True).astype(dtype) if fill_bool else res.astype(dtype)
+        missing_dts = cal.difference(raw_aux.index)
+        missing_cols = pd.Index(codes).difference(raw_aux.columns)
+        if fill_bool:
+            aligned = raw_aux.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
+        else:
+            aligned = raw_aux.reindex(index=cal, columns=codes)
+        if len(missing_dts) > 0 or len(missing_cols) > 0:
+            fb = fallback_fn().reindex(index=cal, columns=codes)
+            if fill_bool:
+                fb = fb.eq(True).astype(bool)
+            if len(missing_dts) > 0:
+                aligned.loc[missing_dts] = fb.loc[missing_dts]
+            if len(missing_cols) > 0:
+                aligned[missing_cols] = fb[missing_cols]
+        return aligned.astype(dtype)
 
     pit_bps = _opt_panel(pdir / "pit_bps.parquet")
     pit_roe = _opt_panel(pdir / "pit_roe.parquet")
     pit_ann_rev = _opt_panel(pdir / "pit_ann_rev.parquet")
     pit_ann_np = _opt_panel(pdir / "pit_ann_np.parquet")
 
-    # Prefer exact PIT fin risk from exec_aux_panels when present
-    exact_pfr = _opt_panel(aux_dir / "exact_pit_fin_risk.parquet")
-    if exact_pfr is not None:
-        pit_fin_risk = exact_pfr.fillna(False).astype(bool)
-    else:
-        pit_fin_risk = pd.read_parquet(pdir / "pit_fin_risk.parquet").reindex(index=cal, columns=codes).fillna(False).astype(bool)
+    # Prefer exact PIT fin risk from exec_aux_panels; only backfill missing tail dates/columns from panels/pit_fin_risk
+    raw_exact_pfr = _read_raw_opt(aux_dir / "exact_pit_fin_risk.parquet")
+    pit_fin_risk = _overlay_aux_with_tail_fallback(
+        raw_exact_pfr,
+        lambda: pd.read_parquet(pdir / "pit_fin_risk.parquet").reindex(index=cal, columns=codes).fillna(False).astype(bool),
+        dtype="bool",
+        fill_bool=True,
+    )
 
-    # Prefer adj_open & open limit masks from exec_aux_panels when present
-    adj_open = _opt_panel(aux_dir / "adj_open.parquet")
-    if adj_open is None:
-        adj_open = derive_adj_open(raw_open, raw_close, adj_close)
+    # Prefer adj_open & open limit masks from exec_aux_panels; seamlessly derive missing tail rows/columns
+    raw_adj_open = _read_raw_opt(aux_dir / "adj_open.parquet")
+    adj_open = _overlay_aux_with_tail_fallback(
+        raw_adj_open,
+        lambda: derive_adj_open(raw_open, raw_close, adj_close),
+        dtype="float32",
+    )
 
-    luo = _opt_panel(aux_dir / "limit_up_open.parquet")
-    ldo = _opt_panel(aux_dir / "limit_down_open.parquet")
-    if luo is not None and ldo is not None:
-        limit_up_open = luo.fillna(False).astype(bool)
-        limit_down_open = ldo.fillna(False).astype(bool)
+    raw_luo = _read_raw_opt(aux_dir / "limit_up_open.parquet")
+    raw_ldo = _read_raw_opt(aux_dir / "limit_down_open.parquet")
+    _derived_open_limits: tuple[pd.DataFrame, pd.DataFrame] | None = None
+
+    def _get_derived_open_limits() -> tuple[pd.DataFrame, pd.DataFrame]:
+        nonlocal _derived_open_limits
+        if _derived_open_limits is None:
+            _derived_open_limits = derive_open_limit_masks(
+                raw_open,
+                raw_close,
+                is_st,
+                cal,
+                codes,
+                adj_open=adj_open,
+                adj_close=adj_close,
+                amount_yuan=amount_yuan,
+            )
+        return _derived_open_limits
+
+    if raw_luo is not None and raw_ldo is not None:
+        limit_up_open = _overlay_aux_with_tail_fallback(
+            raw_luo, lambda: _get_derived_open_limits()[0], dtype="bool", fill_bool=True
+        )
+        limit_down_open = _overlay_aux_with_tail_fallback(
+            raw_ldo, lambda: _get_derived_open_limits()[1], dtype="bool", fill_bool=True
+        )
     else:
-        limit_up_open, limit_down_open = derive_open_limit_masks(raw_open, raw_close, is_st, cal, codes)
+        limit_up_open, limit_down_open = _get_derived_open_limits()
 
     industry_map = _opt_panel(aux_dir / "industry_map.parquet")
 
@@ -739,6 +822,28 @@ def build_causal_regime_frame(
     return df
 
 
+def _slow_ma_sample_mask(
+    index: pd.DatetimeIndex,
+    rebal_freq: int,
+    anchor_date: pd.Timestamp = ANCHOR_DATE,
+) -> np.ndarray:
+    """Anchor periodic sampling to fixed `ANCHOR_DATE` so slicing start date never shifts phase."""
+    n = len(index)
+    if n == 0 or rebal_freq <= 1:
+        return np.ones(n, dtype=bool)
+    idx = pd.DatetimeIndex(index)
+    if idx[0] <= anchor_date <= idx[-1]:
+        anchor_pos = int(idx.searchsorted(anchor_date))
+        offsets = np.arange(n, dtype=np.int64) - anchor_pos
+    elif idx[0] > anchor_date:
+        base_offset = int(np.busday_count(anchor_date.date(), idx[0].date()))
+        offsets = base_offset + np.arange(n, dtype=np.int64)
+    else:
+        base_offset = -int(np.busday_count(idx[0].date(), anchor_date.date()))
+        offsets = base_offset + np.arange(n, dtype=np.int64)
+    return (offsets % rebal_freq) == 0
+
+
 def overlay_legacy_slow_ma(
     regime_df: pd.DataFrame,
     ma_fast: int = 60,
@@ -757,8 +862,9 @@ def overlay_legacy_slow_ma(
     # Warmup stays 1.0
     raw[s.isna()] = 1.0
     if rebal_freq > 1:
+        sample_mask = _slow_ma_sample_mask(pd.DatetimeIndex(micro_ew.index), rebal_freq)
         sampled = pd.Series(np.nan, index=micro_ew.index, dtype="float64")
-        sampled.iloc[::rebal_freq] = raw.iloc[::rebal_freq]
+        sampled.loc[sample_mask] = raw.loc[sample_mask]
         return sampled.ffill().fillna(1.0)
     return raw.fillna(1.0)
 
@@ -1577,10 +1683,14 @@ def calc_sell_lot_order(
     if sell_all or desired_raw_shares >= cur_raw_shares * (1.0 - 1e-9):
         return cur_raw_shares
     if is_star_code(code):
+        if cur_raw_shares < 199.5:
+            # Odd-lot STAR holding (<200): SSE only allows selling the entire holding at once
+            return cur_raw_shares if desired_raw_shares >= cur_raw_shares * 0.5 else 0.0
         qty = float(math.floor(max(0.0, desired_raw_shares) + 1e-12))
-        if qty <= 0.0:
+        if qty < 200.0:
+            # SSE STAR forbids partial sell orders < 200 shares (aligned with cb-quant)
             return 0.0
-        # STAR odd-lot rule: remaining < 200 shares -> liquidate all
+        # STAR odd-lot remainder guard: remaining < 200 shares -> liquidate all
         if cur_raw_shares - qty < 199.5:
             return cur_raw_shares
         return min(cur_raw_shares, qty)

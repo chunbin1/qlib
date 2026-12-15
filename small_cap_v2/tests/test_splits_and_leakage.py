@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-TRAIN_GBDT_PATH = Path("/Users/lee/code/qlib/small_cap_v2/train_gbdt.py")
+TRAIN_GBDT_PATH = Path(__file__).resolve().parents[1] / "train_gbdt.py"
 REAL_PANEL_PATH = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/adj_close.parquet")
 
 

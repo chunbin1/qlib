@@ -60,12 +60,24 @@ from scipy.stats import rankdata
 SCHEMA_VERSION = "small_cap_v2_live_v1"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_RAW_CACHE_DIR = Path.home() / ".qlib" / "qlib_data" / "cn_data_full" / "small_cap_cache"
-DEFAULT_V2_CACHE_DIR = Path.home() / ".qlib" / "small_cap_v2_cache"
-DEFAULT_MODELS_DIR = Path.home() / ".qlib" / "small_cap_v2_models"
+DEFAULT_RAW_CACHE_DIR = Path(
+    os.environ.get("CBQ_QLIB_MICRO_CACHE_DIR", "").strip()
+    or (Path.home() / ".qlib" / "qlib_data" / "cn_data_full" / "small_cap_cache")
+).expanduser()
+DEFAULT_V2_CACHE_DIR = Path(
+    os.environ.get("CBQ_QLIB_MICRO_V2_CACHE_DIR", "").strip()
+    or os.environ.get("CBQ_SMALL_CAP_V2_CACHE_DIR", "").strip()
+    or (Path.home() / ".qlib" / "small_cap_v2_cache")
+).expanduser()
+DEFAULT_MODELS_DIR = Path(
+    os.environ.get("CBQ_QLIB_MICRO_V2_MODELS_DIR", "").strip()
+    or os.environ.get("CBQ_SMALL_CAP_V2_MODELS_DIR", "").strip()
+    or (Path.home() / ".qlib" / "small_cap_v2_models")
+).expanduser()
 DEFAULT_PICKS_DIR = REPO_ROOT / "outputs" / "micro_picks"
 MAIN_PICKS_DIR = Path("/Users/lee/code/qlib/outputs/micro_picks")
 NAMES_FILENAME = "cn_stock_names.json"
+ANCHOR_DATE = pd.Timestamp("2019-01-02")
 
 TARGET_STRICT_TD_BETWEEN = 16
 MIN_STRICT_TD_BETWEEN = 16
@@ -1221,6 +1233,28 @@ def compute_base42_features_for_date(
 # ---------------------------------------------------------------------------
 # Exact SlowMA60/120 Regime (100% Parity with backtest_engine.overlay_legacy_slow_ma)
 # ---------------------------------------------------------------------------
+def _slow_ma_sample_mask(
+    index: pd.DatetimeIndex,
+    rebal_freq: int,
+    anchor_date: pd.Timestamp = ANCHOR_DATE,
+) -> np.ndarray:
+    """Anchor periodic sampling to fixed `ANCHOR_DATE` (100% parity with backtest_engine.py)."""
+    n = len(index)
+    if n == 0 or rebal_freq <= 1:
+        return np.ones(n, dtype=bool)
+    idx = pd.DatetimeIndex(index)
+    if idx[0] <= anchor_date <= idx[-1]:
+        anchor_pos = int(idx.searchsorted(anchor_date))
+        offsets = np.arange(n, dtype=np.int64) - anchor_pos
+    elif idx[0] > anchor_date:
+        base_offset = int(np.busday_count(anchor_date.date(), idx[0].date()))
+        offsets = base_offset + np.arange(n, dtype=np.int64)
+    else:
+        base_offset = -int(np.busday_count(idx[0].date(), anchor_date.date()))
+        offsets = base_offset + np.arange(n, dtype=np.int64)
+    return (offsets % rebal_freq) == 0
+
+
 def compute_slow_ma_regime(
     adj_close: pd.DataFrame,
     pool_bot400: pd.DataFrame,
@@ -1245,8 +1279,9 @@ def compute_slow_ma_regime(
     raw[ma120.isna()] = 1.0
 
     if rebal_freq > 1:
+        sample_mask = _slow_ma_sample_mask(pd.DatetimeIndex(micro_ew.index), rebal_freq)
         sampled = pd.Series(np.nan, index=micro_ew.index, dtype="float64")
-        sampled.iloc[::rebal_freq] = raw.iloc[::rebal_freq]
+        sampled.loc[sample_mask] = raw.loc[sample_mask]
         target_exp = sampled.ffill().fillna(1.0)
     else:
         target_exp = raw.fillna(1.0)
@@ -1339,25 +1374,32 @@ def bootstrap_v2_live_signals(
 def _upsert_live_signal_rows(
     v2_cache_dir: Path,
     new_rows: pd.DataFrame,
-    target_dt: pd.Timestamp,
+    target_dt: pd.Timestamp | None = None,
 ) -> Path:
-    """Atomically upsert `new_rows` into `v2_live_signals.parquet` (bootstrapping from OOS if needed)."""
+    """Atomically upsert one or more dates of `new_rows` into `v2_live_signals.parquet` (preserving OOS history)."""
     sig_path = v2_cache_dir / "v2_live_signals.parquet"
     oof_path = v2_cache_dir / "pred_gbdt_oof.parquet"
     if not sig_path.is_file() and oof_path.is_file():
         bootstrap_v2_live_signals(v2_cache_dir=v2_cache_dir, oof_path=oof_path)
 
+    add_df = new_rows[list(SIGNAL_PARQUET_COLS)].copy()
+    add_df["date"] = pd.to_datetime(add_df["date"]).dt.tz_localize(None)
+
     if sig_path.is_file():
         cur = pd.read_parquet(sig_path)
         cur["date"] = pd.to_datetime(cur["date"]).dt.tz_localize(None)
         oof_dates = cur.loc[cur["source"] == "oof_14fold", "date"]
-        if len(oof_dates) > 0 and target_dt <= oof_dates.max():
-            # Preserve audited 14-fold OOS history untouched for historical dates <= max_oof_date
-            return sig_path
-        cur = cur[cur["date"] != target_dt]
-        merged = pd.concat([cur, new_rows[list(SIGNAL_PARQUET_COLS)]], ignore_index=True)
+        if len(oof_dates) > 0:
+            max_oof_dt = oof_dates.max()
+            # Preserve audited 14-fold OOS history untouched for historical dates <= max_oof_dt
+            add_df = add_df[add_df["date"] > max_oof_dt]
+            if add_df.empty:
+                return sig_path
+        upsert_dts = set(add_df["date"].unique())
+        cur = cur[~cur["date"].isin(upsert_dts)]
+        merged = pd.concat([cur, add_df], ignore_index=True)
     else:
-        merged = new_rows[list(SIGNAL_PARQUET_COLS)].copy()
+        merged = add_df
 
     merged = merged.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
     _atomic_write_parquet(sig_path, merged)
@@ -1496,17 +1538,27 @@ def generate_v2_picks(
         target_dt = cal[-1]
     date_str = target_dt.strftime("%Y-%m-%d")
 
-    # Prefer exact_pit_fin_risk from exec_aux_panels if it covers target_dt, else fallback to panels/pit_fin_risk
+    # Prefer exact_pit_fin_risk from exec_aux_panels; only backfill missing tail dates/columns from panels/pit_fin_risk
     exact_fin_p = aux_dir / "exact_pit_fin_risk.parquet"
     if exact_fin_p.is_file():
         fin_risk_df = pd.read_parquet(exact_fin_p)
         fin_risk_df.index = pd.to_datetime(fin_risk_df.index).tz_localize(None)
-        if target_dt in fin_risk_df.index:
-            pit_fin_risk = fin_risk_df.reindex(index=cal, columns=codes).fillna(False).astype(bool)
-        else:
-            pit_fin_risk = pd.read_parquet(pdir / "pit_fin_risk.parquet").reindex(index=cal, columns=codes).fillna(False).astype(bool)
+        missing_dts = cal.difference(fin_risk_df.index)
+        missing_cols = pd.Index(codes).difference(fin_risk_df.columns)
+        aligned_pfr = fin_risk_df.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
+        if len(missing_dts) > 0 or len(missing_cols) > 0:
+            fb_pfr = pd.read_parquet(pdir / "pit_fin_risk.parquet")
+            fb_pfr.index = pd.to_datetime(fb_pfr.index).tz_localize(None)
+            fb_pfr = fb_pfr.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
+            if len(missing_dts) > 0:
+                aligned_pfr.loc[missing_dts] = fb_pfr.loc[missing_dts]
+            if len(missing_cols) > 0:
+                aligned_pfr[missing_cols] = fb_pfr[missing_cols]
+        pit_fin_risk = aligned_pfr.astype(bool)
     else:
-        pit_fin_risk = pd.read_parquet(pdir / "pit_fin_risk.parquet").reindex(index=cal, columns=codes).fillna(False).astype(bool)
+        fb_pfr = pd.read_parquet(pdir / "pit_fin_risk.parquet")
+        fb_pfr.index = pd.to_datetime(fb_pfr.index).tz_localize(None)
+        pit_fin_risk = fb_pfr.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
 
     # Optional fallback PIT panels (for synthetic tests without yjbb/ and for CSV pit_pb/pit_roe display)
     pit_bps = pd.read_parquet(pdir / "pit_bps.parquet") if (pdir / "pit_bps.parquet").is_file() else None
@@ -1552,6 +1604,71 @@ def generate_v2_picks(
     def_target_exp = round(float(reg_row["def_target_exposure"]), 4)
     regime_label = "bull" if target_exp >= 0.99 else ("neutral" if target_exp >= 0.50 else "bear")
 
+    # 5-6. Helper to score any single trading date inside its causal in_train2000 universe
+    yjbb_dir = raw_cache_dir / "yjbb"
+    yjbb_dir_opt = yjbb_dir if yjbb_dir.is_dir() else None
+
+    def _infer_signal_for_date(dt_ts: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
+        dt_label = dt_ts.strftime("%Y-%m-%d")
+        b_row = base_elig.loc[dt_ts]
+        s_row = elig_safe.loc[dt_ts]
+        m_row = mv.loc[dt_ts]
+        m_rk_base = m_row.where(b_row).rank(ascending=True, method="first")
+        m_rk_safe = mv_rk_safe.loc[dt_ts]
+        in_b1500 = s_row & (m_rk_safe <= 1500)
+        in_t2000 = b_row & ((m_rk_base <= 2000) | in_b1500)
+        t2000_codes = in_t2000[in_t2000].index
+        if len(t2000_codes) < min_universe_rows:
+            raise RuntimeError(
+                f"Insufficient in_train2000 coverage on {dt_label}: {len(t2000_codes)} < {min_universe_rows}"
+            )
+        f_df = compute_base42_features_for_date(
+            adj_close=ac,
+            raw_open=panels["raw_open"],
+            raw_high=panels["raw_high"],
+            raw_low=panels["raw_low"],
+            raw_close=rc,
+            circ_mv=mv,
+            amount_yuan=amt,
+            vol_shares=panels["vol_shares"],
+            turn_pct=panels["turn_pct"],
+            target_dt=dt_ts,
+            pit_bps=pit_bps,
+            pit_ann_rev=pit_ann_rev,
+            pit_roe=pit_roe,
+            yjbb_dir=yjbb_dir_opt,
+        )
+        x_mat = f_df.loc[t2000_codes, feat_cols].to_numpy(dtype=np.float32, copy=True)
+        d_ns = np.full(len(t2000_codes), dt_ts.value, dtype=np.int64)
+        rank_normalize_matrix_per_date(x_mat, pd.DatetimeIndex(d_ns), inplace=True)
+
+        fin_frac = float(np.mean(np.isfinite(x_mat).any(axis=0)))
+        if fin_frac < 0.80:
+            raise RuntimeError(f"Feature coverage check failed on {dt_label}: only {fin_frac:.1%} cols finite!")
+
+        p_map: dict[str, np.ndarray] = {}
+        for mname in CLEAN_BASE_MODELS:
+            boosters = loaded_models[mname]
+            p_acc = np.zeros(len(t2000_codes), dtype=np.float64)
+            for b in boosters:
+                p_acc += np.asarray(b.predict(x_mat), dtype=np.float64) / float(len(boosters))
+            if not np.isfinite(p_acc).all():
+                raise RuntimeError(f"Non-finite predictions produced by {mname} on {dt_label}!")
+            p_map[mname] = p_acc
+
+        c_open, c_sz = compute_clean_blends(d_ns, p_map)
+        s_df = pd.DataFrame(
+            {
+                "date": dt_ts,
+                "code": t2000_codes.astype(str),
+                **{m: p_map[m].astype(np.float32) for m in CLEAN_BASE_MODELS},
+                "gbdt_clean_open": c_open.astype(np.float32),
+                "gbdt_clean_szneut": c_sz.astype(np.float32),
+                "source": "live_fold",
+            }
+        )
+        return s_df, f_df
+
     # Target-date masks
     base_row = base_elig.loc[target_dt]
     safe_row = elig_safe.loc[target_dt]
@@ -1563,63 +1680,50 @@ def generate_v2_picks(
     in_bot800_row = safe_row & (mv_rk_safe_row <= 800)
     in_bot1500_row = safe_row & (mv_rk_safe_row <= 1500)
     in_train2000_row = base_row & ((mv_rk_base_row <= 2000) | in_bot1500_row)
-
     train2000_codes = in_train2000_row[in_train2000_row].index
-    if len(train2000_codes) < min_universe_rows:
-        raise RuntimeError(
-            f"Insufficient in_train2000 coverage on {date_str}: {len(train2000_codes)} < {min_universe_rows}"
-        )
 
-    # 5. Compute exact base42 features on target_dt & per-date rank normalize inside in_train2000
-    yjbb_dir = raw_cache_dir / "yjbb"
-    feat_df = compute_base42_features_for_date(
-        adj_close=ac,
-        raw_open=panels["raw_open"],
-        raw_high=panels["raw_high"],
-        raw_low=panels["raw_low"],
-        raw_close=rc,
-        circ_mv=mv,
-        amount_yuan=amt,
-        vol_shares=panels["vol_shares"],
-        turn_pct=panels["turn_pct"],
-        target_dt=target_dt,
-        pit_bps=pit_bps,
-        pit_ann_rev=pit_ann_rev,
-        pit_roe=pit_roe,
-        yjbb_dir=yjbb_dir if yjbb_dir.is_dir() else None,
-    )
-    X_u = feat_df.loc[train2000_codes, feat_cols].to_numpy(dtype=np.float32, copy=True)
-    dts_u = np.full(len(train2000_codes), target_dt.value, dtype=np.int64)
-    rank_normalize_matrix_per_date(X_u, pd.DatetimeIndex(dts_u), inplace=True)
+    sig_df, feat_df = _infer_signal_for_date(target_dt)
 
-    # Verify feature coverage (refuse corrupt/all-NaN feature matrix)
-    finite_col_frac = float(np.mean(np.isfinite(X_u).any(axis=0)))
-    if finite_col_frac < 0.80:
-        raise RuntimeError(f"Feature coverage check failed on {date_str}: only {finite_col_frac:.1%} cols finite!")
-
-    # 6. Predict all 6 models (2-seed average) & compute clean z-score blends within in_train2000
-    preds_u: dict[str, np.ndarray] = {}
-    for mname in CLEAN_BASE_MODELS:
-        boosters = loaded_models[mname]
-        p_acc = np.zeros(len(train2000_codes), dtype=np.float64)
-        for b in boosters:
-            p_acc += np.asarray(b.predict(X_u), dtype=np.float64) / float(len(boosters))
-        if not np.isfinite(p_acc).all():
-            raise RuntimeError(f"Non-finite predictions produced by {mname} on {date_str}!")
-        preds_u[mname] = p_acc
-
-    clean_open_u, clean_sz_u = compute_clean_blends(dts_u, preds_u)
-
-    sig_df = pd.DataFrame(
-        {
-            "date": target_dt,
-            "code": train2000_codes.astype(str),
-            **{m: preds_u[m].astype(np.float32) for m in CLEAN_BASE_MODELS},
-            "gbdt_clean_open": clean_open_u.astype(np.float32),
-            "gbdt_clean_szneut": clean_sz_u.astype(np.float32),
-            "source": "live_fold",
-        }
-    )
+    # Backfill any missing intermediate trading dates between existing v2_live_signals.parquet and target_dt
+    sig_frames_to_upsert: list[pd.DataFrame] = []
+    sig_path_probe = v2_cache_dir / "v2_live_signals.parquet"
+    oof_path_probe = v2_cache_dir / "pred_gbdt_oof.parquet"
+    if not sig_path_probe.is_file() and oof_path_probe.is_file():
+        bootstrap_v2_live_signals(v2_cache_dir=v2_cache_dir, oof_path=oof_path_probe)
+    if sig_path_probe.is_file():
+        try:
+            existing_meta_df = pd.read_parquet(sig_path_probe, columns=["date", "source"])
+            if not existing_meta_df.empty:
+                ex_dts = pd.to_datetime(existing_meta_df["date"]).dt.tz_localize(None)
+                ex_dt_set = set(ex_dts.unique())
+                max_ex_dt = ex_dts.max()
+                oof_sub = ex_dts[existing_meta_df["source"] == "oof_14fold"]
+                max_oof_dt = oof_sub.max() if len(oof_sub) > 0 else None
+                if max_ex_dt < target_dt:
+                    missing_mid_dts = [
+                        d for d in cal
+                        if max_ex_dt < d < target_dt
+                        and d not in ex_dt_set
+                        and (max_oof_dt is None or d > max_oof_dt)
+                    ]
+                    for mid_dt in missing_mid_dts:
+                        try:
+                            mid_sig_df, _ = _infer_signal_for_date(mid_dt)
+                            sig_frames_to_upsert.append(mid_sig_df)
+                        except Exception as mid_exc:
+                            print(
+                                f"[export_v2_live][警告] 补算缺失中间交易日 {mid_dt.date()} 信号失败：{mid_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+        except Exception as probe_exc:
+            print(
+                f"[export_v2_live][警告] 读取已有 v2_live_signals.parquet 检测缺失日失败：{probe_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+    sig_frames_to_upsert.append(sig_df)
+    sig_df_all = pd.concat(sig_frames_to_upsert, ignore_index=True)
 
     # 7. Build Bot800 picks table: MineSweep 25% on gbdt_clean_open + Size rank (`v2_rank`)
     bot800_codes = mv_rk_safe_row[in_bot800_row].sort_values().index.tolist()
@@ -1739,7 +1843,7 @@ def generate_v2_picks(
     }
     _atomic_write_json(meta_path, meta_out)
 
-    sig_path = _upsert_live_signal_rows(v2_cache_dir, sig_df, target_dt)
+    sig_path = _upsert_live_signal_rows(v2_cache_dir, sig_df_all, target_dt)
 
     if mirror_main:
         _mirror_files([csv_path, meta_path], main_out_dir)

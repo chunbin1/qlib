@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-EXPORT_PATH = Path("/Users/lee/code/qlib/small_cap_v2/export_v2_live.py")
+EXPORT_PATH = Path(__file__).resolve().parents[1] / "export_v2_live.py"
 REAL_RAW_CACHE = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
 REAL_V2_CACHE = Path("/Users/lee/.qlib/small_cap_v2_cache")
 
@@ -341,10 +341,11 @@ def test_synthetic_train_live_fold_bootstrap_infer_and_missing_model_guard(tmp_p
     assert m_out["rebalance_time"] == "09:35"
     assert m_out["target_exposure"] + m_out["def_target_exposure"] == pytest.approx(1.0)
 
-    # Verify v2_live_signals.parquet now has BOTH oof_14fold and live_fold rows
+    # Verify v2_live_signals.parquet now has BOTH oof_14fold and live_fold rows (including backfilled intermediate days!)
     sig_after = pd.read_parquet(sig_p)
     assert set(sig_after["source"].unique()) == {"oof_14fold", "live_fold"}
-    assert (sig_after[sig_after["source"] == "live_fold"]["date"] == cal[-1]).all()
+    live_dates = set(pd.to_datetime(sig_after[sig_after["source"] == "live_fold"]["date"]).unique())
+    assert live_dates == set(cal[215:])
 
 
 def test_micro_recommend_v2_hook_and_data_hub_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -422,4 +423,83 @@ def test_first_notice_date_ledger_overrides_overwritten_yjbb(tmp_path: Path) -> 
         yjbb_dir, pd.Timestamp("2025-10-20"), codes, rc_row, mv_row
     )
     assert pd.isna(bp_same.loc["SH600001"]) and pd.isna(sp_same.loc["SH600001"]) and pd.isna(roe_same.loc["SH600001"])
+
+
+def test_micro_recommend_defaults_data_hub_env_compat_and_require_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P0-Q1 / P1-Q2 / P1-Q3 regression: use_data_hub defaults True, --no-data-hub works, env vars resolve, --require-v2 fails loudly."""
+    import small_cap.micro_recommend as mr
+
+    called: dict[str, Any] = {}
+
+    def fake_gen(*args, **kwargs):
+        called["kwargs"] = kwargs
+        return tmp_path / "picks.csv"
+
+    monkeypatch.setattr(mr, "generate_micro_picks", fake_gen)
+    # Default CLI enables use_data_hub=True
+    monkeypatch.setattr(sys, "argv", ["micro_recommend.py", "--skip-fetch"])
+    mr.main()
+    assert called["kwargs"]["use_data_hub"] is True
+    assert called["kwargs"]["require_v2"] is False
+
+    # --no-data-hub disables data hub and --require-v2 forwards True
+    monkeypatch.setattr(sys, "argv", ["micro_recommend.py", "--skip-fetch", "--no-data-hub", "--require-v2"])
+    mr.main()
+    assert called["kwargs"]["use_data_hub"] is False
+    assert called["kwargs"]["require_v2"] is True
+
+    # Restore real generate_micro_picks before end-to-end --require-v2 verification
+    monkeypatch.undo()
+
+    # Env var resolution supports BOTH CBQ_QLIB_MICRO_V2_* and CBQ_SMALL_CAP_V2_*
+    monkeypatch.delenv("CBQ_QLIB_MICRO_V2_CACHE_DIR", raising=False)
+    monkeypatch.delenv("CBQ_SMALL_CAP_V2_CACHE_DIR", raising=False)
+    monkeypatch.setenv("CBQ_SMALL_CAP_V2_CACHE_DIR", str(tmp_path / "alt_v2_cache"))
+    assert mr._resolve_v2_cache_dir(None) == tmp_path / "alt_v2_cache"
+    monkeypatch.setenv("CBQ_QLIB_MICRO_V2_CACHE_DIR", str(tmp_path / "pref_v2_cache"))
+    assert mr._resolve_v2_cache_dir(None) == tmp_path / "pref_v2_cache"
+
+    # Missing v2_live_meta.json emits stderr warning (require_v2=False) and raises FileNotFoundError (require_v2=True)
+    from small_cap.engine import load_panels
+    from small_cap.train_rolling_lgb import build_feature_dict
+    from tests.test_micro_data_updater import _make_synthetic_cache, _train_tiny_models
+
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-11-16", periods=10)]
+    _, cache_dir = _make_synthetic_cache(tmp_path / "c1", dates=dates)
+    panels = load_panels(cache_dir=cache_dir)
+    feat_names = sorted(build_feature_dict(panels).keys())
+    models_dir = tmp_path / "m1"
+    _train_tiny_models(models_dir, feat_names)
+    empty_v2_models = tmp_path / "empty_v2_models"
+    empty_v2_models.mkdir()
+    out_dir = tmp_path / "out"
+
+    # Non-strict mode: warns to stderr and still returns V1 picks
+    p = mr.generate_micro_picks(
+        out_dir=out_dir,
+        target_date=dates[-1],
+        skip_fetch=True,
+        cache_dir=cache_dir,
+        models_dir=models_dir,
+        v2_models_dir=empty_v2_models,
+        v2_cache_dir=tmp_path / "v2c",
+        require_v2=False,
+    )
+    assert p.is_file()
+    assert "v2_live_meta.json" in capsys.readouterr().err
+
+    # Strict --require-v2 mode: raises FileNotFoundError
+    with pytest.raises(FileNotFoundError, match="v2_live_meta.json"):
+        mr.generate_micro_picks(
+            out_dir=out_dir,
+            target_date=dates[-1],
+            skip_fetch=True,
+            cache_dir=cache_dir,
+            models_dir=models_dir,
+            v2_models_dir=empty_v2_models,
+            v2_cache_dir=tmp_path / "v2c",
+            require_v2=True,
+        )
 
