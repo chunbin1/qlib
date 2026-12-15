@@ -345,11 +345,15 @@ def recover_pit_notice_dates(
     code_map: dict[str, str],
     list_dates: dict[str, pd.Timestamp] | None = None,
     late_window_days: int = 60,
+    first_notice_ledger: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Parse local yjbb quarterly tables and recover exact PIT `notice_date` with zero look-ahead.
 
     EastMoney `stock_yjbb_em` stores `UPDATE_DATE` in `最新公告日期`, which is overwritten one year
     later when the `(Q + 1yr)` report publishes comparative numbers. Consequently:
+      - If `first_notice_ledger` (`first_notice_dates.parquet`) records a valid `(code, quarter)`
+        filing date in `(report_date, statutory_deadline + late_window_days]`, prefer it first so
+        append-only PIT ledger entries match `export_v2_live.py` and remain immune to +1yr overwrites.
       - For reports not yet overwritten (2025Q4-2026Q3 and delisted firms), `Q.最新公告日期` lies in
         `(report_date, statutory_deadline + late_window_days]` and IS the exact original filing date.
       - For earlier reports (2020Q4-2025Q3), `(Q - 1yr).最新公告日期` lies in
@@ -360,12 +364,32 @@ def recover_pit_notice_dates(
       - If a stock has a known listing date later than `notice_date` (backfilled pre-IPO history),
         clamp `notice_date = max(notice_date, list_date)` so pre-IPO reports never appear early.
     """
-    qs = sorted(yjbb_by_q.keys())
+    qs = sorted(q for q in yjbb_by_q.keys() if len(str(q)) == 8 and str(q).isdigit())
     upd_by_q: dict[str, pd.Series] = {}
     cleaned_by_q: dict[str, pd.DataFrame] = {}
 
+    ledger_map: dict[tuple[str, str], pd.Timestamp] = {}
+    if first_notice_ledger is not None and not first_notice_ledger.empty:
+        nd_col = (
+            "first_notice_date"
+            if "first_notice_date" in first_notice_ledger.columns
+            else ("notice_date" if "notice_date" in first_notice_ledger.columns else None)
+        )
+        if nd_col is not None and {"code", "quarter"}.issubset(first_notice_ledger.columns):
+            for code_v, q_v, nd_v in zip(
+                first_notice_ledger["code"],
+                first_notice_ledger["quarter"],
+                first_notice_ledger[nd_col],
+            ):
+                nd_l = pd.to_datetime(nd_v, errors="coerce")
+                if pd.notna(nd_l):
+                    ledger_map[(str(code_v), str(q_v))] = pd.Timestamp(nd_l).tz_localize(None)
+
     for q in qs:
-        df = yjbb_by_q[q].copy()
+        raw_df = yjbb_by_q[q]
+        if "股票代码" not in raw_df.columns:
+            continue
+        df = raw_df.copy()
         df["code"] = df["股票代码"].astype(str).str.zfill(6).map(code_map)
         df = df.dropna(subset=["code"]).drop_duplicates(subset=["code"], keep="last")
         df["upd_dt"] = pd.to_datetime(df["最新公告日期"], errors="coerce")
@@ -373,29 +397,45 @@ def recover_pit_notice_dates(
         upd_by_q[q] = df.set_index("code")["upd_dt"]
 
     records: list[pd.DataFrame] = []
-    src_counts = {"curr_yjbb": 0, "prev_q_comparative": 0, "statutory_fallback": 0}
+    src_counts = {
+        "first_notice_ledger": 0,
+        "curr_yjbb": 0,
+        "prev_q_comparative": 0,
+        "statutory_fallback": 0,
+    }
     clamped_pre_ipo = 0
 
     for q in qs:
-        df = cleaned_by_q[q]
-        if df.empty:
+        df = cleaned_by_q.get(q)
+        if df is None or df.empty:
             continue
         rpt_dt = pd.Timestamp(f"{q[:4]}-{q[4:6]}-{q[6:]}")
         stat_dt = _statutory_pit_date(q)
         max_dt = stat_dt + pd.Timedelta(days=late_window_days)
         prev_q = f"{int(q[:4]) - 1}{q[4:]}"
 
+        if ledger_map:
+            led_dt = pd.Series(
+                [ledger_map.get((c, q), pd.NaT) for c in df["code"]],
+                index=df.index,
+                dtype="datetime64[ns]",
+            )
+        else:
+            led_dt = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
         curr_upd = df["upd_dt"]
         prev_upd = df["code"].map(upd_by_q[prev_q]) if prev_q in upd_by_q else pd.Series(pd.NaT, index=df.index)
 
-        m_curr = curr_upd.notna() & (curr_upd > rpt_dt) & (curr_upd <= max_dt)
-        m_prev = (~m_curr) & prev_upd.notna() & (prev_upd > rpt_dt) & (prev_upd <= max_dt)
-        m_stat = (~m_curr) & (~m_prev)
+        m_ledger = led_dt.notna() & (led_dt > rpt_dt) & (led_dt <= max_dt)
+        m_curr = (~m_ledger) & curr_upd.notna() & (curr_upd > rpt_dt) & (curr_upd <= max_dt)
+        m_prev = (~m_ledger) & (~m_curr) & prev_upd.notna() & (prev_upd > rpt_dt) & (prev_upd <= max_dt)
+        m_stat = (~m_ledger) & (~m_curr) & (~m_prev)
 
         notice_dt = pd.Series(stat_dt, index=df.index, dtype="datetime64[ns]")
+        notice_dt[m_ledger] = led_dt[m_ledger]
         notice_dt[m_curr] = curr_upd[m_curr]
         notice_dt[m_prev] = prev_upd[m_prev]
 
+        src_counts["first_notice_ledger"] += int(m_ledger.sum())
         src_counts["curr_yjbb"] += int(m_curr.sum())
         src_counts["prev_q_comparative"] += int(m_prev.sum())
         src_counts["statutory_fallback"] += int(m_stat.sum())
@@ -463,13 +503,24 @@ def build_pit_fundamental_and_industry_panels(
     Zero same-day leakage (`0.0%`).
     """
     code_map = {c[2:]: c for c in codes}
-    yjbb_files = sorted(yjbb_dir.glob("*.parquet"))
+    yjbb_files = sorted(
+        p for p in yjbb_dir.glob("*.parquet")
+        if len(p.stem) == 8 and p.stem.isdigit()
+    )
     if not yjbb_files:
         raise FileNotFoundError(f"No yjbb parquet files found in {yjbb_dir}")
 
+    ledger_path = yjbb_dir / "first_notice_dates.parquet"
+    first_notice_ledger = pd.read_parquet(ledger_path) if ledger_path.is_file() else None
+
     yjbb_by_q = {p.stem: pd.read_parquet(p) for p in yjbb_files}
     list_dates = _extract_list_dates(listed_days)
-    filings_df, rec_stats = recover_pit_notice_dates(yjbb_by_q, code_map, list_dates=list_dates)
+    filings_df, rec_stats = recover_pit_notice_dates(
+        yjbb_by_q,
+        code_map,
+        list_dates=list_dates,
+        first_notice_ledger=first_notice_ledger,
+    )
 
     n_days, n_codes = len(cal), len(codes)
     cal_ns = cal.values.astype("datetime64[ns]")

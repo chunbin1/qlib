@@ -85,6 +85,7 @@ EXEC_AUX_DTYPES: dict[str, str] = {
 ACTIVE_LOOKBACK_TRADING_DAYS = 120
 ST_REFRESH_INTERVAL_DAYS = 7
 MAX_FAILURE_ABORT_RATIO = 0.50
+MAX_FAILED_CODE_RETRY_DAYS = 15
 ANCHOR_TOLERANCE = 0.002  # 0.2% per design I6
 CONTINUITY_TOLERANCE = 0.005  # 0.5% for provisional snapshot preclose check
 MAX_META_WARNINGS = 50
@@ -918,6 +919,30 @@ def _snapshot_to_raw_df(snap: Snapshot) -> pd.DataFrame:
     )
 
 
+def _expand_df_columns(
+    df: pd.DataFrame,
+    new_cols: Sequence[str],
+    *,
+    dtype: str,
+    fill_value: Any,
+) -> pd.DataFrame:
+    """Append `new_cols` to `df` preserving existing columns bit-for-bit."""
+    missing = [c for c in new_cols if c not in df.columns]
+    if not missing:
+        return df
+    idx_nm, col_nm = df.index.name, df.columns.name
+    pad = pd.DataFrame(
+        fill_value,
+        index=df.index,
+        columns=missing,
+        dtype=dtype,
+    )
+    out = pd.concat([df, pad], axis=1)
+    out.index.name = idx_nm
+    out.columns.name = col_nm
+    return out
+
+
 def _update_exec_aux_panels(
     v2_cache_dir: Path,
     panels: Mapping[str, pd.DataFrame],
@@ -926,8 +951,13 @@ def _update_exec_aux_panels(
     ledger: pd.DataFrame,
     base_ts: pd.Timestamp | None,
     truncate_after_base: bool,
+    backfilled_cells: Mapping[str, Sequence[pd.Timestamp]] | None = None,
 ) -> list[str]:
-    """Append new rows strictly ``> last_exec_date`` into ``exec_aux_panels/*.parquet`` (I1)."""
+    """Append new rows strictly ``> last_exec_date`` into ``exec_aux_panels/*.parquet`` (I1).
+
+    Also supports expanding newly listed IPO columns and patching specific previously-NaN cells
+    for recovered failed stocks (`backfilled_cells`) without touching healthy historical cells.
+    """
     aux_dir = v2_cache_dir / "exec_aux_panels"
     if not aux_dir.exists():
         aux_dir.mkdir(parents=True, exist_ok=True)
@@ -937,6 +967,7 @@ def _update_exec_aux_panels(
 
     existing_aux: dict[str, pd.DataFrame] = {}
     orig_meta: dict[str, tuple[Any, Any]] = {}
+    cols_expanded = False
     for name in EXEC_AUX_DTYPES:
         p = aux_dir / f"{name}.parquet"
         if p.is_file():
@@ -944,9 +975,48 @@ def _update_exec_aux_panels(
             orig_meta[name] = (df.index.name, df.columns.name)
             if truncate_after_base and base_ts is not None:
                 df = df.loc[df.index <= base_ts]
+            missing_cols = [c for c in codes if c not in df.columns]
+            if missing_cols:
+                cols_expanded = True
+                fill_val = np.nan if EXEC_AUX_DTYPES[name] == "float32" else False
+                df = _expand_df_columns(df, missing_cols, dtype=EXEC_AUX_DTYPES[name], fill_value=fill_val)
             existing_aux[name] = df
         else:
             orig_meta[name] = ("date", None if name == "exact_pit_fin_risk" else "code")
+
+    # Patch recovered per-stock historical cells (only where previously missing/NaN)
+    bf_touched = False
+    if backfilled_cells and existing_aux:
+        bf_dts = sorted({ts for dts in backfilled_cells.values() for ts in dts if ts in full_cal})
+        if bf_dts:
+            earliest_pos = int(full_cal.get_loc(bf_dts[0]))
+            latest_pos = int(full_cal.get_loc(bf_dts[-1]))
+            lb_pos_bf = max(0, earliest_pos - 60)
+            win_bf_cal = full_cal[lb_pos_bf : latest_pos + 1]
+            ro_bf = panels["raw_open"].loc[win_bf_cal]
+            rc_bf = panels["raw_close"].loc[win_bf_cal]
+            ac_bf = panels["adj_close"].loc[win_bf_cal]
+            amt_bf = panels["amount_yuan"].loc[win_bf_cal]
+            st_bf = panels["is_st"].loc[win_bf_cal]
+            ao_bf = compute_adj_open(ro_bf, rc_bf, ac_bf)
+            lp_bf = compute_board_limit_pct(win_bf_cal, codes, st_bf)
+            luo_bf, ldo_bf = compute_open_limit_masks(ro_bf, rc_bf, ao_bf, ac_bf, amt_bf, lp_bf)
+            bf_sources = {
+                "adj_open": ao_bf,
+                "limit_up_open": luo_bf,
+                "limit_down_open": ldo_bf,
+            }
+            for code, dts in backfilled_cells.items():
+                for ts in dts:
+                    ao_ex = existing_aux.get("adj_open")
+                    # Explicit guard: only patch cells that were missing/NaN in adj_open
+                    if ao_ex is not None and ts in ao_ex.index and code in ao_ex.columns and pd.notna(ao_ex.at[ts, code]):
+                        continue
+                    for name, src_df in bf_sources.items():
+                        ex_df = existing_aux.get(name)
+                        if ex_df is not None and ts in ex_df.index and code in ex_df.columns:
+                            ex_df.at[ts, code] = src_df.at[ts, code]
+                            bf_touched = True
 
     # Determine the earliest missing tail date across the 4 exec aux panels
     if existing_aux:
@@ -960,13 +1030,19 @@ def _update_exec_aux_panels(
         aux_new_cal = full_cal
 
     if len(aux_new_cal) == 0:
-        if truncate_after_base:
+        if truncate_after_base or cols_expanded or bf_touched:
             for name, df in existing_aux.items():
                 idx_nm, col_nm = orig_meta[name]
                 out = df.astype(EXEC_AUX_DTYPES[name])
                 out.index.name = idx_nm
                 out.columns.name = col_nm
                 write_parquet_atomic(out, aux_dir / f"{name}.parquet", index=True)
+        # Keep industry_map column-aligned if IPO columns were added
+        ind_path = aux_dir / "industry_map.parquet"
+        if cols_expanded and ind_path.is_file():
+            ind_df = pd.read_parquet(ind_path)
+            ind_df = _expand_df_columns(ind_df, codes, dtype="int16", fill_value=-1)
+            write_parquet_atomic(ind_df.astype("int16"), ind_path, index=True)
         return []
 
     # Compute adj_open, limit_up_open, limit_down_open on a lookback window so ffill() captures halts
@@ -1022,7 +1098,7 @@ def _update_exec_aux_panels(
             ex_last = ex_df.index[-1]
             # Strict I1: ONLY append rows strictly > ex_last
             tail_df = new_df.loc[new_df.index > ex_last]
-            if len(tail_df) == 0 and not truncate_after_base:
+            if len(tail_df) == 0 and not (truncate_after_base or cols_expanded or bf_touched):
                 continue
             merged = pd.concat([ex_df, tail_df.reindex(columns=ex_df.columns)], axis=0).sort_index()
         else:
@@ -1032,13 +1108,16 @@ def _update_exec_aux_panels(
         out.columns.name = col_nm
         write_parquet_atomic(out, aux_dir / f"{name}.parquet", index=True)
 
-    # Keep industry_map.parquet row-aligned if it already exists (causal ffill, zero history rewrite)
+    # Keep industry_map.parquet row- & column-aligned if it already exists (causal ffill, zero history rewrite)
     ind_path = aux_dir / "industry_map.parquet"
     if ind_path.is_file():
         ind_df = pd.read_parquet(ind_path)
         ind_idx_nm, ind_col_nm = ind_df.index.name, ind_df.columns.name
         if truncate_after_base and base_ts is not None:
             ind_df = ind_df.loc[ind_df.index <= base_ts]
+        ind_expanded = any(c not in ind_df.columns for c in codes)
+        if ind_expanded:
+            ind_df = _expand_df_columns(ind_df, codes, dtype="int16", fill_value=-1)
         if len(ind_df) > 0:
             ind_last = ind_df.index[-1]
             missing_ind_cal = full_cal[full_cal > ind_last]
@@ -1054,7 +1133,7 @@ def _update_exec_aux_panels(
                 merged_ind.index.name = ind_idx_nm
                 merged_ind.columns.name = ind_col_nm
                 write_parquet_atomic(merged_ind, ind_path, index=True)
-            elif truncate_after_base:
+            elif truncate_after_base or ind_expanded:
                 ind_df.index.name = ind_idx_nm
                 ind_df.columns.name = ind_col_nm
                 write_parquet_atomic(ind_df.astype("int16"), ind_path, index=True)
@@ -1071,7 +1150,7 @@ def update_micro_panels(
     v2_cache_dir: Path | str | None = DEFAULT_V2_CACHE_DIR,
     *,
     chain: ProviderChain | None = None,
-    refresh_yjbb: bool = False,
+    refresh_yjbb: bool | None = None,
     allow_snapshot_patch: bool = True,
     max_stocks: int | None = None,
     lock_timeout_sec: float = 900.0,
@@ -1128,23 +1207,26 @@ def update_micro_panels(
         prev_official_date = str(meta.get("official_end_date") or (official_cal[-1] if official_cal else cal_strs[-1]))
         if prev_official_date not in cal_strs:
             prev_official_date = official_cal[-1] if official_cal else cal_strs[-1]
-        prev_failed_codes: set[str] = {str(c).upper() for c in (meta.get("failed_codes") or [])}
 
-        # Active universe: traded in last ACTIVE_LOOKBACK_TRADING_DAYS or previously failed
-        official_amt = panels["amount_yuan"].loc[panels["amount_yuan"].index <= pd.Timestamp(prev_official_date)]
-        lb = min(len(official_amt), ACTIVE_LOOKBACK_TRADING_DAYS)
-        active_mask = (official_amt.iloc[-lb:] > 0).any(axis=0)
-        active_set = set(active_mask[active_mask].index.tolist()) | (prev_failed_codes & set(all_codes))
-        active_codes = sorted(active_set)
-        if max_stocks is not None and max_stocks > 0:
-            active_codes = active_codes[:max_stocks]
-            active_set = set(active_codes)
+        # Per-stock failed_codes_since: {code: anchor_date_before_failure}
+        prev_failed_since: dict[str, str] = {}
+        raw_fcs = meta.get("failed_codes_since")
+        if isinstance(raw_fcs, dict):
+            for k, v in raw_fcs.items():
+                c_u = str(k).upper()
+                if c_u in code_to_col and isinstance(v, str) and len(v) >= 10:
+                    prev_failed_since[c_u] = v[:10]
+        for c_raw in (meta.get("failed_codes") or []):
+            c_u = str(c_raw).upper()
+            if c_u in code_to_col and c_u not in prev_failed_since:
+                prev_failed_since[c_u] = prev_official_date
+        prev_failed_codes: set[str] = set(prev_failed_since.keys())
 
         providers_list = hub_chain.describe()
         chain_warn_start = len(hub_chain.warnings)
 
         # ------------------------------------------------------------------
-        # Phase A: Fetch calendar, benchmarks, and official bars (in-memory)
+        # Phase A: Fetch calendar, universe, benchmarks, and official bars
         # ------------------------------------------------------------------
         probe_start = (dt.date.fromisoformat(prev_official_date) - dt.timedelta(days=14)).isoformat()
         bars_available = False
@@ -1163,40 +1245,123 @@ def update_micro_panels(
         except Exception as exc:
             run_warnings.append(f"bars_calendar_unavailable: {type(exc).__name__}: {str(exc)[:120]}")
 
+        # Evict stale (> MAX_FAILED_CODE_RETRY_DAYS) codes before deciding whether official sync is needed
+        asof_d = dt.date.fromisoformat(official_latest_date if bars_available else target_dt)
+        evicted_any_failed = False
+        for c in list(prev_failed_since.keys()):
+            since_str = prev_failed_since[c]
+            try:
+                age_days = (asof_d - dt.date.fromisoformat(since_str)).days
+            except ValueError:
+                age_days = MAX_FAILED_CODE_RETRY_DAYS + 1
+            if age_days > MAX_FAILED_CODE_RETRY_DAYS:
+                run_warnings.append(f"failed_code_evicted:{c}:since={since_str}:age_days={age_days}")
+                prev_failed_since.pop(c, None)
+                evicted_any_failed = True
+        prev_failed_codes = set(prev_failed_since.keys())
+
         need_official_sync = bars_available and (
             bool(official_new_dates)
             or any(d <= official_latest_date for d in patched_dates)
-            or bool(prev_failed_codes)
+            or bool(prev_failed_since)
             or recovering
         )
 
-        # Maintain append-only PIT yjbb first_notice_dates ledger
+        # Refresh live exchange universe early so new IPOs dynamically expand columns
+        # and long-halted (>120d) listed stocks resuming trading are included in active_codes.
+        uni: dict[str, Any] = {}
+        new_ipo_codes: list[str] = []
+        if need_official_sync:
+            try:
+                uni = hub_chain.all_universe(fallback_codes=all_codes)
+            except Exception as exc:
+                run_warnings.append(f"universe_fetch_failed:{type(exc).__name__}")
+                uni = {}
+            new_ipo_codes = sorted(
+                c for c in uni.keys()
+                if c not in code_to_col
+                and not hub_codes.is_index(c)
+                and c.startswith(("SH60", "SH68", "SZ00", "SZ30"))
+            )
+            if new_ipo_codes:
+                for name, dtype in PANEL_DTYPES.items():
+                    fill_val = False if dtype == "bool" else (0 if dtype == "int32" else np.nan)
+                    panels[name] = _expand_df_columns(
+                        panels[name], new_ipo_codes, dtype=dtype, fill_value=fill_val
+                    )
+                all_codes = list(panels["raw_close"].columns)
+                code_to_col = {c: i for i, c in enumerate(all_codes)}
+
+        # Evict delisted codes (absent from live exchange universe) from prev_failed_since
+        if uni:
+            for c in list(prev_failed_since.keys()):
+                if c not in uni:
+                    since_str = prev_failed_since[c]
+                    run_warnings.append(f"failed_code_evicted_delisted:{c}:since={since_str}")
+                    prev_failed_since.pop(c, None)
+                    evicted_any_failed = True
+            prev_failed_codes = set(prev_failed_since.keys())
+
+        # Active universe: traded in last 120d OR still listed in exchange universe (captures >120d halts)
+        # OR newly listed IPOs OR pending failed_codes_since retries
+        official_amt = panels["amount_yuan"].loc[panels["amount_yuan"].index <= pd.Timestamp(prev_official_date)]
+        lb = min(len(official_amt), ACTIVE_LOOKBACK_TRADING_DAYS)
+        active_mask = (official_amt.iloc[-lb:] > 0).any(axis=0)
+        listed_existing = set(uni.keys()) & set(all_codes)
+        active_set = (
+            set(active_mask[active_mask].index.tolist())
+            | listed_existing
+            | set(new_ipo_codes)
+            | (prev_failed_codes & set(all_codes))
+        )
+        active_codes = sorted(active_set)
+        if max_stocks is not None and max_stocks > 0:
+            active_codes = active_codes[:max_stocks]
+            active_set = set(active_codes)
+
+        # Maintain append-only PIT yjbb first_notice_dates ledger (daily-throttled auto-refresh in filing windows)
+        asof_yjbb = official_latest_date if bars_available else target_dt
+        last_yjbb_refresh = str(meta.get("last_yjbb_refresh") or "")
+        is_fake_only_chain = bool(hub_chain.providers) and all(
+            type(p).__name__ == "FakeProvider" for p in hub_chain.providers
+        )
         refresh_qs: list[str] = []
-        if refresh_yjbb or yjbb_fetcher is not None:
-            refresh_qs = active_filing_quarters(official_latest_date if bars_available else target_dt)
+        if refresh_yjbb is True:
+            refresh_qs = active_filing_quarters(asof_yjbb)
+        elif refresh_yjbb is None:
+            if is_yjbb_filing_window(asof_yjbb) and last_yjbb_refresh < asof_yjbb:
+                if yjbb_fetcher is not None or not is_fake_only_chain:
+                    refresh_qs = active_filing_quarters(asof_yjbb)
+        yjbb_warn_start = len(run_warnings)
         ledger = update_first_notice_ledger(
             yjbb_dir,
             all_codes,
-            asof_date=official_latest_date if bars_available else target_dt,
+            asof_date=asof_yjbb,
             refresh_quarters=refresh_qs,
             yjbb_fetcher=yjbb_fetcher,
             warnings_out=run_warnings,
         )
+        if refresh_qs:
+            yjbb_new_warns = [w for w in run_warnings[yjbb_warn_start:] if w.startswith("yjbb_fetch_failed:")]
+            if len(yjbb_new_warns) < len(set(refresh_qs)):
+                meta["last_yjbb_refresh"] = asof_yjbb
 
         official_updated_stocks = 0
-        failed_codes: set[str] = set(prev_failed_codes)
+        failed_codes_since: dict[str, str] = dict(prev_failed_since)
+        backfilled_cells: dict[str, list[pd.Timestamp]] = {}
         st_names_flagged = 0
         appended_dates: list[str] = []
         sources_used: set[str] = set()
         stock_names: dict[str, str] = hub_io.load_json(names_path, default={})
         if not isinstance(stock_names, dict):
             stock_names = {}
+        fresh_stock_names: dict[str, str] = {}
 
-        # Capture pre-commit anchor & truncation flag BEFORE Phase B mutates patched_dates / prev_official_date
-        # so Phase D (_update_exec_aux_panels) cleanly overwrites superseded provisional snapshot rows.
+        # Capture pre-commit anchor & truncation flag BEFORE Phase B mutates patched_dates / prev_official_date.
+        # Strict I1 (P0-Q3): NEVER truncate committed official history due to individual failed_codes_since!
         pre_commit_base_ts: pd.Timestamp | None = pd.Timestamp(prev_official_date) if need_official_sync else None
         pre_commit_truncate: bool = bool(
-            need_official_sync and (bool(patched_dates) or bool(prev_failed_codes) or recovering)
+            need_official_sync and (bool(patched_dates) or recovering)
         )
 
         if need_official_sync:
@@ -1205,25 +1370,50 @@ def update_micro_panels(
                 | {d for d in patched_dates if prev_official_date < d <= official_latest_date}
             )
             # Fetch benchmarks via ProviderChain
-            bench_res = hub_chain.daily_bars(list(BENCHMARKS), probe_start, official_latest_date)
-            bench_bars.update(bench_res.bars)
+            if sync_dates or pre_commit_truncate:
+                bench_res = hub_chain.daily_bars(list(BENCHMARKS), probe_start, official_latest_date)
+                bench_bars.update(bench_res.bars)
 
-            # Fetch all active stock bars via ProviderChain (Hithink 10d dump 2.2s + Tencent fallback)
-            # Include prev_official_date for I6 anchor overlap & preclose continuity
-            batch_start = prev_official_date
-            stock_res = hub_chain.daily_bars(active_codes, batch_start, official_latest_date)
-            sources_used.update(stock_res.source_by_code.values())
+            # Fetch main batch for active_codes when appending new dates or replacing snapshot patches
+            if sync_dates or pre_commit_truncate:
+                stock_res = hub_chain.daily_bars(active_codes, prev_official_date, official_latest_date)
+                sources_used.update(stock_res.source_by_code.values())
+                if active_codes and (len(stock_res.failed) / len(active_codes)) > MAX_FAILURE_ABORT_RATIO:
+                    raise RuntimeError(
+                        f"ProviderChain daily_bars aborted: {len(stock_res.failed)}/{len(active_codes)} failed"
+                    )
+            else:
+                stock_res = hub_chain.daily_bars([], prev_official_date, official_latest_date)
 
-            if active_codes and (len(stock_res.failed) / len(active_codes)) > MAX_FAILURE_ABORT_RATIO:
-                raise RuntimeError(
-                    f"ProviderChain daily_bars aborted: {len(stock_res.failed)}/{len(active_codes)} failed"
-                )
+            # Targeted per-stock fetch for failed_codes_since (kept separate from main stock_res so a
+            # failed historical retry NEVER clobbers a successful main-batch bar for today!)
+            retry_bars: dict[str, pd.DataFrame] = {}
+            retry_failed: dict[str, str] = {}
+            retry_codes = [
+                c for c in sorted(prev_failed_since)
+                if c in active_set and (prev_failed_since[c] < prev_official_date or not (sync_dates or pre_commit_truncate))
+            ]
+            if retry_codes:
+                min_retry_start = min(prev_failed_since[c] for c in retry_codes)
+                retry_res = hub_chain.daily_bars(retry_codes, min_retry_start, official_latest_date)
+                sources_used.update(retry_res.source_by_code.values())
+                for c in retry_codes:
+                    if c in retry_res.bars:
+                        retry_bars[c] = retry_res.bars[c]
+                        if c not in stock_res.bars:
+                            stock_res.bars[c] = retry_res.bars[c]
+                            stock_res.failed.pop(c, None)
+                    elif c in retry_res.failed:
+                        retry_failed[c] = retry_res.failed[c]
+                        # Only record into stock_res.failed if main batch did NOT already succeed!
+                        if c not in stock_res.bars:
+                            stock_res.failed[c] = retry_res.failed[c]
 
-            # Refresh live stock names from ProviderChain.all_universe() (Hithink primary)
-            uni = hub_chain.all_universe(fallback_codes=active_codes)
+            # Merge live exchange stock names from uni (authoritative for ST / 摘帽)
             for c, info in uni.items():
                 if info.name:
                     stock_names[c] = info.name
+                    fresh_stock_names[c] = info.name
 
             # Supplement turn_pct & circ_mv_yi via Tencent qt.gtimg.cn (and kline for multi-day gaps)
             q_fetch = quote_supplement_fetcher or fetch_tencent_quote_supplement
@@ -1234,6 +1424,7 @@ def update_micro_panels(
                     nm = str(q.get("name") or "").strip()
                     if nm and not hub_codes.is_index(c):
                         stock_names[c] = nm
+                        fresh_stock_names[c] = nm
             except Exception as exc:
                 run_warnings.append(f"quote_supplement_failed:{type(exc).__name__}")
 
@@ -1249,12 +1440,201 @@ def update_micro_panels(
             # Stage incremental panel update strictly > base_ts (I1)
             # ------------------------------------------------------------------
             base_ts = pd.Timestamp(prev_official_date)
-            truncate_flag = bool(patched_dates) or bool(prev_failed_codes) or recovering
+            truncate_flag = bool(patched_dates) or recovering
             if truncate_flag:
                 for name in list(panels.keys()):
                     panels[name] = panels[name].loc[panels[name].index <= base_ts]
 
             hist_cal = panels["raw_close"].index
+
+            # ------------------------------------------------------------------
+            # Targeted cell-level backfill for previously failed stocks (zero global truncate!)
+            # ------------------------------------------------------------------
+            retry_still_pending: set[str] = set()
+            if prev_failed_since:
+                for code in sorted(prev_failed_since.keys()):
+                    if code not in active_set or code not in code_to_col:
+                        continue
+                    since_dt = prev_failed_since[code]
+                    since_ts = pd.Timestamp(since_dt)
+                    fill_dts = [
+                        ts for ts in hist_cal
+                        if since_ts < ts <= base_ts and pd.isna(panels["raw_close"].at[ts, code])
+                    ]
+                    if not fill_dts:
+                        if code not in stock_res.failed and code not in retry_failed and (not sync_dates):
+                            failed_codes_since.pop(code, None)
+                        continue
+                    if code in retry_failed:
+                        run_warnings.append(f"retry_failed:{code}:{retry_failed[code]}")
+                    df_raw = retry_bars.get(code)
+                    if df_raw is None or df_raw.empty:
+                        # (a) Fallback to main-batch bars when available (covers single-day holes on prev_official_date)
+                        df_raw = stock_res.bars.get(code)
+                    if df_raw is None or df_raw.empty:
+                        if code in stock_res.failed and code not in retry_failed:
+                            run_warnings.append(f"retry_failed:{code}:{stock_res.failed[code]}")
+                        retry_still_pending.add(code)
+                        continue
+
+                    hist_before_since = panels["raw_close"].loc[hist_cal <= since_ts, code]
+                    ac_before_since = panels["adj_close"].loc[hist_cal <= since_ts, code]
+                    valid_bf = (
+                        hist_before_since.notna()
+                        & (hist_before_since > 0)
+                        & ac_before_since.notna()
+                        & (ac_before_since > 0)
+                    )
+                    if valid_bf.any():
+                        anchor_ts_bf = valid_bf[valid_bf].index[-1]
+                        anchor_dt_bf = anchor_ts_bf.strftime("%Y-%m-%d")
+                        anchor_rc_bf = float(hist_before_since.loc[anchor_ts_bf])
+                        anchor_ac_bf = float(ac_before_since.loc[anchor_ts_bf])
+                    else:
+                        first_rows_bf = df_raw[df_raw["date"] > since_dt].sort_values("date")
+                        if first_rows_bf.empty:
+                            retry_still_pending.add(code)
+                            continue
+                        anchor_dt_bf = since_dt
+                        anchor_rc_bf = float(first_rows_bf.iloc[0]["close"])
+                        anchor_ac_bf = anchor_rc_bf
+
+                    overlap_bf = df_raw[df_raw["date"] == anchor_dt_bf]
+                    if not overlap_bf.empty and anchor_rc_bf > 0:
+                        prov_px_bf = float(overlap_bf.iloc[0]["close"])
+                        if abs(prov_px_bf - anchor_rc_bf) / anchor_rc_bf > ANCHOR_TOLERANCE:
+                            retry_still_pending.add(code)
+                            run_warnings.append(
+                                f"retry_anchor_mismatch:{code}@{anchor_dt_bf} prov={prov_px_bf:.4f} store={anchor_rc_bf:.4f}"
+                            )
+                            continue
+
+                    new_rows_bf = df_raw[df_raw["date"] > anchor_dt_bf]
+                    vol_ok_bf, vol_err_bf = validate_volume_post_condition(new_rows_bf, code=code)
+                    if not vol_ok_bf:
+                        retry_still_pending.add(code)
+                        run_warnings.append(f"retry_volume_guard_failed:{vol_err_bf}")
+                        continue
+
+                    min_raw_d = str(df_raw["date"].min())
+                    max_raw_d = str(df_raw["date"].max())
+                    head_truncated = min_raw_d > fill_dts[0].strftime("%Y-%m-%d")
+                    if head_truncated and not new_rows_bf.empty and anchor_rc_bf > 0:
+                        first_r = new_rows_bf.sort_values("date").iloc[0]
+                        first_pre = (
+                            float(first_r.preclose)
+                            if hasattr(first_r, "preclose") and pd.notna(first_r.preclose)
+                            else np.nan
+                        )
+                        if math.isfinite(first_pre) and abs(first_pre - anchor_rc_bf) / anchor_rc_bf <= ANCHOR_TOLERANCE:
+                            head_truncated = False
+                    # Only stitch contiguous bars starting from <= fill_dts[0] (or matching anchor preclose after a halt);
+                    # if head is truncated, do NOT stitch across missing earlier dates (preserve I2 adj_close chain!).
+                    if head_truncated:
+                        retry_still_pending.add(code)
+                        run_warnings.append(
+                            f"retry_truncated_head:{code}:min_raw={min_raw_d}:first_hole={fill_dts[0].strftime('%Y-%m-%d')}"
+                        )
+                        continue
+
+                    stitched_bf = stitch_adj_close_from_raw(
+                        df_raw,
+                        anchor_date=anchor_dt_bf,
+                        anchor_raw_close=anchor_rc_bf,
+                        anchor_adj_close=anchor_ac_bf,
+                    )
+                    row_by_d = {str(r.date): r for r in new_rows_bf.itertuples(index=False)}
+                    fs_hist_col = panels["float_shares"].loc[hist_cal <= since_ts, code].dropna()
+                    fallback_fs_bf = float(fs_hist_col.iloc[-1]) if len(fs_hist_col) > 0 else np.nan
+                    q_info_bf = quote_supp.get(code)
+                    kt_map_bf = kline_turn.get(code, {})
+                    prev_rc_bf = anchor_rc_bf
+
+                    filled_for_code: list[pd.Timestamp] = []
+                    for ts in fill_dts:
+                        d = ts.strftime("%Y-%m-%d")
+                        r = row_by_d.get(d)
+                        if r is None:
+                            continue
+                        rc_v = float(r.close)
+                        ac_v = stitched_bf.get(d)
+                        if not (math.isfinite(rc_v) and rc_v > 0) or ac_v is None or not math.isfinite(ac_v):
+                            continue
+                        vol_v = float(r.volume)
+                        amt_v = float(r.amount) if pd.notna(r.amount) else (rc_v * vol_v)
+                        tp_v = np.nan
+                        if q_info_bf and q_info_bf.get("date") == d:
+                            q_tp = q_info_bf.get("turn_pct", np.nan)
+                            if q_tp is not None and math.isfinite(float(q_tp)) and float(q_tp) >= 0:
+                                tp_v = float(q_tp)
+                        if not math.isfinite(tp_v) and d in kt_map_bf:
+                            tp_v = float(kt_map_bf[d])
+                        if not math.isfinite(tp_v) and math.isfinite(fallback_fs_bf) and fallback_fs_bf > 0 and vol_v > 0:
+                            tp_v = (vol_v / fallback_fs_bf) * 100.0
+
+                        panels["raw_open"].at[ts, code] = np.float32(r.open)
+                        panels["raw_close"].at[ts, code] = np.float32(rc_v)
+                        panels["raw_high"].at[ts, code] = np.float32(r.high)
+                        panels["raw_low"].at[ts, code] = np.float32(r.low)
+                        panels["adj_close"].at[ts, code] = np.float32(ac_v)
+                        panels["vol_shares"].at[ts, code] = np.float32(vol_v)
+                        panels["turn_pct"].at[ts, code] = np.float32(tp_v) if math.isfinite(tp_v) else np.nan
+                        panels["amount_yuan"].at[ts, code] = np.float32(amt_v) if math.isfinite(amt_v) else np.nan
+
+                        # Match main-path rolling 10-day median float_shares (turn_pct >= 0.20), ffill fallback
+                        ts_pos = int(hist_cal.get_loc(ts))
+                        win_lb = max(0, ts_pos - 9)
+                        win_idx = hist_cal[win_lb : ts_pos + 1]
+                        v_w = panels["vol_shares"].loc[win_idx, code]
+                        t_w = panels["turn_pct"].loc[win_idx, code]
+                        r_w = panels["raw_close"].loc[win_idx, code]
+                        valid_t_w = (t_w >= 0.20) & (v_w > 0) & (r_w > 0)
+                        fs_samples = (v_w / (t_w / 100.0)).where(valid_t_w).dropna()
+                        cur_fs_bf = float(fs_samples.median()) if len(fs_samples) > 0 else fallback_fs_bf
+                        if math.isfinite(cur_fs_bf) and cur_fs_bf > 0:
+                            fallback_fs_bf = cur_fs_bf
+                            panels["float_shares"].at[ts, code] = np.float32(cur_fs_bf)
+                            panels["circ_mv"].at[ts, code] = np.float32(rc_v * cur_fs_bf)
+
+                        pre_v = float(r.preclose) if hasattr(r, "preclose") and pd.notna(r.preclose) else np.nan
+                        ref_rc_bf = pre_v if (math.isfinite(pre_v) and pre_v > 0) else prev_rc_bf
+                        if math.isfinite(ref_rc_bf) and ref_rc_bf > 0:
+                            st_flag_bf = bool(panels["is_st"].at[ts, code])
+                            lp_val = (
+                                0.20 if code.startswith("SH68") or (code.startswith("SZ30") and ts >= CHINEXT_REFORM_DATE)
+                                else (0.05 if st_flag_bf else 0.10)
+                            )
+                            panels["limit_up"].at[ts, code] = bool(
+                                rc_v >= ref_rc_bf * (1.0 + lp_val - 0.002) and float(r.high) <= rc_v + 1e-4
+                            )
+                            panels["limit_down"].at[ts, code] = bool(
+                                rc_v <= ref_rc_bf * (1.0 - lp_val + 0.002) and float(r.low) >= rc_v - 1e-4
+                            )
+                        prev_rc_bf = rc_v
+                        filled_for_code.append(ts)
+
+                    if filled_for_code:
+                        backfilled_cells[code] = filled_for_code
+                        official_updated_stocks += 1
+
+                    # P1-2: only clear failed_codes_since when provider range covered all fill_dts;
+                    # if tail-truncated, advance `since` to the last date before the first unfilled hole.
+                    remaining_holes = [
+                        ts for ts in fill_dts
+                        if pd.isna(panels["raw_close"].at[ts, code]) and ts.strftime("%Y-%m-%d") > max_raw_d
+                    ]
+                    if remaining_holes:
+                        first_hole = remaining_holes[0]
+                        prior_dts = [ts for ts in hist_cal if ts < first_hole]
+                        new_since = prior_dts[-1].strftime("%Y-%m-%d") if prior_dts else since_dt
+                        failed_codes_since[code] = max(since_dt, new_since)
+                        retry_still_pending.add(code)
+                        run_warnings.append(
+                            f"retry_truncated_tail:{code}:max_raw={max_raw_d}:first_hole={first_hole.strftime('%Y-%m-%d')}"
+                        )
+                    else:
+                        failed_codes_since.pop(code, None)
+
             new_ts_list = [pd.Timestamp(d) for d in sync_dates if pd.Timestamp(d) > base_ts]
             # Avoid duplicating dates if not truncating
             keep_hist_mask = ~hist_cal.isin(new_ts_list)
@@ -1284,6 +1664,7 @@ def update_micro_panels(
                 vol_shares_new = np.full((n_new, n_codes), np.nan, dtype=np.float32)
                 turn_pct_new = np.full((n_new, n_codes), np.nan, dtype=np.float32)
                 amount_yuan_new = np.full((n_new, n_codes), np.nan, dtype=np.float32)
+                preclose_new = np.full((n_new, n_codes), np.nan, dtype=np.float32)
                 quote_fs_fallback = np.full((n_new, n_codes), np.nan, dtype=np.float32)
 
                 last_hist_fs = hist_fs.iloc[-1].values if len(hist_fs) > 0 else np.full(n_codes, np.nan)
@@ -1292,13 +1673,27 @@ def update_micro_panels(
                     j = code_to_col.get(code)
                     if j is None:
                         continue
+                    # Strict I2 guard: never stitch today's adj_close across an unresolved historical hole
+                    # in (since, base_ts], otherwise the hole's return is permanently lost from adj_close!
+                    if code in retry_still_pending:
+                        since_chk = failed_codes_since.get(code)
+                        if since_chk:
+                            since_chk_ts = pd.Timestamp(since_chk)
+                            still_has_hole = any(
+                                pd.isna(panels["raw_close"].at[ts, code]) or pd.isna(panels["adj_close"].at[ts, code])
+                                for ts in hist_cal
+                                if since_chk_ts < ts <= base_ts
+                            )
+                            if still_has_hole:
+                                continue
                     if code in stock_res.failed:
-                        failed_codes.add(code)
+                        failed_codes_since.setdefault(code, prev_official_date)
                         run_warnings.append(f"fetch_failed:{code}:{stock_res.failed[code]}")
                         continue
                     df_raw = stock_res.bars.get(code)
                     if df_raw is None or df_raw.empty:
-                        failed_codes.discard(code)
+                        if code not in retry_still_pending:
+                            failed_codes_since.pop(code, None)
                         continue
 
                     # Anchor strictly <= base_ts
@@ -1319,7 +1714,16 @@ def update_micro_panels(
                         if first_new_rows.empty:
                             continue
                         anchor_dt = prev_official_date
-                        anchor_rc = float(first_new_rows.iloc[0]["close"])
+                        first_pre = (
+                            float(first_new_rows.iloc[0]["preclose"])
+                            if "preclose" in first_new_rows.columns and pd.notna(first_new_rows.iloc[0]["preclose"])
+                            else np.nan
+                        )
+                        anchor_rc = (
+                            first_pre
+                            if (math.isfinite(first_pre) and first_pre > 0)
+                            else float(first_new_rows.iloc[0]["close"])
+                        )
                         anchor_ac = anchor_rc
 
                     # I6: anchor overlap sanity check
@@ -1327,7 +1731,7 @@ def update_micro_panels(
                     if not overlap.empty and anchor_rc > 0:
                         prov_px = float(overlap.iloc[0]["close"])
                         if abs(prov_px - anchor_rc) / anchor_rc > ANCHOR_TOLERANCE:
-                            failed_codes.add(code)
+                            failed_codes_since.setdefault(code, prev_official_date)
                             run_warnings.append(
                                 f"anchor_mismatch:{code}@{anchor_dt} prov={prov_px:.4f} store={anchor_rc:.4f}"
                             )
@@ -1337,7 +1741,7 @@ def update_micro_panels(
                     new_rows_df = df_raw[df_raw["date"] > anchor_dt]
                     vol_ok, vol_err = validate_volume_post_condition(new_rows_df, code=code)
                     if not vol_ok:
-                        failed_codes.add(code)
+                        failed_codes_since.setdefault(code, prev_official_date)
                         run_warnings.append(f"volume_guard_failed:{vol_err}")
                         continue
 
@@ -1381,6 +1785,10 @@ def update_micro_panels(
                         if not math.isfinite(tp_v) and math.isfinite(prev_fs_val) and prev_fs_val > 0 and vol_v > 0:
                             tp_v = (vol_v / prev_fs_val) * 100.0
 
+                        pre_v = float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else np.nan
+                        if math.isfinite(pre_v) and pre_v > 0:
+                            preclose_new[r_i, j] = np.float32(pre_v)
+
                         raw_open_new[r_i, j] = np.float32(row.open)
                         raw_close_new[r_i, j] = np.float32(rc_v)
                         raw_high_new[r_i, j] = np.float32(row.high)
@@ -1391,7 +1799,8 @@ def update_micro_panels(
                         amount_yuan_new[r_i, j] = np.float32(amt_v) if math.isfinite(amt_v) else np.nan
                         wrote_any = True
 
-                    failed_codes.discard(code)
+                    if code not in retry_still_pending:
+                        failed_codes_since.pop(code, None)
                     if wrote_any:
                         official_updated_stocks += 1
 
@@ -1441,7 +1850,7 @@ def update_micro_panels(
                 rl_st_tail = panels["raw_low"].loc[st_tail_start:]
 
                 main_cols = [c for c in all_codes if c.startswith(("SH60", "SZ00"))]
-                raw_ret_st = rc_st_tail / rc_st_tail.shift(1) - 1.0
+                raw_ret_st = rc_st_tail / rc_st_tail.ffill().shift(1) - 1.0
                 is_st_micro_tail = pd.DataFrame(False, index=rc_st_tail.index, columns=all_codes)
                 if main_cols:
                     r_main = raw_ret_st[main_cols]
@@ -1467,46 +1876,75 @@ def update_micro_panels(
                     is_st_new.loc[dt_ts] = cur_st
                     prev_st = cur_st
 
-                # Overlay live exchange names on latest date only when target is current (not historical backfill)
+                # Overlay live exchange names on latest date only when target is current (not historical backfill).
+                # Stale cached cn_stock_names.json NEVER overwrites an already-detected is_st=True back to False!
                 today_str = now_dt.date().isoformat()
                 is_current_live = (target_date is None) or (target_dt >= today_str)
-                if is_current_live and stock_names:
+                if is_current_live:
                     for code in all_codes:
-                        if code in stock_names:
-                            flagged = is_st_name(stock_names[code])
+                        if code in fresh_stock_names:
+                            flagged = is_st_name(fresh_stock_names[code])
                             is_st_new.loc[new_cal[-1], code] = flagged
                             if flagged:
                                 st_names_flagged += 1
+                        elif code in stock_names and is_st_name(stock_names[code]):
+                            is_st_new.loc[new_cal[-1], code] = True
+                            st_names_flagged += 1
                 panels["is_st"] = pd.concat([panels["is_st"], is_st_new], axis=0).sort_index().astype(bool)
 
-                # 3. Board-aware limit_up / limit_down
-                lim_start_ts = hist_cal[-1]
-                rc_lim = panels["raw_close"].loc[lim_start_ts:]
-                rh_lim = panels["raw_high"].loc[lim_start_ts:]
-                rl_lim = panels["raw_low"].loc[lim_start_ts:]
-                st_lim = panels["is_st"].loc[lim_start_ts:]
-                prev_rc_lim = rc_lim.shift(1)
-                lim_pct = compute_board_limit_pct(rc_lim.index, all_codes, st_lim)
+                # 3. Board-aware limit_up / limit_down (ffill for resumption days + exchange preclose guard for splits)
+                last_valid_rc = panels["raw_close"].loc[hist_cal].ffill().iloc[-1]
+                rc_seed_and_new = pd.concat([last_valid_rc.to_frame().T, df_new_price["raw_close"]], axis=0)
+                prev_rc_ffill = rc_seed_and_new.ffill().shift(1).loc[new_cal]
+                preclose_df = pd.DataFrame(preclose_new, index=new_cal, columns=all_codes, dtype="float32")
+                ref_prev_rc = preclose_df.where(preclose_df.notna() & (preclose_df > 0), prev_rc_ffill)
+
+                rc_new_lim = df_new_price["raw_close"]
+                rh_new_lim = df_new_price["raw_high"]
+                rl_new_lim = df_new_price["raw_low"]
+                st_new_lim = panels["is_st"].loc[new_cal]
+                lim_pct = compute_board_limit_pct(new_cal, all_codes, st_new_lim)
 
                 limit_up_new = (
-                    prev_rc_lim.notna()
-                    & (rc_lim >= prev_rc_lim * (1.0 + lim_pct - 0.002))
-                    & (rh_lim <= rc_lim + 1e-4)
-                ).loc[new_cal].fillna(False).astype(bool)
+                    ref_prev_rc.notna()
+                    & (ref_prev_rc > 0)
+                    & (rc_new_lim >= ref_prev_rc * (1.0 + lim_pct - 0.002))
+                    & (rh_new_lim <= rc_new_lim + 1e-4)
+                ).fillna(False).astype(bool)
                 limit_down_new = (
-                    prev_rc_lim.notna()
-                    & (rc_lim <= prev_rc_lim * (1.0 - lim_pct + 0.002))
-                    & (rl_lim >= rc_lim - 1e-4)
-                ).loc[new_cal].fillna(False).astype(bool)
+                    ref_prev_rc.notna()
+                    & (ref_prev_rc > 0)
+                    & (rc_new_lim <= ref_prev_rc * (1.0 - lim_pct + 0.002))
+                    & (rl_new_lim >= rc_new_lim - 1e-4)
+                ).fillna(False).astype(bool)
 
                 panels["limit_up"] = pd.concat([panels["limit_up"], limit_up_new], axis=0).sort_index().astype(bool)
                 panels["limit_down"] = pd.concat([panels["limit_down"], limit_down_new], axis=0).sort_index().astype(bool)
 
-                # 4. listed_days (calendar-day increment)
+                # 4. listed_days (calendar-day increment; initialize newly listed IPOs from uni.list_date when known)
                 last_hist_ts = hist_cal[-1]
                 base_ld = panels["listed_days"].loc[last_hist_ts].values.astype(np.int32)
                 day_deltas = ((new_cal.values - np.datetime64(last_hist_ts)) / np.timedelta64(1, "D")).astype(np.int32)
                 ld_mat = np.maximum(0, base_ld[None, :] + day_deltas[:, None]).astype(np.int32)
+                for ipo_c in new_ipo_codes:
+                    j_ipo = code_to_col.get(ipo_c)
+                    if j_ipo is None:
+                        continue
+                    info_ipo = uni.get(ipo_c)
+                    ld_str = getattr(info_ipo, "list_date", None) if info_ipo is not None else None
+                    parsed_ld = pd.to_datetime(ld_str, errors="coerce") if ld_str else pd.NaT
+                    if pd.notna(parsed_ld):
+                        ld_ts = pd.Timestamp(parsed_ld).tz_localize(None)
+                        ld_mat[:, j_ipo] = np.maximum(0, ((new_cal.values - np.datetime64(ld_ts)) / np.timedelta64(1, "D")).astype(np.int32))
+                    else:
+                        traded_mask = np.isfinite(raw_close_new[:, j_ipo]) & (raw_close_new[:, j_ipo] > 0)
+                        if traded_mask.any():
+                            first_i = int(np.argmax(traded_mask))
+                            first_ts = new_cal[first_i]
+                            ld_mat[first_i:, j_ipo] = np.maximum(
+                                1,
+                                ((new_cal[first_i:].values - np.datetime64(first_ts)) / np.timedelta64(1, "D")).astype(np.int32) + 1,
+                            )
                 listed_days_new = pd.DataFrame(ld_mat, index=new_cal, columns=all_codes, dtype="int32")
                 panels["listed_days"] = pd.concat([panels["listed_days"], listed_days_new], axis=0).sort_index().astype("int32")
 
@@ -1531,16 +1969,18 @@ def update_micro_panels(
                 appended_dates = [ts.strftime("%Y-%m-%d") for ts in new_cal]
 
             # ------------------------------------------------------------------
-            # Phase B: Atomic Commit under StoreLock
+            # Phase B: Atomic Commit under StoreLock (skip full panel rewrite if nothing mutated)
             # ------------------------------------------------------------------
-            meta["commit_in_progress"] = {"started_at": now_dt.isoformat(), "target": official_latest_date}
-            hub_io.save_json_atomic(meta_path, meta)
+            panels_mutated = bool(new_ts_list) or bool(backfilled_cells) or bool(new_ipo_codes) or truncate_flag
+            if panels_mutated:
+                meta["commit_in_progress"] = {"started_at": now_dt.isoformat(), "target": official_latest_date}
+                hub_io.save_json_atomic(meta_path, meta)
 
-            for name, df in panels.items():
-                out_df = df.astype(PANEL_DTYPES[name])
-                out_df.index.name = orig_idx_names.get(name)
-                out_df.columns.name = orig_col_names.get(name)
-                write_parquet_atomic(out_df, panels_dir / f"{name}.parquet", index=True)
+                for name, df in panels.items():
+                    out_df = df.astype(PANEL_DTYPES[name])
+                    out_df.index.name = orig_idx_names.get(name)
+                    out_df.columns.name = orig_col_names.get(name)
+                    write_parquet_atomic(out_df, panels_dir / f"{name}.parquet", index=True)
 
             if bench_bars:
                 _merge_benchmarks_append_only(
@@ -1553,9 +1993,10 @@ def update_micro_panels(
             if stock_names:
                 hub_io.save_json_atomic(names_path, stock_names)
 
-            if not failed_codes:
-                patched_dates = {d for d in patched_dates if d > official_latest_date}
-                prev_official_date = official_latest_date
+            # Strict I1 (P0-Q3): always advance official_end_date to committed official_latest_date;
+            # individual failed stocks are tracked in failed_codes_since for localized cell backfill.
+            patched_dates = {d for d in patched_dates if d > official_latest_date}
+            prev_official_date = official_latest_date
 
             final_panel_end = (
                 panels["raw_close"].index[-1].strftime("%Y-%m-%d")
@@ -1567,7 +2008,8 @@ def update_micro_panels(
             meta.pop("commit_in_progress", None)
             meta["official_end_date"] = prev_official_date
             meta["patched_dates"] = sorted(patched_dates)
-            meta["failed_codes"] = sorted(failed_codes)
+            meta["failed_codes"] = sorted(failed_codes_since.keys())
+            meta["failed_codes_since"] = dict(sorted(failed_codes_since.items()))
             meta["last_names_refresh"] = official_latest_date
             meta["pipeline"] = "cn_data_hub.micro_panels"
             meta["hub_version"] = HUB_VERSION
@@ -1575,6 +2017,10 @@ def update_micro_panels(
             meta["sources_used"] = sorted(sources_used)
             all_warns = run_warnings + hub_chain.warnings[chain_warn_start:]
             meta["warnings"] = all_warns[:MAX_META_WARNINGS]
+            hub_io.save_json_atomic(meta_path, meta)
+        elif evicted_any_failed:
+            meta["failed_codes"] = sorted(failed_codes_since.keys())
+            meta["failed_codes_since"] = dict(sorted(failed_codes_since.items()))
             hub_io.save_json_atomic(meta_path, meta)
 
         # ------------------------------------------------------------------
@@ -1700,13 +2146,29 @@ def update_micro_panels(
                                     st_s = pd.DataFrame([st_row.values], index=snap_cal, columns=all_codes, dtype=bool)
                                     panels["is_st"] = pd.concat([panels["is_st"], st_s], axis=0).sort_index().astype(bool)
 
-                                    lim_p = compute_board_limit_pct(pd.DatetimeIndex([last_written_ts, snap_ts]), all_codes, panels["is_st"].loc[[last_written_ts, snap_ts]])
-                                    rc_pair = panels["raw_close"].loc[[last_written_ts, snap_ts]]
-                                    rh_pair = panels["raw_high"].loc[[last_written_ts, snap_ts]]
-                                    rl_pair = panels["raw_low"].loc[[last_written_ts, snap_ts]]
-                                    prc_pair = rc_pair.shift(1)
-                                    lu_s = (prc_pair.notna() & (rc_pair >= prc_pair * (1.0 + lim_p - 0.002)) & (rh_pair <= rc_pair + 1e-4)).loc[snap_cal].fillna(False).astype(bool)
-                                    ld_s = (prc_pair.notna() & (rc_pair <= prc_pair * (1.0 - lim_p + 0.002)) & (rl_pair >= rc_pair - 1e-4)).loc[snap_cal].fillna(False).astype(bool)
+                                    lim_p = compute_board_limit_pct(snap_cal, all_codes, panels["is_st"].loc[snap_cal])
+                                    last_valid_rc_s = panels["raw_close"].loc[:last_written_ts].ffill().iloc[-1]
+                                    pre_snap = pd.Series(
+                                        [
+                                            float(today_snaps[c].preclose)
+                                            if c in today_snaps and math.isfinite(float(today_snaps[c].preclose)) and float(today_snaps[c].preclose) > 0
+                                            else np.nan
+                                            for c in all_codes
+                                        ],
+                                        index=all_codes,
+                                        dtype="float32",
+                                    )
+                                    ref_rc_s = pd.DataFrame(
+                                        [pre_snap.where(pre_snap.notna(), last_valid_rc_s).values],
+                                        index=snap_cal,
+                                        columns=all_codes,
+                                        dtype="float32",
+                                    )
+                                    rc_snap = panels["raw_close"].loc[snap_cal]
+                                    rh_snap = panels["raw_high"].loc[snap_cal]
+                                    rl_snap = panels["raw_low"].loc[snap_cal]
+                                    lu_s = (ref_rc_s.notna() & (ref_rc_s > 0) & (rc_snap >= ref_rc_s * (1.0 + lim_p - 0.002)) & (rh_snap <= rc_snap + 1e-4)).fillna(False).astype(bool)
+                                    ld_s = (ref_rc_s.notna() & (ref_rc_s > 0) & (rc_snap <= ref_rc_s * (1.0 - lim_p + 0.002)) & (rl_snap >= rc_snap - 1e-4)).fillna(False).astype(bool)
                                     panels["limit_up"] = pd.concat([panels["limit_up"], lu_s], axis=0).sort_index().astype(bool)
                                     panels["limit_down"] = pd.concat([panels["limit_down"], ld_s], axis=0).sort_index().astype(bool)
 
@@ -1747,6 +2209,10 @@ def update_micro_panels(
                                     meta["patched_dates"] = sorted(patched_dates)
                                     hub_io.save_json_atomic(meta_path, meta)
 
+        # Persist meta if yjbb auto-refresh updated last_yjbb_refresh even when no official bar sync ran
+        if refresh_qs and not need_official_sync and meta.get("last_yjbb_refresh") == asof_yjbb:
+            hub_io.save_json_atomic(meta_path, meta)
+
         # ------------------------------------------------------------------
         # Phase D: Sync SmallCap V2 exec_aux_panels (strictly append-only)
         # ------------------------------------------------------------------
@@ -1759,6 +2225,7 @@ def update_micro_panels(
                 ledger=ledger,
                 base_ts=pre_commit_base_ts,
                 truncate_after_base=pre_commit_truncate,
+                backfilled_cells=backfilled_cells,
             )
 
         final_end = panels["raw_close"].index[-1].strftime("%Y-%m-%d")
@@ -1772,12 +2239,16 @@ def update_micro_panels(
             "appended_dates": appended_dates,
             "exec_aux_appended_dates": exec_aux_appended,
             "official_updated_stocks": official_updated_stocks,
+            "new_ipo_codes": new_ipo_codes,
+            "backfilled_codes": sorted(backfilled_cells.keys()),
             "snapshot_patched": snapshot_patched,
             "snapshot_patched_stocks": snapshot_patched_stocks,
             "patched_dates": sorted(patched_dates),
-            "failed_codes": sorted(failed_codes),
+            "failed_codes": sorted(failed_codes_since.keys()),
+            "failed_codes_since": dict(sorted(failed_codes_since.items())),
             "st_names_flagged": st_names_flagged,
             "ledger_rows": int(len(ledger)),
+            "yjbb_refreshed_quarters": list(refresh_qs),
             "providers": providers_list,
             "sources_used": sorted(sources_used),
             "warnings": (run_warnings + hub_chain.warnings[chain_warn_start:])[:MAX_META_WARNINGS],

@@ -517,9 +517,15 @@ def test_star_200_share_lot_rule_and_1_share_increment() -> None:
     assert notl_m == pytest.approx(12_000.0, abs=1e-9)
     assert comm_m == pytest.approx(5.0, abs=1e-9)
 
-    # Partial sell odd-lot check: STAR remaining < 200 liquidates all
-    assert calc_sell_lot_order("SH688002", desired_raw_shares=150.0, cur_raw_shares=312.0, sell_all=False) == pytest.approx(312.0)
-    assert calc_sell_lot_order("SH688002", desired_raw_shares=100.0, cur_raw_shares=350.0, sell_all=False) == pytest.approx(100.0)
+    # Partial sell SSE STAR rules (aligned with cb-quant):
+    # - partial sell < 200 shares is forbidden -> returns 0.0
+    # - partial sell >= 200 shares leaving < 200 shares liquidates all
+    # - partial sell >= 200 shares leaving >= 200 shares sells exact qty
+    assert calc_sell_lot_order("SH688002", desired_raw_shares=150.0, cur_raw_shares=312.0, sell_all=False) == pytest.approx(0.0)
+    assert calc_sell_lot_order("SH688002", desired_raw_shares=100.0, cur_raw_shares=350.0, sell_all=False) == pytest.approx(0.0)
+    assert calc_sell_lot_order("SH688002", desired_raw_shares=220.0, cur_raw_shares=312.0, sell_all=False) == pytest.approx(312.0)
+    assert calc_sell_lot_order("SH688002", desired_raw_shares=220.0, cur_raw_shares=450.0, sell_all=False) == pytest.approx(220.0)
+    assert calc_sell_lot_order("SH688002", desired_raw_shares=120.0, cur_raw_shares=180.0, sell_all=False) == pytest.approx(180.0)
 
 
 def test_star_skip_to_next_ranked_candidate_in_cash_simulator() -> None:
@@ -1157,4 +1163,108 @@ def test_vol_target_crowding_gate_reduces_exposure_on_crowding_spike() -> None:
     exp = overlay_vol_target_crowding(reg, target_vol=0.22, crowd_z_start=1.5, crowd_slope=0.25, crowd_floor=0.50)
     assert float(exp.iloc[15]) == pytest.approx(1.0, abs=1e-9)
     assert float(exp.iloc[25]) <= 0.65  # Tapered down by crowding gate!
+
+
+def test_load_v2_panels_tail_missing_aux_fallback_and_corp_action_limit_guard(tmp_path: Path) -> None:
+    """P0-Q1 & P2-2 regression: lagging exec_aux_panels backfills ONLY missing tail dates with corp-action protection."""
+    from small_cap_v2.backtest_engine import load_v2_panels
+
+    cal = pd.bdate_range("2026-12-09", periods=5)
+    codes = ["SH600001", "SZ000001"]
+    raw_dir = tmp_path / "small_cap_cache"
+    pdir = raw_dir / "panels"
+    pdir.mkdir(parents=True)
+    v2_dir = tmp_path / "small_cap_v2_cache"
+    aux_dir = v2_dir / "exec_aux_panels"
+    aux_dir.mkdir(parents=True)
+
+    rc = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
+    ro = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
+    ac = pd.DataFrame(20.0, index=cal, columns=codes, dtype="float32")
+    # Day 5 (cal[4]): SH600001 does a 2-for-1 stock split (raw price halves to 5.05, adj_close rises to 20.20 -> adj_factor doubles!)
+    ro.loc[cal[4], "SH600001"] = 5.05
+    rc.loc[cal[4], "SH600001"] = 5.05
+    ac.loc[cal[4], "SH600001"] = 20.20
+
+    amt = pd.DataFrame(5e7, index=cal, columns=codes, dtype="float32")
+    is_st = pd.DataFrame(False, index=cal, columns=codes, dtype=bool)
+    base_pfr = pd.DataFrame(False, index=cal, columns=codes, dtype=bool)
+    base_pfr.loc[cal[4], "SZ000001"] = True  # Only day 5 has True in panels/pit_fin_risk
+
+    for name, df in {
+        "raw_open": ro,
+        "raw_close": rc,
+        "raw_high": rc,
+        "raw_low": rc,
+        "adj_close": ac,
+        "vol_shares": amt / rc,
+        "turn_pct": pd.DataFrame(2.0, index=cal, columns=codes, dtype="float32"),
+        "amount_yuan": amt,
+        "circ_mv": pd.DataFrame(2e9, index=cal, columns=codes, dtype="float32"),
+        "is_st": is_st,
+        "limit_up": pd.DataFrame(False, index=cal, columns=codes, dtype=bool),
+        "limit_down": pd.DataFrame(False, index=cal, columns=codes, dtype=bool),
+        "listed_days": pd.DataFrame(1500, index=cal, columns=codes, dtype="int32"),
+        "pit_fin_risk": base_pfr,
+    }.items():
+        df.to_parquet(pdir / f"{name}.parquet")
+
+    pd.DataFrame([{"date": str(d.date()), "code": "SH000300", "close": 4000.0} for d in cal]).to_parquet(
+        raw_dir / "benchmarks.parquet", index=False
+    )
+
+    # exec_aux_panels lags behind by 1 day (covers ONLY cal[:4]) and marks cal[1] SH600001 as exact_pit_fin_risk=True
+    lag_cal = cal[:4]
+    exact_pfr_lag = pd.DataFrame(False, index=lag_cal, columns=codes, dtype=bool)
+    exact_pfr_lag.loc[cal[1], "SH600001"] = True
+    exact_pfr_lag.to_parquet(aux_dir / "exact_pit_fin_risk.parquet")
+    pd.DataFrame(20.0, index=lag_cal, columns=codes, dtype="float32").to_parquet(aux_dir / "adj_open.parquet")
+    pd.DataFrame(False, index=lag_cal, columns=codes, dtype=bool).to_parquet(aux_dir / "limit_up_open.parquet")
+    pd.DataFrame(False, index=lag_cal, columns=codes, dtype=bool).to_parquet(aux_dir / "limit_down_open.parquet")
+
+    loaded = load_v2_panels(raw_cache_dir=raw_dir, v2_cache_dir=v2_dir)
+
+    # Day 5 adj_open must NOT be NaN; derived accurately as 5.05 * (20.20 / 5.05) = 20.20
+    assert np.isfinite(loaded.adj_open.loc[cal[4], "SH600001"])
+    assert float(loaded.adj_open.loc[cal[4], "SH600001"]) == pytest.approx(20.20, rel=1e-4)
+    # Corporate-action jump guard: 2-for-1 split on day 5 must NOT trigger false limit_down_open!
+    assert bool(loaded.limit_down_open.loc[cal[4], "SH600001"]) is False
+    # exact_pit_fin_risk covered history (cal[1]) preserved; missing tail day (cal[4]) fell back to panels/pit_fin_risk
+    assert bool(loaded.pit_fin_risk.loc[cal[1], "SH600001"]) is True
+    assert bool(loaded.pit_fin_risk.loc[cal[4], "SZ000001"]) is True
+
+
+def test_slow_ma_anchor_date_immune_to_start_date_shift() -> None:
+    """P1-Q1 regression: SlowMA60/120 sampling phase is anchored to 2019-01-02 and immune to start-date shift."""
+    # Case 1: Full calendar starting at 2019-01-02 vs prepended with 2018 history
+    cal_full = pd.bdate_range("2018-06-01", periods=500)
+    rng = np.random.default_rng(123)
+    rets = np.concatenate([np.full(200, 0.002), np.full(150, -0.005), np.full(150, 0.003)]) + rng.normal(0, 0.008, 500)
+    ew_full = pd.Series(np.cumprod(1.0 + rets), index=cal_full)
+    cal_from_anchor = cal_full[cal_full >= pd.Timestamp("2019-01-02")]
+
+    exp_full = overlay_legacy_slow_ma(pd.DataFrame({"micro_ew": ew_full}), rebal_freq=5)
+    exp_from_anchor = overlay_legacy_slow_ma(pd.DataFrame({"micro_ew": ew_full.loc[cal_from_anchor]}), rebal_freq=5)
+    # After 120-day warmup on cal_from_anchor, weekly sample phase MUST match 100%
+    common_after_warmup = cal_from_anchor[130:]
+    np.testing.assert_allclose(
+        exp_full.loc[common_after_warmup].to_numpy(),
+        exp_from_anchor.loc[common_after_warmup].to_numpy(),
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+    # Case 2: Post-2019 sliced calendar shifted by 1 business day (2024-01-02 vs 2024-01-03)
+    cal_a = pd.bdate_range("2024-01-02", periods=260)
+    rets2 = np.concatenate([np.full(130, 0.002), np.full(80, -0.006), np.full(50, 0.004)]) + rng.normal(0, 0.005, 260)
+    ew_a = pd.Series(np.cumprod(1.0 + rets2), index=cal_a)
+    exp_a = overlay_legacy_slow_ma(pd.DataFrame({"micro_ew": ew_a}), rebal_freq=5)
+    exp_b = overlay_legacy_slow_ma(pd.DataFrame({"micro_ew": ew_a.iloc[1:]}), rebal_freq=5)
+    common2 = cal_a[135:]
+    np.testing.assert_allclose(
+        exp_a.loc[common2].to_numpy(),
+        exp_b.loc[common2].to_numpy(),
+        rtol=0.0,
+        atol=1e-12,
+    )
 

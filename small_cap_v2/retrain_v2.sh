@@ -14,10 +14,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 ALLOW_CPU=0
+SKIP_BUILD_DATASET=0
 EXTRA_ARGS=()
 for arg in "$@"; do
   if [[ "$arg" == "--allow-cpu" ]]; then
     ALLOW_CPU=1
+  elif [[ "$arg" == "--skip-build-dataset" ]]; then
+    SKIP_BUILD_DATASET=1
   else
     EXTRA_ARGS+=("$arg")
   fi
@@ -39,11 +42,60 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   export OMP_NUM_THREADS=1
 fi
 
-DATA_DIR="${CBQ_SMALL_CAP_V2_CACHE_DIR:-$HOME/.qlib/small_cap_v2_cache}"
-MODELS_DIR="${CBQ_SMALL_CAP_V2_MODELS_DIR:-$HOME/.qlib/small_cap_v2_models}"
+RAW_CACHE_DIR="${CBQ_QLIB_MICRO_CACHE_DIR:-$HOME/.qlib/qlib_data/cn_data_full/small_cap_cache}"
+DATA_DIR="${CBQ_QLIB_MICRO_V2_CACHE_DIR:-${CBQ_SMALL_CAP_V2_CACHE_DIR:-$HOME/.qlib/small_cap_v2_cache}}"
+MODELS_DIR="${CBQ_QLIB_MICRO_V2_MODELS_DIR:-${CBQ_SMALL_CAP_V2_MODELS_DIR:-$HOME/.qlib/small_cap_v2_models}}"
+OUT_DIR="${CBQ_QLIB_MICRO_OUT_DIR:-$REPO_ROOT/outputs/micro_picks}"
+
+_maybe_refresh_dataset() {
+  if [[ "$SKIP_BUILD_DATASET" == "1" ]]; then
+    return 0
+  fi
+  local panel_rc="$RAW_CACHE_DIR/panels/raw_close.parquet"
+  if [[ ! -f "$panel_rc" ]]; then
+    return 0
+  fi
+  local need_build
+  need_build="$("$PYTHON" - "$panel_rc" "$DATA_DIR/small_cap_v2_dataset.parquet" "$DATA_DIR/small_cap_v2_meta.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+import pandas as pd
+
+panel_rc = Path(sys.argv[1])
+ds_path = Path(sys.argv[2])
+meta_path = Path(sys.argv[3])
+
+if not ds_path.is_file() or not meta_path.is_file():
+    print("1")
+    raise SystemExit(0)
+
+try:
+    rc_idx = pd.read_parquet(panel_rc, columns=[]).index
+    panel_max = str(pd.to_datetime(rc_idx).max().date()) if len(rc_idx) > 0 else ""
+except Exception:
+    print("0")
+    raise SystemExit(0)
+
+try:
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    dr = meta.get("date_range") or []
+    ds_max = str(dr[1])[:10] if len(dr) >= 2 else ""
+except Exception:
+    ds_max = ""
+
+print("1" if (panel_max and (not ds_max or panel_max > ds_max)) else "0")
+PY
+)"
+  if [[ "$need_build" == "1" ]]; then
+    echo "[retrain_v2] 检测到 panels 新于 small_cap_v2_dataset.parquet（或数据集缺失），正在刷新 V2 训练数据集..."
+    "$PYTHON" -u "$SCRIPT_DIR/build_dataset.py" --cache-dir "$RAW_CACHE_DIR" --out-dir "$DATA_DIR"
+  fi
+}
 
 # 1) Local CUDA GPU check (no torch required — uses CatBoost CUDA probe or nvidia-smi)
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  _maybe_refresh_dataset
   echo "[retrain_v2] 检测到本机 CUDA GPU，开始训练 SmallCap V2 Live Fold (6 clean base42 models × 2 seeds)..."
   "$PYTHON" -u "$SCRIPT_DIR/export_v2_live.py" \
     --train-live-fold \
@@ -56,13 +108,16 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
     --bootstrap-signals \
     --infer \
     --skip-fetch \
+    --raw-cache-dir "$RAW_CACHE_DIR" \
     --data-dir "$DATA_DIR" \
-    --models-dir "$MODELS_DIR"
+    --models-dir "$MODELS_DIR" \
+    --out-dir "$OUT_DIR"
   exit 0
 fi
 
 # 2) Remote win-gpu SSH check (non-interactive, 5s timeout)
 if [[ "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "nvidia-smi -L >/dev/null 2>&1" 2>/dev/null; then
+  _maybe_refresh_dataset
   echo "[retrain_v2] 检测到远程 win-gpu (CUDA) 可达，通过 SSH 调度 SmallCap V2 Live Fold 训练..."
   REMOTE_TMP="~/code/qlib/.small_cap_v2_retrain_tmp"
   LOCAL_STAGE_DIR="$(mktemp -d)"
@@ -115,13 +170,16 @@ if [[ "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o Connec
     --bootstrap-signals \
     --infer \
     --skip-fetch \
+    --raw-cache-dir "$RAW_CACHE_DIR" \
     --data-dir "$DATA_DIR" \
-    --models-dir "$MODELS_DIR"
+    --models-dir "$MODELS_DIR" \
+    --out-dir "$OUT_DIR"
   exit 0
 fi
 
 # 3) Explicit CPU override only
 if [[ "$ALLOW_CPU" == "1" ]]; then
+  _maybe_refresh_dataset
   echo "[retrain_v2] 已显式指定 --allow-cpu，开始本机 CPU 训练（预计耗时较长）..."
   "$PYTHON" -u "$SCRIPT_DIR/export_v2_live.py" \
     --train-live-fold --allow-cpu \
@@ -132,8 +190,10 @@ if [[ "$ALLOW_CPU" == "1" ]]; then
     --bootstrap-signals \
     --infer \
     --skip-fetch \
+    --raw-cache-dir "$RAW_CACHE_DIR" \
     --data-dir "$DATA_DIR" \
-    --models-dir "$MODELS_DIR"
+    --models-dir "$MODELS_DIR" \
+    --out-dir "$OUT_DIR"
   exit 0
 fi
 
