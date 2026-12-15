@@ -18,6 +18,8 @@ Hard Invariants:
 
 from __future__ import annotations
 
+from datetime import date as _date
+from datetime import datetime, timedelta
 import math
 from pathlib import Path
 import time
@@ -28,9 +30,12 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from cn_data_hub import adjust as hub_adjust
+from cn_data_hub import calendar as hub_calendar
 from cn_data_hub import codes as hub_codes
 from cn_data_hub import io as hub_io
 from cn_data_hub.chain import ProviderChain
+from cn_data_hub.schema import validate_raw_bars
 from cn_data_hub.universe import is_st_name
 
 from .bitemporal import append_bitemporal_events, statutory_pit_deadline
@@ -68,6 +73,37 @@ BENCHMARK_CODES: tuple[str, ...] = ("SH000300", "SH000852", "SZ399303")
 CHINEXT_REFORM_DATE = pd.Timestamp("2020-08-24")
 ANCHOR_TOLERANCE = 0.002  # 0.2% overlap sanity tolerance (I6)
 LATE_NOTICE_WINDOW_DAYS = 60
+
+DEFAULT_SILVER_ETF_META: dict[str, dict[str, Any]] = {
+    "SH518880": {"name": "华安黄金ETF", "category": "commodity_gold", "is_t0": True, "lim_pct": 0.10},
+    "SH513100": {"name": "国泰纳指100ETF", "category": "qdii_us_tech", "is_t0": True, "lim_pct": 0.10},
+    "SZ159941": {"name": "广发纳指100ETF", "category": "qdii_us_tech", "is_t0": True, "lim_pct": 0.10},
+    "SH513500": {"name": "博时标普500ETF", "category": "qdii_us_broad", "is_t0": True, "lim_pct": 0.10},
+    "SH513180": {"name": "华泰柏瑞恒生科技ETF", "category": "qdii_hk_tech", "is_t0": True, "lim_pct": 0.10},
+    "SZ159740": {"name": "大成恒生科技ETF", "category": "qdii_hk_tech", "is_t0": True, "lim_pct": 0.10},
+    "SH511010": {"name": "国泰5年期国债ETF", "category": "cn_bond", "is_t0": True, "lim_pct": 0.10},
+    "SH511260": {"name": "国泰10年期国债ETF", "category": "cn_bond", "is_t0": True, "lim_pct": 0.10},
+    "SH510300": {"name": "华泰柏瑞沪深300ETF", "category": "cn_broad", "is_t0": False, "lim_pct": 0.10},
+    "SH588000": {"name": "华夏科创50ETF", "category": "cn_growth_20cm", "is_t0": False, "lim_pct": 0.20},
+    "SZ159915": {"name": "易方达创业板ETF", "category": "cn_growth_20cm", "is_t0": False, "lim_pct": 0.20},
+    "SH512480": {"name": "国联安半导体ETF", "category": "cn_theme", "is_t0": False, "lim_pct": 0.10},
+    "SH510880": {"name": "华泰柏瑞红利ETF", "category": "cn_dividend", "is_t0": False, "lim_pct": 0.10},
+    "SH510500": {"name": "南方中证500ETF", "category": "cn_broad", "is_t0": False, "lim_pct": 0.10},
+    "SH512880": {"name": "国泰中证全指证券公司ETF", "category": "cn_theme", "is_t0": False, "lim_pct": 0.10},
+}
+
+
+def etf_daily_limit_ratio(code: str, trade_ts: pd.Timestamp) -> float:
+    """Return daily price-limit ratio for an ETF on ``trade_ts`` (20% for STAR 588* and ChiNext 159915 post-reform)."""
+    norm = hub_codes.normalize_code(code)
+    if norm.startswith("SH588"):
+        return 0.20
+    if norm == "SZ159915":
+        return 0.20 if trade_ts >= CHINEXT_REFORM_DATE else 0.10
+    meta = DEFAULT_SILVER_ETF_META.get(norm)
+    if meta is not None and "lim_pct" in meta:
+        return float(meta["lim_pct"])
+    return 0.10
 
 
 # ---------------------------------------------------------------------------
@@ -468,18 +504,495 @@ def bootstrap_equities_silver(
     }
 
 
+def _ms_cn(day: str) -> int:
+    d = datetime.fromisoformat(day).replace(tzinfo=hub_calendar.CN_TZ)
+    return int(d.timestamp() * 1000)
+
+
+def _ms_to_date_cn(series: pd.Series) -> pd.Series:
+    return (
+        pd.to_datetime(series.astype("int64"), unit="ms", utc=True)
+        .dt.tz_convert("Asia/Shanghai")
+        .dt.strftime("%Y-%m-%d")
+    )
+
+
+def _find_hithink_provider(hub_chain: ProviderChain) -> Any | None:
+    for p in getattr(hub_chain, "providers", ()):
+        if getattr(p, "name", "") == "hithink" and callable(getattr(p, "_api", None)):
+            try:
+                if p.available():
+                    return p
+            except Exception:
+                continue
+    return None
+
+
+def _fetch_hithink_etf_dividends(hp: Any, ths_code: str) -> list[dict[str, float | str]]:
+    """Fetch cash dividend corporate actions for ``ths_code`` from Hithink ``/api/fund/corporate-actions/dividends``."""
+    try:
+        div_data = hp._api("/api/fund/corporate-actions/dividends", {"thscode": ths_code})
+    except Exception:
+        return []
+    items = (div_data or {}).get("item") or []
+    actions: list[dict[str, float | str]] = []
+    for it in items:
+        ex_ms = it.get("ex_dividend_date_ms")
+        per10 = it.get("per_ten_cash_before_tax")
+        if ex_ms is None or per10 is None:
+            continue
+        try:
+            div_ps = float(per10) / 10.0
+            ex_dt = _ms_to_date_cn(pd.Series([int(ex_ms)])).iloc[0]
+        except Exception:
+            continue
+        if math.isfinite(div_ps) and div_ps > 0 and ex_dt:
+            actions.append({"ex_date": str(ex_dt), "div_ps": div_ps, "bonus_ps": 0.0, "rights_ps": 0.0, "rights_px": 0.0})
+    return actions
+
+
+def _fetch_hithink_etf_bars_fallback(
+    hp: Any,
+    code: str,
+    start: str,
+    end: str,
+    now_dt: datetime,
+) -> pd.DataFrame:
+    """Fallback ETF daily bar fetcher using Hithink ``/api/fund/market/historical`` + dividend ex-rights preclose."""
+    ths_code = hub_codes.to_ths(code)
+    fetch_start = (_date.fromisoformat(start) - timedelta(days=20)).isoformat()
+    data = hp._api(
+        "/api/fund/market/historical",
+        {"thscode": ths_code, "interval": "1d", "start": _ms_cn(fetch_start), "end": _ms_cn(end) + 86_400_000 - 1},
+    )
+    items = (data or {}).get("item") or []
+    if not items:
+        return pd.DataFrame()
+    raw = pd.DataFrame(items)
+    dates = _ms_to_date_cn(raw["date_ms"])
+    df = pd.DataFrame(
+        {
+            "date": dates,
+            "open": pd.to_numeric(raw["open_price"], errors="coerce"),
+            "high": pd.to_numeric(raw["high_price"], errors="coerce"),
+            "low": pd.to_numeric(raw["low_price"], errors="coerce"),
+            "close": pd.to_numeric(raw["close_price"], errors="coerce"),
+            "preclose": np.nan,
+            "volume": pd.to_numeric(raw["volume"], errors="coerce"),
+            "amount": pd.to_numeric(raw["turnover"], errors="coerce"),
+            "source": "hithink_fund",
+            "preclose_source": "",
+            "is_final": [hub_calendar.is_bar_final(str(d), now_dt, True) for d in dates],
+        }
+    )
+    df = df[df["is_final"] & (df["close"] > 0) & (df["volume"] > 0) & (df["date"] <= end)].copy()
+    if df.empty:
+        return pd.DataFrame()
+    actions = _fetch_hithink_etf_dividends(hp, ths_code)
+    df = hub_adjust.derive_preclose(df, actions)
+    df = df[df["date"] >= start].reset_index(drop=True)
+    return validate_raw_bars(df) if not df.empty else pd.DataFrame()
+
+
+def _fetch_etf_bars_with_hithink_enrichment(
+    hub_chain: ProviderChain,
+    etf_codes: Sequence[str],
+    start: str,
+    end: str,
+) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """Fetch ETF raw daily bars via ``hub_chain.daily_bars`` with Hithink Fund API dividend enrichment & fallback."""
+    res = hub_chain.daily_bars(list(etf_codes), start, end)
+    bars_out: dict[str, pd.DataFrame] = {k: v.copy() for k, v in res.bars.items() if v is not None and not v.empty}
+    failed_out: dict[str, str] = dict(res.failed)
+
+    hp = _find_hithink_provider(hub_chain)
+    if hp is None:
+        return bars_out, failed_out
+
+    now_dt = hub_chain._now()
+    for code in etf_codes:
+        df_b = bars_out.get(code)
+        if df_b is None or df_b.empty:
+            try:
+                fb_df = _fetch_hithink_etf_bars_fallback(hp, code, start, end, now_dt)
+            except Exception as exc:
+                if code not in failed_out:
+                    failed_out[code] = f"hithink_fund:{type(exc).__name__}"
+                continue
+            if not fb_df.empty:
+                bars_out[code] = fb_df
+                failed_out.pop(code, None)
+            continue
+
+        # Enrich cash ex-dividend preclose on new rows (> start) if provider only filled prev_close
+        new_mask = (df_b["date"] > start) & (df_b["preclose_source"] == "prev_close")
+        if new_mask.any():
+            actions = _fetch_hithink_etf_dividends(hp, hub_codes.to_ths(code))
+            if actions:
+                by_ex = {str(a["ex_date"]): float(a["div_ps"]) for a in actions if float(a.get("div_ps", 0.0)) > 0}
+                df_sorted = df_b.sort_values("date").reset_index(drop=True)
+                for idx_i in range(len(df_sorted)):
+                    d_s = str(df_sorted.at[idx_i, "date"])
+                    if d_s <= start or str(df_sorted.at[idx_i, "preclose_source"]) != "prev_close":
+                        continue
+                    div_ps = by_ex.get(d_s, 0.0)
+                    if div_ps > 0 and idx_i > 0:
+                        prev_c = float(df_sorted.at[idx_i - 1, "close"])
+                        ex_pre = hub_adjust.ex_rights_preclose(prev_c, div_ps=div_ps)
+                        if ex_pre is not None and ex_pre > 0:
+                            df_sorted.at[idx_i, "preclose"] = ex_pre
+                            df_sorted.at[idx_i, "preclose_source"] = "corp_action"
+                bars_out[code] = df_sorted
+
+    return bars_out, failed_out
+
+
+def _append_benchmarks_unlocked(
+    hub_chain: ProviderChain,
+    sdir: Path,
+    end_dt: str,
+) -> dict[str, Any]:
+    """Append benchmark rows strictly ``> b_last`` into ``bars_1d/benchmarks.parquet`` (caller holds StoreLock)."""
+    bench_path = sdir / SILVER_DOMAIN_RELPATHS["benchmarks"]
+    if not bench_path.is_file():
+        return {"status": "skipped_no_benchmarks", "last_date": None, "appended_dates": [], "appended_rows": 0}
+
+    ex_bench = pq.read_table(bench_path).to_pandas()
+    ex_bench["date"] = pd.to_datetime(ex_bench["date"]).dt.tz_localize(None)
+    b_last = pd.Timestamp(ex_bench["date"].max()).strftime("%Y-%m-%d") if not ex_bench.empty else "1990-01-01"
+    if end_dt <= b_last:
+        return {"status": "up_to_date", "last_date": b_last, "appended_dates": [], "appended_rows": 0}
+
+    b_res = hub_chain.daily_bars(list(BENCHMARK_CODES), b_last, end_dt)
+    b_rows: list[dict[str, Any]] = []
+    for b_code, b_df in b_res.bars.items():
+        if b_df is None or b_df.empty:
+            continue
+        for r in b_df[(b_df["date"] > b_last) & (b_df["date"] <= end_dt)].itertuples(index=False):
+            b_rows.append(
+                {
+                    "date": pd.Timestamp(str(r.date)),
+                    "code": hub_codes.normalize_code(b_code),
+                    "open": np.float32(r.open),
+                    "high": np.float32(r.high),
+                    "low": np.float32(r.low),
+                    "close": np.float32(r.close),
+                    "vol_shares": np.float32(r.volume),
+                    "amount_yuan": np.float32(r.amount) if pd.notna(r.amount) else np.float32(np.nan),
+                    "turn_pct": np.float32(np.nan),
+                }
+            )
+    if not b_rows:
+        return {"status": "up_to_date", "last_date": b_last, "appended_dates": [], "appended_rows": 0}
+
+    b_add = pd.DataFrame(b_rows)
+    b_dates = sorted(b_add["date"].dt.strftime("%Y-%m-%d").unique().tolist())
+    b_merged = (
+        pd.concat([ex_bench, b_add], ignore_index=True)
+        .sort_values(["date", "code"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+    write_parquet_zstd_atomic(b_merged, bench_path, schema=BENCHMARK_BAR_SCHEMA)
+    return {
+        "status": "appended",
+        "previous_last_date": b_last,
+        "last_date": b_dates[-1],
+        "appended_dates": b_dates,
+        "appended_rows": len(b_rows),
+    }
+
+
+def _append_etfs_unlocked(
+    hub_chain: ProviderChain,
+    sdir: Path,
+    end_dt: str,
+    *,
+    etf_codes: Sequence[str] | None = None,
+    hot_year: int = DEFAULT_HOT_YEAR,
+) -> dict[str, Any]:
+    """Incrementally append ETF daily bars strictly ``> etf_last_date`` into ``silver/bars_1d/etfs/`` (caller holds StoreLock)."""
+    etf_dir = sdir / SILVER_DOMAIN_RELPATHS["etfs"]
+    etf_warnings: list[str] = []
+    shards = list_shards_for_range(etf_dir)
+    if not shards:
+        return {
+            "status": "skipped_no_etf_shards",
+            "last_date": None,
+            "appended_dates": [],
+            "appended_rows": 0,
+            "touched_shards": [],
+            "warnings": etf_warnings,
+        }
+
+    tail_shards = shards[-2:] if len(shards) >= 2 else shards[-1:]
+    tail_dfs = [pq.read_table(p).to_pandas() for p in tail_shards]
+    tail_df = pd.concat(tail_dfs, ignore_index=True)
+    tail_df["date"] = pd.to_datetime(tail_df["date"]).dt.tz_localize(None)
+    tail_df = tail_df.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+
+    etf_last_ts = pd.Timestamp(tail_df["date"].max())
+    etf_last_date_str = etf_last_ts.strftime("%Y-%m-%d")
+    if end_dt <= etf_last_date_str:
+        return {
+            "status": "up_to_date",
+            "last_date": etf_last_date_str,
+            "appended_dates": [],
+            "appended_rows": 0,
+            "touched_shards": [],
+            "warnings": etf_warnings,
+        }
+
+    anchor_cutoff = etf_last_ts - pd.Timedelta(days=45)
+    recent_df = tail_df.loc[tail_df["date"] >= anchor_cutoff]
+
+    if etf_codes is not None:
+        target_etfs = sorted({hub_codes.normalize_code(c) for c in etf_codes})
+    else:
+        target_etfs = sorted(tail_df["code"].astype(str).unique().tolist())
+
+    if not target_etfs:
+        return {
+            "status": "up_to_date",
+            "last_date": etf_last_date_str,
+            "appended_dates": [],
+            "appended_rows": 0,
+            "touched_shards": [],
+            "warnings": etf_warnings,
+        }
+
+    etf_bars, etf_failed = _fetch_etf_bars_with_hithink_enrichment(hub_chain, target_etfs, etf_last_date_str, end_dt)
+    for f_code, f_err in sorted(etf_failed.items()):
+        etf_warnings.append(f"etf_provider_failed:{f_code}:{f_err}")
+
+    anchors: dict[str, dict[str, Any]] = {}
+    for code_val, grp in recent_df.groupby("code", sort=False):
+        last_row = grp.iloc[-1]
+        valid_px = grp.loc[
+            grp["raw_close"].notna() & (grp["raw_close"] > 0) & grp["adj_close"].notna() & (grp["adj_close"] > 0)
+        ]
+        if not valid_px.empty:
+            px_row = valid_px.iloc[-1]
+            anc_dt = pd.Timestamp(px_row["date"]).strftime("%Y-%m-%d")
+            anc_rc = float(px_row["raw_close"])
+            anc_ac = float(px_row["adj_close"])
+        else:
+            anc_dt, anc_rc, anc_ac = None, None, None
+
+        anchors[str(code_val)] = {
+            "anchor_date": anc_dt,
+            "anchor_raw_close": anc_rc,
+            "anchor_adj_close": anc_ac,
+            "last_date": pd.Timestamp(last_row["date"]),
+            "last_listed_days": int(last_row["listed_days"]),
+            "name": str(last_row["name"] or ""),
+            "category": str(last_row["category"] or ""),
+            "is_t0": bool(last_row["is_t0"]),
+            "true_list_date": str(last_row["true_list_date"] or ""),
+        }
+
+    new_etf_records: list[dict[str, Any]] = []
+    for code in target_etfs:
+        df_raw = etf_bars.get(code)
+        anc = anchors.get(code)
+        if df_raw is None or df_raw.empty:
+            continue
+
+        anc_dt = anc["anchor_date"] if anc is not None else None
+        anc_rc = anc["anchor_raw_close"] if anc is not None else None
+        anc_ac = anc["anchor_adj_close"] if anc is not None else None
+
+        # I6 Anchor overlap sanity check
+        if anc_dt is not None and anc_rc is not None and anc_rc > 0:
+            ov = df_raw[df_raw["date"] == anc_dt]
+            if not ov.empty:
+                prov_rc = float(ov.iloc[-1]["close"])
+                if abs(prov_rc - anc_rc) / anc_rc > ANCHOR_TOLERANCE:
+                    etf_warnings.append(
+                        f"etf_anchor_mismatch:{code}@{anc_dt}:prov={prov_rc:.4f}:store={anc_rc:.4f}"
+                    )
+                    continue
+
+        sub_new = df_raw[(df_raw["date"] > etf_last_date_str) & (df_raw["date"] <= end_dt)].sort_values("date")
+        if sub_new.empty:
+            continue
+
+        # I3 Volume unit guard
+        vol_ok, vol_err = validate_bar_volume_guard(sub_new, code=code)
+        if not vol_ok:
+            etf_warnings.append(f"etf_volume_guard_rejected:{vol_err}")
+            continue
+
+        # I2 Smooth multiplicative chaining onto latest existing adj_close / raw_close ratio
+        stitched = stitch_multiplicative_adj_close(
+            df_raw[df_raw["date"] <= end_dt],
+            anchor_date=anc_dt,
+            anchor_raw_close=anc_rc,
+            anchor_adj_close=anc_ac,
+        )
+
+        prev_rc = float(anc_rc) if (anc_rc is not None and math.isfinite(anc_rc) and anc_rc > 0) else float("nan")
+        prev_ac = float(anc_ac) if (anc_ac is not None and math.isfinite(anc_ac) and anc_ac > 0) else float("nan")
+        prev_af = (prev_ac / prev_rc) if (math.isfinite(prev_rc) and prev_rc > 0 and math.isfinite(prev_ac)) else float("nan")
+        cur_ld = int(anc["last_listed_days"]) if anc is not None else 0
+
+        spec_fallback = DEFAULT_SILVER_ETF_META.get(code, {})
+        etf_name = (anc["name"] if (anc is not None and anc["name"]) else str(spec_fallback.get("name", code)))
+        etf_cat = (anc["category"] if (anc is not None and anc["category"]) else str(spec_fallback.get("category", "etf")))
+        etf_t0 = bool(anc["is_t0"]) if anc is not None else bool(spec_fallback.get("is_t0", False))
+        etf_list_dt = (
+            anc["true_list_date"]
+            if (anc is not None and anc["true_list_date"])
+            else str(sub_new.iloc[0]["date"])
+        )
+
+        for row in sub_new.itertuples(index=False):
+            d_str = str(row.date)
+            ac_val = stitched.get(d_str)
+            rc_val = float(row.close)
+            if ac_val is None or not (math.isfinite(rc_val) and rc_val > 0 and math.isfinite(ac_val) and ac_val > 0):
+                continue
+
+            d_ts = pd.Timestamp(d_str)
+            ro_val = float(row.open)
+            rh_val = float(row.high)
+            rl_val = float(row.low)
+            vol_val = float(row.volume)
+            amt_val = float(row.amount) if pd.notna(row.amount) and float(row.amount) > 0 else (rc_val * vol_val)
+
+            pre_val = float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else float("nan")
+            raw_pre_val = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
+
+            af_val = ac_val / rc_val
+            ao_val = ro_val * af_val
+            ah_val = rh_val * af_val
+            al_val = rl_val * af_val
+            cur_ld += 1
+
+            lim_ratio = etf_daily_limit_ratio(code, d_ts)
+            is_corp = bool(math.isfinite(prev_af) and prev_af > 0 and abs(af_val / prev_af - 1.0) >= 0.005)
+            if amt_val > 0 and ro_val > 0 and lim_ratio > 0:
+                if is_corp and math.isfinite(prev_ac) and prev_ac > 0:
+                    lu_open = bool(ao_val >= prev_ac * (1.0 + lim_ratio - 0.002))
+                    ld_open = bool(ao_val <= prev_ac * (1.0 - lim_ratio + 0.002))
+                elif math.isfinite(raw_pre_val) and raw_pre_val > 0:
+                    lu_open = bool(ro_val >= raw_pre_val * (1.0 + lim_ratio - 0.002))
+                    ld_open = bool(ro_val <= raw_pre_val * (1.0 - lim_ratio + 0.002))
+                else:
+                    lu_open, ld_open = False, False
+            else:
+                lu_open, ld_open = False, False
+
+            new_etf_records.append(
+                {
+                    "date": d_ts,
+                    "code": code,
+                    "name": etf_name,
+                    "category": etf_cat,
+                    "is_t0": etf_t0,
+                    "true_list_date": etf_list_dt,
+                    "listed_days": np.int32(cur_ld),
+                    "raw_open": np.float32(ro_val),
+                    "raw_high": np.float32(rh_val),
+                    "raw_low": np.float32(rl_val),
+                    "raw_close": np.float32(rc_val),
+                    "raw_preclose": np.float32(raw_pre_val),
+                    "adj_open": np.float32(ao_val),
+                    "adj_high": np.float32(ah_val),
+                    "adj_low": np.float32(al_val),
+                    "adj_close": np.float32(ac_val),
+                    "adj_factor": np.float32(af_val),
+                    "vol_shares": np.float32(vol_val),
+                    "amount_yuan": np.float32(amt_val),
+                    "limit_up_open": bool(lu_open),
+                    "limit_down_open": bool(ld_open),
+                }
+            )
+            prev_rc = rc_val
+            prev_ac = ac_val
+            prev_af = af_val
+
+    if not new_etf_records:
+        return {
+            "status": "up_to_date",
+            "last_date": etf_last_date_str,
+            "appended_dates": [],
+            "appended_rows": 0,
+            "touched_shards": [],
+            "warnings": etf_warnings,
+        }
+
+    add_etf_df = pd.DataFrame(new_etf_records).sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+    add_years = add_etf_df["date"].dt.year
+    touched_etf_shards: list[str] = []
+
+    for yr in sorted(add_years.unique().tolist()):
+        if int(yr) < int(hot_year):
+            raise RuntimeError(
+                f"Invariant I1 violation blocked on ETFs: attempted to append year={yr} into frozen cold era (< {hot_year})"
+            )
+        fn = shard_filename(int(yr), hot_year=hot_year)
+        shard_path = etf_dir / fn
+        sub_add = add_etf_df.loc[add_years == yr].reset_index(drop=True)
+        add_tbl = pa.Table.from_pandas(sub_add, schema=ETF_BAR_SCHEMA, preserve_index=False)
+
+        if shard_path.is_file():
+            existing_tbl = pq.read_table(shard_path)
+            ex_max = pd.Timestamp(existing_tbl["date"].to_pandas().max())
+            new_min = pd.Timestamp(sub_add["date"].min())
+            if new_min <= ex_max:
+                raise RuntimeError(
+                    f"Invariant I1 violation blocked on ETF shard {fn}: new_min={new_min} <= existing_max={ex_max}"
+                )
+            merged_tbl = pa.concat_tables([existing_tbl.cast(ETF_BAR_SCHEMA), add_tbl])
+        else:
+            merged_tbl = add_tbl
+
+        write_parquet_zstd_atomic(merged_tbl, shard_path, schema=ETF_BAR_SCHEMA)
+        touched_etf_shards.append(fn)
+
+    etf_appended_dates = sorted(add_etf_df["date"].dt.strftime("%Y-%m-%d").unique().tolist())
+    return {
+        "status": "appended",
+        "previous_last_date": etf_last_date_str,
+        "last_date": etf_appended_dates[-1],
+        "appended_dates": etf_appended_dates,
+        "appended_rows": int(len(add_etf_df)),
+        "touched_shards": touched_etf_shards,
+        "warnings": etf_warnings,
+    }
+
+
+def append_daily_etfs(
+    chain: ProviderChain | None = None,
+    *,
+    silver_dir: Path | str = DEFAULT_SILVER_DIR,
+    target_date: str | None = None,
+    etf_codes: Sequence[str] | None = None,
+    hot_year: int = DEFAULT_HOT_YEAR,
+    lock_timeout_sec: float = 300.0,
+) -> dict[str, Any]:
+    """Incrementally append daily ETF bars strictly ``> last_date`` into ``silver/bars_1d/etfs/`` under ``StoreLock``."""
+    sdir = Path(silver_dir).expanduser()
+    hub_chain = chain if chain is not None else ProviderChain.default()
+    end_dt = target_date or hub_chain._now().date().isoformat()
+    with hub_io.StoreLock(sdir, timeout_sec=lock_timeout_sec):
+        return _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=hot_year)
+
+
 def append_daily_equities(
     chain: ProviderChain | None = None,
     *,
     silver_dir: Path | str = DEFAULT_SILVER_DIR,
     target_date: str | None = None,
     codes: Sequence[str] | None = None,
+    etf_codes: Sequence[str] | None = None,
     hot_year: int = DEFAULT_HOT_YEAR,
     lock_timeout_sec: float = 300.0,
     quote_supplement: Mapping[str, Mapping[str, Any]] | None = None,
     append_benchmarks: bool = True,
+    append_etfs: bool = True,
 ) -> dict[str, Any]:
-    """Incrementally append bars strictly ``> last_date`` into ``silver/bars_1d/equities/`` via ``ProviderChain``.
+    """Incrementally append bars strictly ``> last_date`` into ``silver/bars_1d/{equities,etfs,benchmarks}``.
 
     Enforces:
       - **I1 No History Rewrite**: cold shards and all committed rows ``<= last_date`` are untouched bit-for-bit.
@@ -508,321 +1021,348 @@ def append_daily_equities(
 
         last_ts = pd.Timestamp(tail_df["date"].max())
         last_date_str = last_ts.strftime("%Y-%m-%d")
-        if end_dt <= last_date_str:
-            return {
-                "status": "up_to_date",
-                "last_date": last_date_str,
-                "appended_dates": [],
-                "appended_rows": 0,
-                "warnings": warnings_out,
-            }
-
-        # Keep trailing 30 calendar days for per-stock anchor extraction (fast & lightweight)
-        anchor_cutoff = last_ts - pd.Timedelta(days=45)
-        recent_df = tail_df.loc[tail_df["date"] >= anchor_cutoff]
-
-        # Discover active codes + optional new universe listings
-        uni_info: dict[str, Any] = {}
-        try:
-            raw_uni = hub_chain.all_universe(include_bj=True)
-            if isinstance(raw_uni, Mapping):
-                uni_info = {hub_codes.normalize_code(k): v for k, v in raw_uni.items() if not hub_codes.is_index(k)}
-        except Exception:
-            uni_info = {}
-
-        if codes is not None:
-            target_codes = sorted({hub_codes.normalize_code(c) for c in codes})
-        else:
-            known_active = set(recent_df["code"].astype(str).unique().tolist())
-            target_codes = sorted(known_active | set(uni_info.keys()))
-
-        if not target_codes:
-            return {
-                "status": "up_to_date",
-                "last_date": last_date_str,
-                "appended_dates": [],
-                "appended_rows": 0,
-                "warnings": warnings_out,
-            }
-
-        # Fetch raw daily bars starting at last_date_str for I6 overlap anchor sanity check
-        bars_res = hub_chain.daily_bars(target_codes, last_date_str, end_dt)
-        for f_code, f_err in sorted(bars_res.failed.items()):
-            warnings_out.append(f"provider_failed:{f_code}:{f_err}")
-        new_dates = sorted(
-            {
-                str(d)
-                for df_b in bars_res.bars.values()
-                if df_b is not None and not df_b.empty
-                for d in df_b["date"]
-                if last_date_str < str(d) <= end_dt
-            }
-        )
-
-        # Build per-code anchor snapshot from recent_df (strictly <= last_ts)
-        anchors: dict[str, dict[str, Any]] = {}
-        for code_val, grp in recent_df.groupby("code", sort=False):
-            last_row = grp.iloc[-1]
-            valid_px = grp.loc[grp["raw_close"].notna() & (grp["raw_close"] > 0) & grp["adj_close"].notna() & (grp["adj_close"] > 0)]
-            if not valid_px.empty:
-                px_row = valid_px.iloc[-1]
-                anc_dt = pd.Timestamp(px_row["date"]).strftime("%Y-%m-%d")
-                anc_rc = float(px_row["raw_close"])
-                anc_ac = float(px_row["adj_close"])
-            else:
-                anc_dt, anc_rc, anc_ac = None, None, None
-
-            fs_valid = grp["float_shares"].dropna()
-            fs_valid = fs_valid[fs_valid > 0]
-            last_fs = float(fs_valid.iloc[-1]) if not fs_valid.empty else float("nan")
-
-            anchors[str(code_val)] = {
-                "anchor_date": anc_dt,
-                "anchor_raw_close": anc_rc,
-                "anchor_adj_close": anc_ac,
-                "last_date": pd.Timestamp(last_row["date"]),
-                "last_listed_days": int(last_row["listed_days"]),
-                "last_is_st": bool(last_row["is_st"]),
-                "last_float_shares": last_fs,
-                "last_industry_id": int(last_row["industry_id"]),
-                "last_exact_pit_fin_risk": bool(last_row["exact_pit_fin_risk"]),
-            }
 
         new_records: list[dict[str, Any]] = []
-        for code in target_codes:
-            df_raw = bars_res.bars.get(code)
-            anc = anchors.get(code)
+        touched_shards: list[str] = []
 
-            if df_raw is None or df_raw.empty:
-                continue
+        if end_dt > last_date_str:
+            # Keep trailing 45 calendar days for per-stock anchor extraction (fast & lightweight)
+            anchor_cutoff = last_ts - pd.Timedelta(days=45)
+            recent_df = tail_df.loc[tail_df["date"] >= anchor_cutoff]
 
-            anc_dt = anc["anchor_date"] if anc is not None else None
-            anc_rc = anc["anchor_raw_close"] if anc is not None else None
-            anc_ac = anc["anchor_adj_close"] if anc is not None else None
+            # Discover active codes + optional new universe listings
+            uni_info: dict[str, Any] = {}
+            try:
+                raw_uni = hub_chain.all_universe(include_bj=True)
+                if isinstance(raw_uni, Mapping):
+                    uni_info = {hub_codes.normalize_code(k): v for k, v in raw_uni.items() if not hub_codes.is_index(k)}
+            except Exception:
+                uni_info = {}
 
-            # I6 Anchor overlap check when provider returns anchor_date bar
-            if anc_dt is not None and anc_rc is not None and anc_rc > 0:
-                ov = df_raw[df_raw["date"] == anc_dt]
-                if not ov.empty:
-                    prov_rc = float(ov.iloc[-1]["close"])
-                    if abs(prov_rc - anc_rc) / anc_rc > ANCHOR_TOLERANCE:
-                        warnings_out.append(
-                            f"anchor_mismatch:{code}@{anc_dt}:prov={prov_rc:.4f}:store={anc_rc:.4f}"
-                        )
+            if codes is not None:
+                target_codes = sorted({hub_codes.normalize_code(c) for c in codes})
+            else:
+                known_active = set(recent_df["code"].astype(str).unique().tolist())
+                target_codes = sorted(known_active | set(uni_info.keys()))
+
+            if target_codes:
+                # Fetch raw daily bars starting at last_date_str for I6 overlap anchor sanity check
+                bars_res = hub_chain.daily_bars(target_codes, last_date_str, end_dt)
+                for f_code, f_err in sorted(bars_res.failed.items()):
+                    warnings_out.append(f"provider_failed:{f_code}:{f_err}")
+
+                # Build per-code anchor snapshot from recent_df (strictly <= last_ts)
+                anchors: dict[str, dict[str, Any]] = {}
+                for code_val, grp in recent_df.groupby("code", sort=False):
+                    last_row = grp.iloc[-1]
+                    valid_px = grp.loc[
+                        grp["raw_close"].notna()
+                        & (grp["raw_close"] > 0)
+                        & grp["adj_close"].notna()
+                        & (grp["adj_close"] > 0)
+                    ]
+                    if not valid_px.empty:
+                        px_row = valid_px.iloc[-1]
+                        anc_dt = pd.Timestamp(px_row["date"]).strftime("%Y-%m-%d")
+                        anc_rc = float(px_row["raw_close"])
+                        anc_ac = float(px_row["adj_close"])
+                    else:
+                        anc_dt, anc_rc, anc_ac = None, None, None
+
+                    fs_valid = grp["float_shares"].dropna()
+                    fs_valid = fs_valid[fs_valid > 0]
+                    last_fs = float(fs_valid.iloc[-1]) if not fs_valid.empty else float("nan")
+
+                    anchors[str(code_val)] = {
+                        "anchor_date": anc_dt,
+                        "anchor_raw_close": anc_rc,
+                        "anchor_adj_close": anc_ac,
+                        "last_date": pd.Timestamp(last_row["date"]),
+                        "last_listed_days": int(last_row["listed_days"]),
+                        "last_is_st": bool(last_row["is_st"]),
+                        "last_float_shares": last_fs,
+                        "last_industry_id": int(last_row["industry_id"]),
+                        "last_exact_pit_fin_risk": bool(last_row["exact_pit_fin_risk"]),
+                    }
+
+                for code in target_codes:
+                    df_raw = bars_res.bars.get(code)
+                    anc = anchors.get(code)
+
+                    if df_raw is None or df_raw.empty:
                         continue
 
-            sub_new = df_raw[(df_raw["date"] > last_date_str) & (df_raw["date"] <= end_dt)].sort_values("date")
-            if sub_new.empty:
-                continue
+                    anc_dt = anc["anchor_date"] if anc is not None else None
+                    anc_rc = anc["anchor_raw_close"] if anc is not None else None
+                    anc_ac = anc["anchor_adj_close"] if anc is not None else None
 
-            # I3 Volume unit guard
-            vol_ok, vol_err = validate_bar_volume_guard(sub_new, code=code)
-            if not vol_ok:
-                warnings_out.append(f"volume_guard_rejected:{vol_err}")
-                continue
+                    # I6 Anchor overlap check when provider returns anchor_date bar
+                    if anc_dt is not None and anc_rc is not None and anc_rc > 0:
+                        ov = df_raw[df_raw["date"] == anc_dt]
+                        if not ov.empty:
+                            prov_rc = float(ov.iloc[-1]["close"])
+                            if abs(prov_rc - anc_rc) / anc_rc > ANCHOR_TOLERANCE:
+                                warnings_out.append(
+                                    f"anchor_mismatch:{code}@{anc_dt}:prov={prov_rc:.4f}:store={anc_rc:.4f}"
+                                )
+                                continue
 
-            # I2 Multiplicative exchange adjustment
-            stitched = stitch_multiplicative_adj_close(
-                df_raw[df_raw["date"] <= end_dt],
-                anchor_date=anc_dt,
-                anchor_raw_close=anc_rc,
-                anchor_adj_close=anc_ac,
-            )
+                    sub_new = df_raw[(df_raw["date"] > last_date_str) & (df_raw["date"] <= end_dt)].sort_values("date")
+                    if sub_new.empty:
+                        continue
 
-            prev_rc = float(anc_rc) if (anc_rc is not None and math.isfinite(anc_rc) and anc_rc > 0) else float("nan")
-            prev_ac = float(anc_ac) if (anc_ac is not None and math.isfinite(anc_ac) and anc_ac > 0) else float("nan")
-            prev_af = (prev_ac / prev_rc) if (math.isfinite(prev_rc) and prev_rc > 0 and math.isfinite(prev_ac)) else float("nan")
-            cur_fs = anc["last_float_shares"] if anc is not None else float("nan")
-            cur_ind = anc["last_industry_id"] if anc is not None else -1
-            cur_risk = anc["last_exact_pit_fin_risk"] if anc is not None else False
+                    # I3 Volume unit guard
+                    vol_ok, vol_err = validate_bar_volume_guard(sub_new, code=code)
+                    if not vol_ok:
+                        warnings_out.append(f"volume_guard_rejected:{vol_err}")
+                        continue
 
-            st_flag = anc["last_is_st"] if anc is not None else False
-            if code in uni_info and getattr(uni_info[code], "name", None):
-                st_flag = is_st_name(str(uni_info[code].name))
-            q_supp = quote_supplement.get(code) if quote_supplement else None
-            if q_supp and q_supp.get("name"):
-                st_flag = is_st_name(str(q_supp["name"]))
+                    # I2 Multiplicative exchange adjustment
+                    stitched = stitch_multiplicative_adj_close(
+                        df_raw[df_raw["date"] <= end_dt],
+                        anchor_date=anc_dt,
+                        anchor_raw_close=anc_rc,
+                        anchor_adj_close=anc_ac,
+                    )
 
-            b_str = hub_codes.board(code)
+                    prev_rc = (
+                        float(anc_rc)
+                        if (anc_rc is not None and math.isfinite(anc_rc) and anc_rc > 0)
+                        else float("nan")
+                    )
+                    prev_ac = (
+                        float(anc_ac)
+                        if (anc_ac is not None and math.isfinite(anc_ac) and anc_ac > 0)
+                        else float("nan")
+                    )
+                    prev_af = (
+                        (prev_ac / prev_rc)
+                        if (math.isfinite(prev_rc) and prev_rc > 0 and math.isfinite(prev_ac))
+                        else float("nan")
+                    )
+                    cur_fs = anc["last_float_shares"] if anc is not None else float("nan")
+                    cur_ind = anc["last_industry_id"] if anc is not None else -1
+                    cur_risk = anc["last_exact_pit_fin_risk"] if anc is not None else False
 
-            for idx_r, row in enumerate(sub_new.itertuples(index=False)):
-                d_str = str(row.date)
-                ac_val = stitched.get(d_str)
-                rc_val = float(row.close)
-                if ac_val is None or not (math.isfinite(rc_val) and rc_val > 0 and math.isfinite(ac_val) and ac_val > 0):
-                    continue
+                    st_flag = anc["last_is_st"] if anc is not None else False
+                    if code in uni_info and getattr(uni_info[code], "name", None):
+                        st_flag = is_st_name(str(uni_info[code].name))
+                    q_supp = quote_supplement.get(code) if quote_supplement else None
+                    if q_supp and q_supp.get("name"):
+                        st_flag = is_st_name(str(q_supp["name"]))
 
-                d_ts = pd.Timestamp(d_str)
-                ro_val = float(row.open)
-                rh_val = float(row.high)
-                rl_val = float(row.low)
-                vol_val = float(row.volume)
-                amt_val = float(row.amount) if pd.notna(row.amount) and float(row.amount) > 0 else (rc_val * vol_val)
+                    b_str = hub_codes.board(code)
 
-                af_val = ac_val / rc_val
-                ao_val = ro_val * af_val
+                    for row in sub_new.itertuples(index=False):
+                        d_str = str(row.date)
+                        ac_val = stitched.get(d_str)
+                        rc_val = float(row.close)
+                        if ac_val is None or not (
+                            math.isfinite(rc_val) and rc_val > 0 and math.isfinite(ac_val) and ac_val > 0
+                        ):
+                            continue
 
-                tp_val = float("nan")
-                if q_supp and str(q_supp.get("date", "")) == d_str and q_supp.get("turn_pct") is not None:
-                    tp_cand = float(q_supp["turn_pct"])
-                    if math.isfinite(tp_cand) and tp_cand >= 0:
-                        tp_val = tp_cand
-                if math.isfinite(tp_val) and tp_val >= 0.20 and vol_val > 0:
-                    cur_fs = vol_val / (tp_val / 100.0)
-                elif not math.isfinite(tp_val) and math.isfinite(cur_fs) and cur_fs > 0 and vol_val > 0:
-                    tp_val = (vol_val / cur_fs) * 100.0
+                        d_ts = pd.Timestamp(d_str)
+                        ro_val = float(row.open)
+                        rh_val = float(row.high)
+                        rl_val = float(row.low)
+                        vol_val = float(row.volume)
+                        amt_val = (
+                            float(row.amount) if pd.notna(row.amount) and float(row.amount) > 0 else (rc_val * vol_val)
+                        )
 
-                cmv_val = (rc_val * cur_fs) if (math.isfinite(cur_fs) and cur_fs > 0) else float("nan")
+                        af_val = ac_val / rc_val
+                        ao_val = ro_val * af_val
 
-                if anc is not None:
-                    ld_val = max(0, int(anc["last_listed_days"]) + int((d_ts - anc["last_date"]).days))
+                        tp_val = float("nan")
+                        if q_supp and str(q_supp.get("date", "")) == d_str and q_supp.get("turn_pct") is not None:
+                            tp_cand = float(q_supp["turn_pct"])
+                            if math.isfinite(tp_cand) and tp_cand >= 0:
+                                tp_val = tp_cand
+                        if math.isfinite(tp_val) and tp_val >= 0.20 and vol_val > 0:
+                            cur_fs = vol_val / (tp_val / 100.0)
+                        elif not math.isfinite(tp_val) and math.isfinite(cur_fs) and cur_fs > 0 and vol_val > 0:
+                            tp_val = (vol_val / cur_fs) * 100.0
+
+                        cmv_val = (rc_val * cur_fs) if (math.isfinite(cur_fs) and cur_fs > 0) else float("nan")
+
+                        if anc is not None:
+                            ld_val = max(0, int(anc["last_listed_days"]) + int((d_ts - anc["last_date"]).days))
+                        else:
+                            first_new_ts = pd.Timestamp(str(sub_new.iloc[0]["date"]))
+                            ld_val = int((d_ts - first_new_ts).days)
+
+                        lim_ratio = board_daily_limit_ratio(code, d_ts, st_flag)
+                        pre_val = (
+                            float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else float("nan")
+                        )
+                        ref_close = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
+
+                        # Close limit masks
+                        if math.isfinite(ref_close) and ref_close > 0 and lim_ratio > 0:
+                            lu_close = bool(rc_val >= ref_close * (1.0 + lim_ratio - 0.002) and rh_val <= rc_val + 1e-4)
+                            ld_close = bool(rc_val <= ref_close * (1.0 - lim_ratio + 0.002) and rl_val >= rc_val - 1e-4)
+                        else:
+                            lu_close, ld_close = False, False
+
+                        # Open limit masks (corporate-action aware)
+                        is_corp = bool(math.isfinite(prev_af) and prev_af > 0 and abs(af_val / prev_af - 1.0) >= 0.005)
+                        if amt_val > 0 and ro_val > 0 and lim_ratio > 0:
+                            if is_corp and math.isfinite(prev_ac) and prev_ac > 0:
+                                lu_open = bool(ao_val >= prev_ac * (1.0 + lim_ratio - 0.002))
+                                ld_open = bool(ao_val <= prev_ac * (1.0 - lim_ratio + 0.002))
+                            elif math.isfinite(ref_close) and ref_close > 0:
+                                lu_open = bool(ro_val >= ref_close * (1.0 + lim_ratio - 0.002))
+                                ld_open = bool(ro_val <= ref_close * (1.0 - lim_ratio + 0.002))
+                            else:
+                                lu_open, ld_open = False, False
+                        else:
+                            lu_open, ld_open = False, False
+
+                        new_records.append(
+                            {
+                                "date": d_ts,
+                                "code": code,
+                                "board": b_str,
+                                "raw_open": np.float32(ro_val),
+                                "raw_high": np.float32(rh_val),
+                                "raw_low": np.float32(rl_val),
+                                "raw_close": np.float32(rc_val),
+                                "adj_open": np.float32(ao_val),
+                                "adj_close": np.float32(ac_val),
+                                "adj_factor": np.float32(af_val),
+                                "vol_shares": np.float32(vol_val),
+                                "amount_yuan": np.float32(amt_val),
+                                "turn_pct": np.float32(tp_val),
+                                "float_shares": np.float32(cur_fs),
+                                "circ_mv": np.float32(cmv_val),
+                                "listed_days": np.int32(ld_val),
+                                "is_st": bool(st_flag),
+                                "limit_up_open": bool(lu_open),
+                                "limit_down_open": bool(ld_open),
+                                "limit_up_close": bool(lu_close),
+                                "limit_down_close": bool(ld_close),
+                                "industry_id": np.int16(cur_ind),
+                                "exact_pit_fin_risk": bool(cur_risk),
+                            }
+                        )
+                        prev_rc = rc_val
+                        prev_ac = ac_val
+                        prev_af = af_val
+
+        eq_appended_dates: list[str] = []
+        eq_appended_rows = 0
+        if new_records:
+            add_df = pd.DataFrame(new_records).sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+            add_years = add_df["date"].dt.year
+
+            for yr in sorted(add_years.unique().tolist()):
+                if int(yr) < int(hot_year):
+                    raise RuntimeError(
+                        f"Invariant I1 violation blocked: attempted to append year={yr} into frozen cold era (< {hot_year})"
+                    )
+                fn = shard_filename(int(yr), hot_year=hot_year)
+                shard_path = eq_dir / fn
+                sub_add = add_df.loc[add_years == yr].reset_index(drop=True)
+                add_tbl = pa.Table.from_pandas(sub_add, schema=EQUITY_BAR_SCHEMA, preserve_index=False)
+
+                if shard_path.is_file():
+                    existing_tbl = pq.read_table(shard_path)
+                    # Verify strict > existing max date (I1: zero history overwrite)
+                    ex_max = pd.Timestamp(existing_tbl["date"].to_pandas().max())
+                    new_min = pd.Timestamp(sub_add["date"].min())
+                    if new_min <= ex_max:
+                        raise RuntimeError(
+                            f"Invariant I1 violation blocked on {fn}: new_min={new_min} <= existing_max={ex_max}"
+                        )
+                    merged_tbl = pa.concat_tables([existing_tbl.cast(EQUITY_BAR_SCHEMA), add_tbl])
                 else:
-                    first_new_ts = pd.Timestamp(str(sub_new.iloc[0]["date"]))
-                    ld_val = int((d_ts - first_new_ts).days)
+                    merged_tbl = add_tbl
 
-                lim_ratio = board_daily_limit_ratio(code, d_ts, st_flag)
-                pre_val = float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else float("nan")
-                ref_close = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
+                write_parquet_zstd_atomic(merged_tbl, shard_path, schema=EQUITY_BAR_SCHEMA)
+                touched_shards.append(fn)
 
-                # Close limit masks
-                if math.isfinite(ref_close) and ref_close > 0 and lim_ratio > 0:
-                    lu_close = bool(rc_val >= ref_close * (1.0 + lim_ratio - 0.002) and rh_val <= rc_val + 1e-4)
-                    ld_close = bool(rc_val <= ref_close * (1.0 - lim_ratio + 0.002) and rl_val >= rc_val - 1e-4)
-                else:
-                    lu_close, ld_close = False, False
+            eq_appended_dates = sorted(add_df["date"].dt.strftime("%Y-%m-%d").unique().tolist())
+            eq_appended_rows = int(len(add_df))
 
-                # Open limit masks (corporate-action aware)
-                is_corp = bool(math.isfinite(prev_af) and prev_af > 0 and abs(af_val / prev_af - 1.0) >= 0.005)
-                if amt_val > 0 and ro_val > 0 and lim_ratio > 0:
-                    if is_corp and math.isfinite(prev_ac) and prev_ac > 0:
-                        lu_open = bool(ao_val >= prev_ac * (1.0 + lim_ratio - 0.002))
-                        ld_open = bool(ao_val <= prev_ac * (1.0 - lim_ratio + 0.002))
-                    elif math.isfinite(ref_close) and ref_close > 0:
-                        lu_open = bool(ro_val >= ref_close * (1.0 + lim_ratio - 0.002))
-                        ld_open = bool(ro_val <= ref_close * (1.0 - lim_ratio + 0.002))
-                    else:
-                        lu_open, ld_open = False, False
-                else:
-                    lu_open, ld_open = False, False
+        # Optional ETF append (runs even when equities was already caught up to end_dt!)
+        etf_res: dict[str, Any] = {
+            "status": "disabled",
+            "last_date": None,
+            "appended_dates": [],
+            "appended_rows": 0,
+            "touched_shards": [],
+            "warnings": [],
+        }
+        if append_etfs:
+            etf_res = _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=hot_year)
+            warnings_out.extend(etf_res.get("warnings") or [])
 
-                new_records.append(
-                    {
-                        "date": d_ts,
-                        "code": code,
-                        "board": b_str,
-                        "raw_open": np.float32(ro_val),
-                        "raw_high": np.float32(rh_val),
-                        "raw_low": np.float32(rl_val),
-                        "raw_close": np.float32(rc_val),
-                        "adj_open": np.float32(ao_val),
-                        "adj_close": np.float32(ac_val),
-                        "adj_factor": np.float32(af_val),
-                        "vol_shares": np.float32(vol_val),
-                        "amount_yuan": np.float32(amt_val),
-                        "turn_pct": np.float32(tp_val),
-                        "float_shares": np.float32(cur_fs),
-                        "circ_mv": np.float32(cmv_val),
-                        "listed_days": np.int32(ld_val),
-                        "is_st": bool(st_flag),
-                        "limit_up_open": bool(lu_open),
-                        "limit_down_open": bool(ld_open),
-                        "limit_up_close": bool(lu_close),
-                        "limit_down_close": bool(ld_close),
-                        "industry_id": np.int16(cur_ind),
-                        "exact_pit_fin_risk": bool(cur_risk),
-                    }
-                )
-                prev_rc = rc_val
-                prev_ac = ac_val
-                prev_af = af_val
+        # Optional benchmark append (runs even when equities was already caught up to end_dt!)
+        bench_res: dict[str, Any] = {"status": "disabled", "last_date": None, "appended_dates": [], "appended_rows": 0}
+        if append_benchmarks:
+            bench_res = _append_benchmarks_unlocked(hub_chain, sdir, end_dt)
 
-        if not new_records:
+        etf_appended_rows = int(etf_res.get("appended_rows", 0))
+        bench_appended_rows = int(bench_res.get("appended_rows", 0))
+        any_appended = (eq_appended_rows > 0) or (etf_appended_rows > 0) or (bench_appended_rows > 0)
+        eff_last_date = eq_appended_dates[-1] if eq_appended_dates else last_date_str
+
+        if not any_appended:
             return {
                 "status": "up_to_date",
-                "last_date": last_date_str,
+                "last_date": eff_last_date,
                 "appended_dates": [],
                 "appended_rows": 0,
+                "etf_appended_dates": [],
+                "etf_rows_appended": 0,
+                "benchmark_rows_appended": 0,
+                "etfs": etf_res,
                 "warnings": warnings_out,
             }
 
-        add_df = pd.DataFrame(new_records).sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
-        add_years = add_df["date"].dt.year
-        touched_shards: list[str] = []
-
-        for yr in sorted(add_years.unique().tolist()):
-            if int(yr) < int(hot_year):
-                raise RuntimeError(
-                    f"Invariant I1 violation blocked: attempted to append year={yr} into frozen cold era (< {hot_year})"
-                )
-            fn = shard_filename(int(yr), hot_year=hot_year)
-            shard_path = eq_dir / fn
-            sub_add = add_df.loc[add_years == yr].reset_index(drop=True)
-            add_tbl = pa.Table.from_pandas(sub_add, schema=EQUITY_BAR_SCHEMA, preserve_index=False)
-
-            if shard_path.is_file():
-                existing_tbl = pq.read_table(shard_path)
-                # Verify strict > existing max date (I1: zero history overwrite)
-                ex_max = pd.Timestamp(existing_tbl["date"].to_pandas().max())
-                new_min = pd.Timestamp(sub_add["date"].min())
-                if new_min <= ex_max:
-                    raise RuntimeError(
-                        f"Invariant I1 violation blocked on {fn}: new_min={new_min} <= existing_max={ex_max}"
-                    )
-                merged_tbl = pa.concat_tables([existing_tbl.cast(EQUITY_BAR_SCHEMA), add_tbl])
-            else:
-                merged_tbl = add_tbl
-
-            write_parquet_zstd_atomic(merged_tbl, shard_path, schema=EQUITY_BAR_SCHEMA)
-            touched_shards.append(fn)
-
-        # Optional benchmark append
-        bench_appended = 0
-        bench_path = sdir / SILVER_DOMAIN_RELPATHS["benchmarks"]
-        if append_benchmarks and bench_path.is_file():
-            ex_bench = pq.read_table(bench_path).to_pandas()
-            ex_bench["date"] = pd.to_datetime(ex_bench["date"]).dt.tz_localize(None)
-            b_last = pd.Timestamp(ex_bench["date"].max()).strftime("%Y-%m-%d") if not ex_bench.empty else "1990-01-01"
-            if end_dt > b_last:
-                b_res = hub_chain.daily_bars(list(BENCHMARK_CODES), b_last, end_dt)
-                b_rows: list[dict[str, Any]] = []
-                for b_code, b_df in b_res.bars.items():
-                    if b_df is None or b_df.empty:
-                        continue
-                    for r in b_df[b_df["date"] > b_last].itertuples(index=False):
-                        b_rows.append(
-                            {
-                                "date": pd.Timestamp(str(r.date)),
-                                "code": hub_codes.normalize_code(b_code),
-                                "open": np.float32(r.open),
-                                "high": np.float32(r.high),
-                                "low": np.float32(r.low),
-                                "close": np.float32(r.close),
-                                "vol_shares": np.float32(r.volume),
-                                "amount_yuan": np.float32(r.amount) if pd.notna(r.amount) else np.float32(np.nan),
-                                "turn_pct": np.float32(np.nan),
-                            }
-                        )
-                if b_rows:
-                    b_add = pd.DataFrame(b_rows)
-                    b_merged = (
-                        pd.concat([ex_bench, b_add], ignore_index=True)
-                        .sort_values(["date", "code"], kind="mergesort")
-                        .reset_index(drop=True)
-                    )
-                    write_parquet_zstd_atomic(b_merged, bench_path, schema=BENCHMARK_BAR_SCHEMA)
-                    bench_appended = len(b_rows)
-
-        appended_dates = sorted(add_df["date"].dt.strftime("%Y-%m-%d").unique().tolist())
         return {
             "status": "appended",
             "previous_last_date": last_date_str,
-            "last_date": appended_dates[-1],
-            "appended_dates": appended_dates,
-            "appended_rows": int(len(add_df)),
+            "last_date": eff_last_date,
+            "appended_dates": eq_appended_dates,
+            "appended_rows": eq_appended_rows,
             "touched_shards": touched_shards,
-            "benchmark_rows_appended": bench_appended,
+            "etf_appended_dates": list(etf_res.get("appended_dates") or []),
+            "etf_rows_appended": etf_appended_rows,
+            "etf_touched_shards": list(etf_res.get("touched_shards") or []),
+            "etfs": etf_res,
+            "benchmark_rows_appended": bench_appended_rows,
             "warnings": warnings_out,
         }
+
+
+def update_daily_silver(
+    chain: ProviderChain | None = None,
+    *,
+    silver_dir: Path | str = DEFAULT_SILVER_DIR,
+    target_date: str | None = None,
+    codes: Sequence[str] | None = None,
+    etf_codes: Sequence[str] | None = None,
+    hot_year: int = DEFAULT_HOT_YEAR,
+    lock_timeout_sec: float = 300.0,
+    quote_supplement: Mapping[str, Mapping[str, Any]] | None = None,
+    append_benchmarks: bool = True,
+    append_etfs: bool = True,
+) -> dict[str, Any]:
+    """Unified daily Silver updater (equities + 13 T+0/field ETFs + benchmarks) invoked by ``sync-daily`` CLI."""
+    return append_daily_equities(
+        chain,
+        silver_dir=silver_dir,
+        target_date=target_date,
+        codes=codes,
+        etf_codes=etf_codes,
+        hot_year=hot_year,
+        lock_timeout_sec=lock_timeout_sec,
+        quote_supplement=quote_supplement,
+        append_benchmarks=append_benchmarks,
+        append_etfs=append_etfs,
+    )
 
 
 # ---------------------------------------------------------------------------

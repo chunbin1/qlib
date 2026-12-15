@@ -820,6 +820,15 @@ def test_physical_populated_silver_lake_integrity():
     assert pit_df["first_notice_ts_safe"].notna().all()
     assert (pit_df["first_notice_ts_safe"] >= pit_df["first_notice_ts"]).all()
 
+    # Verify physical ETF hot shard has all 13 ETFs aligned with equities max_date (2026-12-15)
+    eq_max_dt = pd.Timestamp(pq.read_table(eq_dir / "year=2026_ytd.parquet", columns=["date"])["date"].to_pandas().max())
+    etf_hot_df = pq.read_table(etf_dir / "year=2026_ytd.parquet", columns=["date", "code", "adj_close", "raw_close"]).to_pandas()
+    etf_max_dt = pd.Timestamp(etf_hot_df["date"].max())
+    assert etf_max_dt >= eq_max_dt
+    etf_on_max = etf_hot_df[etf_hot_df["date"] == etf_max_dt]
+    assert len(etf_on_max) == 13
+    assert etf_on_max["adj_close"].notna().all() and (etf_on_max["adj_close"] > 0).all()
+
     # CSI300 dynamic intervals & static-concept guard
     csi_tbl = pq.read_table(sdir / SILVER_CSI300_INTERVALS_RELPATH)
     assert csi_tbl.schema == PIT_INTERVAL_SCHEMA
@@ -833,3 +842,216 @@ def test_physical_populated_silver_lake_integrity():
             meta_path=sdir / SILVER_STATIC_SNAPSHOTS_RELPATH,
             as_of="2024-06-01",
         )
+
+
+def test_daily_etf_append_smooth_adj_chaining_catchup_and_hithink_enrichment(tmp_path: Path):
+    from cn_data_hub.providers.hithink import HithinkProvider, _ms
+    from cn_data_hub.v2.silver import append_daily_etfs, update_daily_silver
+
+    srcs = _build_synthetic_sources(tmp_path / "etf_src")
+    # Seed 4 ETFs in etf_daily_panel.parquet ending at 2026-03-10 (1 day behind equities 2026-03-11!)
+    etf_seed_rows = []
+    seed_specs = [
+        ("518880.SH", "华安黄金ETF", "commodity_gold", True, 1.0, [7.40, 7.50]),
+        ("513100.SH", "国泰纳指100ETF", "qdii_us_tech", True, 5.0, [2.00, 2.05]),
+        ("510300.SH", "华泰柏瑞沪深300ETF", "cn_broad", False, 1.2, [4.00, 4.05]),
+        ("588000.SH", "华夏科创50ETF", "cn_growth_20cm", False, 1.0, [1.35, 1.40]),
+    ]
+    seed_dates = [pd.Timestamp("2025-12-30"), pd.Timestamp("2026-03-10")]
+    for ths_c, nm, cat, t0_flag, factor0, closes in seed_specs:
+        for i_d, (dt_v, rc_v) in enumerate(zip(seed_dates, closes)):
+            etf_seed_rows.append(
+                {
+                    "date": dt_v,
+                    "code": ths_c,
+                    "name": nm,
+                    "category": cat,
+                    "is_t0": t0_flag,
+                    "true_list_date": "2020-01-02",
+                    "listed_days": np.int32(1000 + i_d),
+                    "raw_open": rc_v * 0.995,
+                    "raw_high": rc_v * 1.01,
+                    "raw_low": rc_v * 0.99,
+                    "raw_close": rc_v,
+                    "raw_preclose": rc_v * 0.99,
+                    "adj_open": rc_v * 0.995 * factor0,
+                    "adj_high": rc_v * 1.01 * factor0,
+                    "adj_low": rc_v * 0.99 * factor0,
+                    "adj_close": rc_v * factor0,
+                    "volume": 50_000_000.0,
+                    "amount_yuan": rc_v * 50_000_000.0,
+                    "limit_up_open": False,
+                    "limit_down_open": False,
+                }
+            )
+    pd.DataFrame(etf_seed_rows).to_parquet(srcs["t0_dir"] / "etf_daily_panel.parquet", index=False)
+
+    silver_dir = tmp_path / "hub_v2" / "silver"
+    materialize_silver_lake(
+        silver_dir=silver_dir,
+        small_cap_cache_dir=srcs["sc_dir"],
+        v2_cache_dir=srcs["v2_dir"],
+        t0_multi_cache_dir=srcs["t0_dir"],
+        csi300_instruments_path=srcs["csi_path"],
+        hot_year=2026,
+    )
+
+    etf_dir = silver_dir / SILVER_DOMAIN_RELPATHS["etfs"]
+    cold_2025_etf_sha = compute_file_sha256(etf_dir / "year=2025.parquet")
+    hot_etf_before = pq.read_table(etf_dir / "year=2026_ytd.parquet").to_pandas()
+
+    # Step 1: Catch up ETFs from 2026-03-10 -> 2026-03-11 while equities is ALREADY at 2026-03-11!
+    fp_catchup = FakeProvider(
+        "fake_etf_catchup",
+        bars={
+            "SH518880": make_raw_bars(["2026-03-10", "2026-03-11"], [7.50, 7.60], prev_close=7.40),
+            "SH513100": make_raw_bars(["2026-03-10", "2026-03-11"], [2.05, 2.10], prev_close=2.00),
+            "SH510300": make_raw_bars(["2026-03-10", "2026-03-11"], [4.05, 4.10], prev_close=4.00),
+            "SH588000": make_raw_bars(["2026-03-10", "2026-03-11"], [1.40, 1.45], prev_close=1.35),
+        },
+    )
+    chain_catchup = ProviderChain([fp_catchup], now_fn=lambda: datetime(2026, 3, 11, 18, 0, tzinfo=CN_TZ))
+    res_catchup = update_daily_silver(chain_catchup, silver_dir=silver_dir, target_date="2026-03-11", hot_year=2026)
+    assert res_catchup["status"] == "appended"
+    assert res_catchup["appended_rows"] == 0  # equities already at 2026-03-11!
+    assert res_catchup["etf_rows_appended"] == 4
+    assert res_catchup["etf_appended_dates"] == ["2026-03-11"]
+    assert compute_file_sha256(etf_dir / "year=2025.parquet") == cold_2025_etf_sha
+
+    hot_etf_mid = pq.read_table(etf_dir / "year=2026_ytd.parquet").to_pandas()
+    pd.testing.assert_frame_equal(
+        hot_etf_mid[hot_etf_mid["date"] <= pd.Timestamp("2026-03-10")].reset_index(drop=True),
+        hot_etf_before,
+    )
+    row_513100_d11 = hot_etf_mid[(hot_etf_mid["date"] == pd.Timestamp("2026-03-11")) & (hot_etf_mid["code"] == "SH513100")].iloc[0]
+    assert float(row_513100_d11["adj_factor"]) == pytest.approx(5.0, rel=1e-5)
+    assert float(row_513100_d11["adj_close"]) == pytest.approx(10.50, rel=1e-5)
+    assert int(row_513100_d11["listed_days"]) == 1002
+
+    # Step 2: Advance BOTH equities & ETFs to 2026-03-12 with:
+    # - SH513100 1-for-2 unit split (prev_raw=2.10, preclose=1.05, raw_open=1.06, raw_close=1.071 => +2%)
+    # - SH510300 cash ex-dividend (div_ps=0.10 enriched via mocked Hithink /api/fund/corporate-actions/dividends!)
+    # - SH588000 served by mocked Hithink /api/fund/market/historical fallback (+15% open < 20% STAR ETF limit!)
+    split_513100 = pd.DataFrame(
+        [
+            {
+                "date": "2026-03-11",
+                "open": 2.06,
+                "high": 2.12,
+                "low": 2.05,
+                "close": 2.10,
+                "preclose": 2.05,
+                "volume": 50_000_000.0,
+                "amount": 105_000_000.0,
+                "pctChg": 2.44,
+                "source": "fake",
+                "preclose_source": "exchange",
+                "is_final": True,
+            },
+            {
+                "date": "2026-03-12",
+                "open": 1.06,
+                "high": 1.08,
+                "low": 1.05,
+                "close": 1.071,
+                "preclose": 1.05,
+                "volume": 100_000_000.0,
+                "amount": 107_100_000.0,
+                "pctChg": 2.0,
+                "source": "fake",
+                "preclose_source": "corp_action",
+                "is_final": True,
+            },
+        ],
+        columns=list(RAW_BAR_COLUMNS),
+    )
+
+    def mock_hithink_http_get(url: str, params: Any, headers: Any, timeout: float) -> Any:
+        params = dict(params or {})
+        if url.endswith("/api/fund/corporate-actions/dividends"):
+            if params.get("thscode") == "510300.SH":
+                return {
+                    "code": 0,
+                    "data": {
+                        "item": [
+                            {
+                                "ex_dividend_date_ms": _ms("2026-03-12"),
+                                "per_ten_cash_before_tax": 1.0,  # div_ps = 0.10 -> ex_preclose(4.10, 0.10) = 4.00
+                            }
+                        ]
+                    },
+                }
+            return {"code": 0, "data": {"item": []}}
+        if url.endswith("/api/fund/market/historical") and params.get("thscode") == "588000.SH":
+            return {
+                "code": 0,
+                "data": {
+                    "item": [
+                        {
+                            "date_ms": _ms("2026-03-11"),
+                            "open_price": 1.41,
+                            "high_price": 1.46,
+                            "low_price": 1.40,
+                            "close_price": 1.45,
+                            "volume": 60_000_000.0,
+                            "turnover": 87_000_000.0,
+                        },
+                        {
+                            "date_ms": _ms("2026-03-12"),
+                            "open_price": 1.6675,  # +15% open: limit-up for 10% board, NOT limit-up for 20% STAR ETF!
+                            "high_price": 1.68,
+                            "low_price": 1.60,
+                            "close_price": 1.62,
+                            "volume": 70_000_000.0,
+                            "turnover": 114_100_000.0,
+                        },
+                    ]
+                },
+            }
+        # Empty response for A-share dump/batch so ProviderChain cleanly falls over to FakeProvider
+        return {"code": 3002, "message": "not ready", "data": None}
+
+    hp_mock = HithinkProvider(api_key="dummy_offline_test_key", http_get=mock_hithink_http_get, sleep=lambda _: None)
+    fp_d12 = FakeProvider(
+        "fake_d12",
+        bars={
+            "SH600000": make_raw_bars(["2026-03-11", "2026-03-12"], [12.5, 12.8], prev_close=12.0),
+            "SH518880": make_raw_bars(["2026-03-11", "2026-03-12"], [7.60, 7.676], prev_close=7.50),
+            "SH513100": split_513100,
+            # FakeProvider leaves preclose_source="prev_close" (4.10) on 510300 -> Hithink enriches ex-div preclose=4.00!
+            "SH510300": make_raw_bars(["2026-03-11", "2026-03-12"], [4.10, 4.04], prev_close=4.05),
+            "SH000300": make_raw_bars(["2026-03-11", "2026-03-12"], [4150.0, 4180.0], prev_close=4110.0),
+        },
+    )
+    chain_d12 = ProviderChain([hp_mock, fp_d12], cross_check_sample=0, now_fn=lambda: datetime(2026, 3, 12, 18, 0, tzinfo=CN_TZ))
+
+    res_d12 = update_daily_silver(chain_d12, silver_dir=silver_dir, target_date="2026-03-12", hot_year=2026)
+    assert res_d12["status"] == "appended"
+    assert res_d12["appended_dates"] == ["2026-03-12"]
+    assert res_d12["appended_rows"] == 1
+    assert res_d12["etf_appended_dates"] == ["2026-03-12"]
+    assert res_d12["etf_rows_appended"] == 4
+    assert compute_file_sha256(etf_dir / "year=2025.parquet") == cold_2025_etf_sha
+
+    etf_after_tbl = pq.read_table(etf_dir / "year=2026_ytd.parquet")
+    assert etf_after_tbl.schema == ETF_BAR_SCHEMA
+    etf_after = etf_after_tbl.to_pandas()
+    d12_rows = etf_after[etf_after["date"] == pd.Timestamp("2026-03-12")].set_index("code")
+
+    # 1) SH513100 split: prev_adj=10.50 * (1.071 / 1.05) = 10.71, adj_factor=10.0, adj_open=10.60, no false limit_down_open!
+    assert float(d12_rows.loc["SH513100", "adj_close"]) == pytest.approx(10.71, rel=1e-5)
+    assert float(d12_rows.loc["SH513100", "adj_factor"]) == pytest.approx(10.0, rel=1e-5)
+    assert float(d12_rows.loc["SH513100", "adj_open"]) == pytest.approx(10.60, rel=1e-5)
+    assert bool(d12_rows.loc["SH513100", "limit_down_open"]) is False
+
+    # 2) SH510300 cash dividend enriched via Hithink: prev_adj=(4.10 * 1.2 = 4.92) * (4.04 / 4.00) = 4.9692!
+    assert float(d12_rows.loc["SH510300", "raw_preclose"]) == pytest.approx(4.00, rel=1e-5)
+    assert float(d12_rows.loc["SH510300", "adj_close"]) == pytest.approx(4.92 * (4.04 / 4.00), rel=1e-5)
+
+    # 3) SH588000 served by Hithink fund fallback: +15% open is NOT limit_up_open under 20% STAR ETF limit!
+    assert float(d12_rows.loc["SH588000", "adj_close"]) == pytest.approx(1.62, rel=1e-5)
+    assert bool(d12_rows.loc["SH588000", "limit_up_open"]) is False
+
+    # Idempotent re-run via standalone append_daily_etfs returns up_to_date
+    etf_idem = append_daily_etfs(chain_d12, silver_dir=silver_dir, target_date="2026-03-12", hot_year=2026)
+    assert etf_idem["status"] == "up_to_date" and etf_idem["appended_rows"] == 0

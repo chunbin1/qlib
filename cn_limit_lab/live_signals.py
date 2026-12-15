@@ -1,0 +1,1599 @@
+"""Unified Production Signal & Backtest Export Engine for Hub-v2 Flagship Strategies (`cn_limit_lab.live_signals`).
+
+CLI:
+  `python -m cn_limit_lab.live_signals --strategy <key|all> [--date YYYY-MM-DD] [--history-days 20] [--skip-backtest] [--json]`
+
+Supported Flagship Strategies (reading 100% of market/ETF/regime/PIT inputs from `/Users/lee/.qlib/hub_v2` via `HubStore`):
+  1. `micro_m1_focal_k6_etf`:
+     Colab Focal `Full106` Two-Stage Left-Tail MineSweep 45% + `Bot400 20M` Pure `-circ_mv` `K=6` (`PerBuf K6 B18 R5 Harv20`)
+     + Two-Stage PanicBrake / V-Bottom Re-entry (`C4`) + `SH518880 / SH513100 / SH511260` Crisis-Alpha ETF sleeve.
+     Uses 14-fold OOF `pred_focal_full105_oof.parquet` for `<= 2026-12-14` history and live production fold weights
+     in `/Users/lee/.qlib/hub_v2/models/micro_m1_focal_live/` (`train <= 2026-11-20`, `16-td` strict purge gap) for `>= 2026-12-15`!
+  2. `micro_r1_rule_k6_etf`:
+     100% Zero-ML Kong Low-Attention Clean Zone (`Bot400 10M` + `HubStore` bitemporal PIT `rk_pit >= 0.20`)
+     + Pure `-circ_mv` `Casc K6 D1 H5 Buf18` + `C3_PanicBrake_VBottom` + `SH518880 / SH513100 / SH511260` ETF sleeve.
+  3. `macro_core5_t0_etf`:
+     100% Zero-ML `CoreMacro_5__K2_S40_E20_SW30_Cash` global cross-asset T+0 ETF rotation across
+     `SH518880` (Gold), `SH513100` (Nasdaq 100), `SH513500` (S&P 500), `SH513180` (Hang Seng Tech), `SH511260` (10Y CGB).
+  4. `star_c3_k6_catalyst_etf`:
+     STAR Market `SH688*` `K=6` (`200+1sh`, `Buf15 R5 Harv25 MaxInd2`) combining `rolling_star_v2` OOF (`<= 2026-11-26`)
+     + live `/Users/lee/.qlib/models/star_picker/` boosters (`>= 2026-11-27` projected from `HubStore` via `project_star_picker_view`)
+     + `HubStore` bitemporal PIT Earnings/Cash-Flow Catalyst + `SH518880 / SH513100 / SH511010` Sentiment Thermometer sleeve.
+
+Exports per strategy to `/Users/lee/.qlib/hub_v2/live_picks/<strategy_key>/`:
+  - `picks_YYYY-MM-DD.csv` (`code,name,asset_type,sleeve,target_weight,score,rank,close,lot_size,regime,stock_exposure,def_exposure`)
+  - `picks_YYYY-MM-DD.meta.json`
+  - `latest.json`
+  - `backtest_summary.json` (`2020-2026` & `2023-2026` windows, `1x` & `2x` slippage stress, yearly breakdown, daily NAV series)
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from typing import Any
+import warnings
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MICRO_DIR = REPO_ROOT / "cn_limit_lab" / "micro_limit"
+CATALYST_DIR = REPO_ROOT / "cn_limit_lab" / "catalyst"
+T0_DIR = REPO_ROOT / "cn_limit_lab" / "t0_multi"
+for _p in (T0_DIR, CATALYST_DIR, MICRO_DIR, REPO_ROOT):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from cn_data_hub import io as hub_io
+from cn_data_hub.v2.legacy_views import project_star_picker_view
+from cn_data_hub.v2.query import HubStore
+
+DEFAULT_HUB_ROOT = Path("/Users/lee/.qlib/hub_v2")
+DEFAULT_OUT_ROOT = DEFAULT_HUB_ROOT / "live_picks"
+DEFAULT_M1_MODEL_DIR = DEFAULT_HUB_ROOT / "models" / "micro_m1_focal_live"
+DEFAULT_M1_OOF_PQ = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit/pred_focal_full105_oof.parquet")
+DEFAULT_STAR_MODELS_DIR = Path("/Users/lee/.qlib/models/star_picker")
+DEFAULT_STAR_OOF_DIR = Path("/Users/lee/.qlib/models/rolling_star_v2")
+
+PICKS_CSV_COLUMNS: tuple[str, ...] = (
+    "code",
+    "name",
+    "asset_type",
+    "sleeve",
+    "target_weight",
+    "score",
+    "rank",
+    "close",
+    "lot_size",
+    "regime",
+    "stock_exposure",
+    "def_exposure",
+)
+
+ETF_CN_NAMES: dict[str, str] = {
+    "SH518880": "华安黄金ETF",
+    "SH513100": "国泰纳指100ETF",
+    "SH513500": "博时标普500ETF",
+    "SH513180": "华泰柏瑞恒生科技ETF",
+    "SH511260": "国泰上证10年期国债ETF",
+    "SH511010": "国泰上证5年期国债ETF",
+    "SH510300": "华泰柏瑞沪深300ETF",
+    "SH510500": "南方中证500ETF",
+    "SH510880": "华泰柏瑞红利ETF",
+    "SH512480": "国联安半导体ETF",
+    "SH512880": "国泰证券ETF",
+    "SH588000": "华夏科创50ETF",
+    "SZ159915": "易方达创业板ETF",
+    "SZ159941": "广发纳指100ETF",
+    "SZ159740": "大成恒生科技ETF",
+}
+
+STRATEGY_SPECS: dict[str, dict[str, Any]] = {
+    "micro_m1_focal_k6_etf": {
+        "key": "micro_m1_focal_k6_etf",
+        "version": "hub_v2",
+        "name": "★ 旗舰主推 · M1 A100两阶段排雷45% · K6整手 · 急刹+跨资产ETF",
+        "short_label": "M1两阶段排雷45%·K6(旗舰)",
+        "tagline": "旗舰主推",
+        "recommended": True,
+        "trainable": True,
+        "default_capital": 250_000.0,
+        "min_comm": 5.0,
+        "topk": 6,
+        "buffer_rank": 18,
+        "rebalance_period": 5,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:35",
+        "defensive_mode": "etf_gold_nasdaq_bond",
+        "pool_label": "真总市值安全底400(上市≥3年·ADV≥2000万)",
+        "description": "Colab Full106 Focal两阶段左尾排雷剔除最差45%，在Bot400(ADV≥2000万)纯小市值选K=6(缓冲18·周度20%再平衡收割)，叠加急刹+恐慌衰竭V反状态机与黄金/纳指/十年国债ETF防守袖口。",
+    },
+    "micro_r1_rule_k6_etf": {
+        "key": "micro_r1_rule_k6_etf",
+        "version": "hub_v2",
+        "name": "★ 零ML主推 · R1 低关注度纯规则 · K6整手 · 急刹+跨资产ETF",
+        "short_label": "R1零ML低关注度·K6",
+        "tagline": "零ML主推",
+        "recommended": True,
+        "trainable": False,
+        "default_capital": 250_000.0,
+        "min_comm": 5.0,
+        "topk": 6,
+        "buffer_rank": 18,
+        "rebalance_period": 5,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:35",
+        "defensive_mode": "etf_gold_nasdaq_bond",
+        "pool_label": "真总市值安全底400(上市≥3年·ADV≥1000万)",
+        "description": "100%零机器学习透明规则：在Bot400过滤低换手/低波动/HubStore双时态PIT财务安全区，按最小流通市值选K=6(缓冲18)，叠加两阶段急刹+V反状态机与黄金/纳指/十年国债ETF防守袖口。",
+    },
+    "macro_core5_t0_etf": {
+        "key": "macro_core5_t0_etf",
+        "version": "hub_v2",
+        "name": "★ 宏观护盾 · T2 CoreMacro5 全球跨资产 T+0 ETF 轮动",
+        "short_label": "T2全球跨资产T+0轮动",
+        "tagline": "宏观护盾",
+        "recommended": True,
+        "trainable": False,
+        "default_capital": 500_000.0,
+        "min_comm": 0.0,
+        "topk": 2,
+        "buffer_rank": 2,
+        "rebalance_period": 1,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:36",
+        "defensive_mode": "macro_etf_abs_filter",
+        "pool_label": "全球5大T+0跨资产ETF(黄金/纳指/标普/恒科/10Y国债·0印花税)",
+        "description": "零印花税T+0全球宏观跨资产轮动(518880黄金/513100纳指/513500标普/513180恒科/511260十年国债)，三因子(乖离斜率+R²斜率+Kaufman效率)选Top2(切换迟滞0.30+绝对动量过滤)。",
+    },
+    "star_c3_k6_catalyst_etf": {
+        "key": "star_c3_k6_catalyst_etf",
+        "version": "hub_v2",
+        "name": "★ 旗舰主推 · C3 科创K6整手 · PIT催化+黄金纳指防守",
+        "short_label": "C3科创K6·PIT催化+ETF",
+        "tagline": "旗舰主推",
+        "recommended": True,
+        "trainable": True,
+        "default_capital": 500_000.0,
+        "min_comm": 5.0,
+        "topk": 6,
+        "buffer_rank": 15,
+        "rebalance_period": 5,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:38",
+        "defensive_mode": "etf_gold_nasdaq_thermometer",
+        "pool_label": "科创板高流动池(SH688*·ADV≥3000万·200+1股整手)",
+        "description": "科创板SH688*(200+1股整手)双5d异构模型融合HubStore双时态PIT盈利/现金流催化(ΔROE+OCF/NP+利润加速)，周频缓冲选K=6(单行业≤2只·缓冲15)，叠加情绪温度计与黄金/纳指/国债ETF防守。",
+    },
+}
+
+ALL_STRATEGY_KEYS: tuple[str, ...] = tuple(STRATEGY_SPECS.keys())
+
+
+def to_qlib_code(code: str) -> str:
+    s = str(code).strip().upper()
+    if "." in s:
+        num, mkt = s.split(".", 1)
+        return f"{mkt}{num}"
+    return s
+
+
+def to_qmt_code(code: str) -> str:
+    s = to_qlib_code(code)
+    if len(s) == 8 and s[:2] in ("SH", "SZ", "BJ"):
+        return f"{s[2:]}.{s[:2]}"
+    return s
+
+
+def lot_size_for_code(code: str) -> int:
+    q = to_qlib_code(code)
+    return 200 if q.startswith(("SH688", "SH689")) else 100
+
+
+def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
+    """Load Chinese names for all A-shares & ETFs (read-only)."""
+    names: dict[str, str] = dict(ETF_CN_NAMES)
+    for jp in (
+        Path("~/.qlib/qlib_data/cn_data_full/cn_stock_names.json").expanduser(),
+        Path("~/.qlib/qlib_data/cn_data_full/star_stock_names.json").expanduser(),
+    ):
+        if jp.is_file():
+            try:
+                raw = json.loads(jp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        qc = to_qlib_code(k)
+                        if qc and v:
+                            names[qc] = str(v).strip()
+            except Exception:
+                pass
+    try:
+        hs = HubStore(hub_root)
+        edf = hs.load_bars("etfs", columns=["name"], start="2026-01-01")
+        if isinstance(edf, pd.DataFrame) and not edf.empty and "name" in edf.columns:
+            for r in edf.drop_duplicates("code").itertuples(index=False):
+                qc = to_qlib_code(getattr(r, "code", ""))
+                nm = str(getattr(r, "name", "") or "").strip()
+                if qc and nm:
+                    names.setdefault(qc, nm)
+    except Exception:
+        pass
+    return names
+
+
+def classify_regime_code(stock_exp: float, def_exp: float, is_macro_etf: bool = False) -> tuple[str, str]:
+    if is_macro_etf:
+        if def_exp >= 0.85:
+            return "bull", f"跨资产满仓进攻 ({int(round(def_exp * 100))}%)"
+        if def_exp >= 0.35:
+            return "neutral", f"半仓趋势防守 ({int(round(def_exp * 100))}%)"
+        return "bear", "绝对动量空仓避险 (0%)"
+    if stock_exp >= 0.85:
+        return "bull", f"多头满仓进攻 ({int(round(stock_exp * 100))}%)"
+    if stock_exp >= 0.20:
+        return "neutral", f"半仓控险+ETF防守 ({int(round(stock_exp * 100))}%股 / {int(round(def_exp * 100))}%ETF)"
+    if def_exp >= 0.20:
+        return "bear", f"急刹避险·跨资产ETF防守 (0%股 / {int(round(def_exp * 100))}%ETF)"
+    return "bear", "急刹空仓防守 (0%)"
+
+
+def _format_dual_metrics(
+    nav_s: pd.Series,
+    turn_s: pd.Series,
+    exp_s: pd.Series,
+    start_dt: str,
+    end_dt: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Produce unified metrics satisfying both `QlibMicroService` and `QlibStarService` UI contracts."""
+    sub_mask = (nav_s.index >= pd.Timestamp(start_dt)) & (nav_s.index <= pd.Timestamp(end_dt))
+    nav = nav_s.loc[sub_mask].astype(float)
+    if len(nav) < 2:
+        return {}, {}
+    nav_norm = nav / float(nav.iloc[0])
+    rets = nav_norm.pct_change().fillna(0.0).to_numpy(dtype=np.float64)
+    rets[0] = 0.0
+    n_days = len(nav_norm)
+    tot_ret = float(nav_norm.iloc[-1] - 1.0)
+    cagr_252 = float((1.0 + tot_ret) ** (252.0 / max(n_days - 1, 1)) - 1.0) if (1.0 + tot_ret) > 0 else -1.0
+    cal_days = max(1, int((nav_norm.index[-1] - nav_norm.index[0]).days))
+    cagr_cal = float((1.0 + tot_ret) ** (365.25 / cal_days) - 1.0) if (1.0 + tot_ret) > 0 else -1.0
+    sd = float(np.std(rets[1:], ddof=1)) if n_days > 2 else 0.0
+    mu = float(np.mean(rets[1:])) if n_days > 1 else 0.0
+    sharpe = float((mu / sd) * math.sqrt(252.0)) if sd > 1e-12 else 0.0
+    peak = np.maximum.accumulate(nav_norm.to_numpy(dtype=np.float64))
+    dd_arr = nav_norm.to_numpy(dtype=np.float64) / np.maximum(peak, 1e-12) - 1.0
+    mdd = float(np.min(dd_arr))
+    calmar = float(cagr_252 / abs(mdd)) if abs(mdd) > 1e-9 else 0.0
+    win_rate = float(np.mean(rets[1:] > 0.0) * 100.0) if n_days > 1 else 0.0
+    turn_sub = turn_s.reindex(nav_norm.index).fillna(0.0)
+    exp_sub = exp_s.reindex(nav_norm.index).fillna(0.0)
+    ann_turn = float(turn_sub.mean() * 252.0)
+    avg_exp = float(exp_sub.mean())
+
+    def _win_ret(s_d: str, e_d: str) -> float:
+        w = nav_norm.loc[(nav_norm.index >= pd.Timestamp(s_d)) & (nav_norm.index <= pd.Timestamp(e_d))]
+        return round(float(w.iloc[-1] / w.iloc[0] - 1.0) * 100.0, 2) if len(w) >= 2 else 0.0
+
+    ann_pct: dict[str, float] = {}
+    ann_detail: dict[str, dict[str, Any]] = {}
+    prev_end_val = float(nav_norm.iloc[0])
+    for yr, grp in nav_norm.groupby(nav_norm.index.year):
+        yr_ret = float(grp.iloc[-1] / prev_end_val - 1.0)
+        prev_end_val = float(grp.iloc[-1])
+        g_arr = grp.to_numpy(dtype=np.float64)
+        g_pk = np.maximum.accumulate(g_arr)
+        g_mdd = float(np.min(g_arr / np.maximum(g_pk, 1e-12) - 1.0))
+        g_r = grp.pct_change().dropna().to_numpy(dtype=np.float64)
+        g_sd = float(np.std(g_r, ddof=1)) if len(g_r) > 2 else 0.0
+        g_sh = float((np.mean(g_r) / g_sd) * math.sqrt(252.0)) if g_sd > 1e-12 else 0.0
+        ann_pct[str(yr)] = round(yr_ret * 100.0, 2)
+        ann_detail[str(yr)] = {
+            "trading_days": int(len(grp)),
+            "total_return": round(yr_ret, 6),
+            "total_ret_pct": round(yr_ret * 100.0, 2),
+            "annualized_return": round(yr_ret, 6),
+            "sharpe": round(g_sh, 4),
+            "max_drawdown": round(g_mdd, 6),
+            "mdd_pct": round(g_mdd * 100.0, 2),
+            "avg_exposure": round(float(exp_sub.reindex(grp.index).mean()), 4),
+            "daily_turnover": round(float(turn_sub.reindex(grp.index).mean()), 4),
+        }
+
+    metrics = {
+        # Micro / CSI300 percentage fields
+        "total_ret_pct": round(tot_ret * 100.0, 2),
+        "cagr_252_pct": round(cagr_252 * 100.0, 2),
+        "cagr_cal_pct": round(cagr_cal * 100.0, 2),
+        "sharpe": round(sharpe, 3),
+        "mdd_pct": round(mdd * 100.0, 2),
+        "calmar": round(calmar, 3),
+        "win_rate_pct": round(win_rate, 2),
+        "n_days": int(n_days),
+        "annual_returns_pct": ann_pct,
+        "quake_2024_jf_pct": _win_ret("2024-01-02", "2024-02-07"),
+        "reb_2024_fm_pct": _win_ret("2024-02-08", "2024-03-29"),
+        "apr_2024_pct": _win_ret("2024-04-01", "2024-04-30"),
+        "may_jun_2026_pct": _win_ret("2026-05-06", "2026-06-30"),
+        "ann_turnover": round(ann_turn, 2),
+        "avg_exposure_pct": round(avg_exp * 100.0, 1),
+        # STAR decimal fields
+        "trading_days": int(n_days),
+        "total_return": round(tot_ret, 6),
+        "annualized_return": round(cagr_252, 6),
+        "max_drawdown": round(mdd, 6),
+        "avg_exposure": round(avg_exp, 4),
+        "daily_turnover": round(float(turn_sub.mean()), 4),
+    }
+    return metrics, ann_detail
+
+
+def _build_daily_series_payload(
+    nav_s: pd.Series,
+    sc_exp_s: pd.Series,
+    def_exp_s: pd.Series,
+    bench_csi300: pd.Series,
+    micro_ew_s: pd.Series,
+    start_dt: str,
+    end_dt: str,
+    is_macro_etf: bool = False,
+) -> list[dict[str, Any]]:
+    mask = (nav_s.index >= pd.Timestamp(start_dt)) & (nav_s.index <= pd.Timestamp(end_dt))
+    idx = nav_s.index[mask]
+    if len(idx) == 0:
+        return []
+    nav_w = nav_s.loc[idx].astype(float)
+    nav_w = nav_w / float(nav_w.iloc[0])
+    csi_w = bench_csi300.reindex(idx).ffill().bfill().astype(float)
+    csi_w = csi_w / float(csi_w.iloc[0]) if len(csi_w) and float(csi_w.iloc[0]) > 0 else pd.Series(1.0, index=idx)
+    mew_w = micro_ew_s.reindex(idx).ffill().bfill().astype(float)
+    mew_w = mew_w / float(mew_w.iloc[0]) if len(mew_w) and float(mew_w.iloc[0]) > 0 else pd.Series(1.0, index=idx)
+
+    arr = nav_w.to_numpy(dtype=np.float64)
+    pk = np.maximum.accumulate(arr)
+    dd_pct = (arr / np.maximum(pk, 1e-12) - 1.0) * 100.0
+
+    rows: list[dict[str, Any]] = []
+    for i, ts in enumerate(idx):
+        sc_e = float(sc_exp_s.reindex([ts]).fillna(0.0).iloc[0])
+        df_e = float(def_exp_s.reindex([ts]).fillna(0.0).iloc[0])
+        reg_code, _ = classify_regime_code(sc_e, df_e, is_macro_etf=is_macro_etf)
+        nv = round(float(arr[i]), 4)
+        ev = round(float(mew_w.iloc[i]), 4)
+        cv = round(float(csi_w.iloc[i]), 4)
+        rows.append(
+            {
+                "date": ts.strftime("%Y-%m-%d"),
+                "nav": nv,
+                "micro_ew_nav": ev,
+                "ew_nav": ev,
+                "csi300_nav": cv,
+                "star50_nav": cv,
+                "excess_ew": round(nv / max(ev, 1e-9) - 1.0, 4),
+                "excess_star50": round(nv / max(cv, 1e-9) - 1.0, 4),
+                "drawdown": round(float(dd_pct[i]), 2),
+                "exposure": round(sc_e + df_e, 4),
+                "stock_exposure": round(sc_e, 4),
+                "def_exposure": round(df_e, 4),
+                "csi300_rot_exp": round(df_e, 4),
+                "regime": reg_code,
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Live Production M1 Inference (`>= 2026-12-15`) + Historical OOF Stitching
+# ---------------------------------------------------------------------------
+
+
+def score_live_m1_dates_from_hub(
+    target_dates: list[pd.Timestamp],
+    hub_root: Path = DEFAULT_HUB_ROOT,
+    model_dir: Path = DEFAULT_M1_MODEL_DIR,
+) -> pd.DataFrame:
+    """Score `focal_minesweep_blend` on `target_dates` (`>= 2026-12-15`) in `< 1s` using live fold weights."""
+    import lightgbm as lgb
+    from catboost import CatBoostRegressor
+    from export_live_m1_on_colab import quantize_domain_features_u8
+
+    meta_p = model_dir / "live_meta.json"
+    if not meta_p.is_file():
+        raise FileNotFoundError(f"Missing M1 live production weights: {meta_p}")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    feat_cols: list[str] = list(meta["feature_cols"])
+
+    hs = HubStore(hub_root)
+    d_min = min(target_dates).strftime("%Y-%m-%d")
+    d_max = max(target_dates).strftime("%Y-%m-%d")
+    fg_df = hs.load_features(
+        columns=feat_cols + ["in_bot400", "in_bot800", "in_bot1500"],
+        start=d_min,
+        end=d_max,
+        universe_mask="in_bot1500",
+    )
+    eq_df = hs.load_bars(
+        "equities",
+        columns=["listed_days", "is_st", "exact_pit_fin_risk"],
+        start=d_min,
+        end=d_max,
+    )
+    assert isinstance(fg_df, pd.DataFrame) and isinstance(eq_df, pd.DataFrame)
+    fg_df["date"] = pd.to_datetime(fg_df["date"]).dt.tz_localize(None)
+    eq_df["date"] = pd.to_datetime(eq_df["date"]).dt.tz_localize(None)
+    tset = set(pd.DatetimeIndex(target_dates))
+    df = fg_df[fg_df["date"].isin(tset)].merge(eq_df[eq_df["date"].isin(tset)], on=["date", "code"], how="inner")
+    dom = (
+        (df["listed_days"] >= 1095.0)
+        & (~df["is_st"].fillna(False).astype(bool))
+        & (~df["exact_pit_fin_risk"].fillna(False).astype(bool))
+    )
+    df = df.loc[dom].sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+    if df.empty:
+        return pd.DataFrame(columns=["date", "code", "focal_minesweep_blend"])
+
+    X_u8 = quantize_domain_features_u8(df, feat_cols)
+    X = np.where(X_u8 == 0, np.nan, X_u8.astype(np.float32) / 250.0).astype(np.float32)
+    dates_ns = pd.DatetimeIndex(df["date"]).asi8
+    chg = np.flatnonzero(dates_ns[1:] != dates_ns[:-1]) + 1
+    starts = np.concatenate(([0], chg))
+    ends = np.concatenate((chg, [len(dates_ns)]))
+
+    comp_z: list[np.ndarray] = []
+    for comp in meta["blend_components"]:
+        comp_models = [
+            m for m in meta["models"]
+            if f"focal_{'lgb' if m['family']=='lightgbm' else 'cat'}_{m['target']}" == comp
+        ]
+        raw_p = np.zeros(len(df), dtype=np.float64)
+        for m in comp_models:
+            fp = model_dir / m["file"]
+            if m["family"] == "lightgbm":
+                bst = lgb.Booster(model_file=str(fp))
+                raw_p += bst.predict(X) / len(comp_models)
+            else:
+                cb = CatBoostRegressor()
+                cb.load_model(str(fp))
+                raw_p += np.asarray(cb.predict(X), dtype=np.float64) / len(comp_models)
+        z_arr = np.zeros(len(df), dtype=np.float64)
+        for s, e in zip(starts, ends):
+            blk = raw_p[s:e]
+            mu = float(np.mean(blk))
+            sd = float(np.std(blk))
+            z_arr[s:e] = np.clip((blk - mu) / max(sd, 1e-10), -3.0, 3.0) if sd > 1e-10 else 0.0
+        comp_z.append(z_arr)
+
+    blend = (sum(comp_z) / float(len(comp_z))).astype(np.float32)
+    return pd.DataFrame({"date": df["date"].values, "code": df["code"].astype(str).values, "focal_minesweep_blend": blend})
+
+
+# ---------------------------------------------------------------------------
+# Stateful Daily Target Portfolio Extractor (Matches Hysteresis/Buffer Engine)
+# ---------------------------------------------------------------------------
+
+
+def simulate_stateful_daily_targets_micro(
+    cal: pd.DatetimeIndex,
+    codes: list[str],
+    sc_score_np: np.ndarray,
+    sc_elig_np: np.ndarray,
+    sc_hold_np: np.ndarray,
+    raw_close_np: np.ndarray,
+    exp_s: pd.Series,
+    etf_codes: list[str],
+    etf_w_np: np.ndarray,
+    etf_close_np: np.ndarray,
+    *,
+    mode: str,
+    top_k: int,
+    hold_buffer: int,
+    n_drop: int = 1,
+    rebal_freq: int = 5,
+    start_date: str = "2020-01-02",
+) -> dict[str, list[dict[str, Any]]]:
+    """Track causal end-of-day target portfolio & top-25 candidates on every date `>= start_date`."""
+    start_i = int(cal.searchsorted(pd.Timestamp(start_date)))
+    held: list[int] = []
+    hold_age: dict[int, int] = {}
+    rebal_step = 0
+    out_by_date: dict[str, list[dict[str, Any]]] = {}
+
+    for t in range(start_i, len(cal)):
+        dt_str = cal[t].strftime("%Y-%m-%d")
+        sig = sc_score_np[t]
+        elig = sc_elig_np[t]
+        h_safe = sc_hold_np[t]
+        rc = raw_close_np[t]
+
+        cand = np.flatnonzero(elig & np.isfinite(sig) & np.isfinite(rc) & (rc > 0.0))
+        ord_full = cand[np.lexsort((cand, -sig[cand]))] if len(cand) > 0 else np.empty(0, dtype=np.int64)
+        rank_map = {int(idx): r + 1 for r, idx in enumerate(ord_full)}
+
+        sc_exp = float(np.clip(exp_s.iloc[t], 0.0, 1.0))
+        def_exp = round(max(0.0, 1.0 - sc_exp), 6)
+
+        if sc_exp <= 1e-6:
+            held = []
+            hold_age = {}
+        elif len(ord_full) > 0:
+            if mode == "buffer":
+                do_reb = (rebal_step % rebal_freq == 0) or (len(held) == 0)
+                rebal_step += 1
+                if do_reb:
+                    kept = [j for j in held if rank_map.get(j, 10**9) <= hold_buffer and bool(h_safe[j])]
+                    kept_set = set(kept)
+                    for j_idx_cand in ord_full:
+                        ji = int(j_idx_cand)
+                        if len(kept) >= top_k:
+                            break
+                        if ji not in kept_set:
+                            kept.append(ji)
+                            kept_set.add(ji)
+                    held = kept[:top_k]
+            else:
+                # Cascade hysteresis (`hold_thresh=5, rank_keep_buffer=hold_buffer, n_drop=1`)
+                for j in list(held):
+                    hold_age[j] = hold_age.get(j, 0) + 1
+                kept = [j for j in held if bool(h_safe[j])]
+                droppable = [
+                    j for j in kept
+                    if hold_age.get(j, 1) >= 5 and rank_map.get(j, 10**9) > hold_buffer
+                ]
+                droppable.sort(key=lambda j: (-rank_map.get(j, 10**9), j))
+                to_drop = set(droppable[:n_drop])
+                kept = [j for j in kept if j not in to_drop]
+                for j in to_drop:
+                    hold_age.pop(j, None)
+                kept_set = set(kept)
+                for j_idx_cand in ord_full:
+                    ji = int(j_idx_cand)
+                    if len(kept) >= top_k:
+                        break
+                    if ji not in kept_set:
+                        kept.append(ji)
+                        kept_set.add(ji)
+                        hold_age[ji] = 0
+                held = kept[:top_k]
+
+        rows_t: list[dict[str, Any]] = []
+        held_set = set(held)
+        eq_slot_w = (sc_exp / float(len(held))) if (sc_exp > 1e-6 and len(held) > 0) else 0.0
+
+        # Active held stocks first (ordered by current rank / score), then backup top candidates up to 25 rows
+        ordered_held = sorted(held, key=lambda j: (rank_map.get(j, 9999), -float(sig[j]) if np.isfinite(sig[j]) else 0.0))
+        for j in ordered_held:
+            px = float(rc[j]) if np.isfinite(rc[j]) and rc[j] > 0 else 0.0
+            rows_t.append(
+                {
+                    "code": codes[j],
+                    "asset_type": "stock",
+                    "sleeve": "small_cap",
+                    "target_weight": round(eq_slot_w, 6),
+                    "score": round(float(sig[j]) if np.isfinite(sig[j]) else -99.0, 6),
+                    "rank": int(rank_map.get(j, 999)),
+                    "close": round(px, 2),
+                }
+            )
+        added_watch = 0
+        for j_c in ord_full:
+            ji = int(j_c)
+            if ji in held_set:
+                continue
+            if len(rows_t) >= 25 or added_watch >= 19:
+                break
+            rows_t.append(
+                {
+                    "code": codes[ji],
+                    "asset_type": "stock",
+                    "sleeve": "small_cap",
+                    "target_weight": 0.0,
+                    "score": round(float(sig[ji]), 6),
+                    "rank": int(rank_map[ji]),
+                    "close": round(float(rc[ji]), 2),
+                }
+            )
+            added_watch += 1
+
+        # Defensive ETF sleeve weights
+        ew_t = etf_w_np[t]
+        etf_pairs = [(e_i, float(ew_t[e_i])) for e_i in range(len(etf_codes)) if float(ew_t[e_i]) > 1e-6]
+        etf_pairs.sort(key=lambda x: (-x[1], x[0]))
+        actual_def_exp = 0.0
+        for e_rk, (e_i, w_rel) in enumerate(etf_pairs, start=1):
+            w_port = round(def_exp * w_rel, 6)
+            actual_def_exp += w_port
+            epx = float(etf_close_np[t, e_i]) if np.isfinite(etf_close_np[t, e_i]) else 0.0
+            if w_port > 1e-6 or e_rk <= 2:
+                rows_t.append(
+                    {
+                        "code": etf_codes[e_i],
+                        "asset_type": "etf",
+                        "sleeve": "etf_def",
+                        "target_weight": w_port,
+                        "score": round(w_rel, 6),
+                        "rank": e_rk,
+                        "close": round(epx, 3),
+                    }
+                )
+
+        out_by_date[dt_str] = rows_t
+    return out_by_date
+
+
+# ---------------------------------------------------------------------------
+# Per-Strategy Export Builders
+# ---------------------------------------------------------------------------
+
+
+def _write_strategy_outputs(
+    strategy_key: str,
+    spec: dict[str, Any],
+    cal_export_dates: list[str],
+    picks_by_date: dict[str, list[dict[str, Any]]],
+    sc_exp_by_date: dict[str, float],
+    def_exp_by_date: dict[str, float],
+    names_map: dict[str, str],
+    out_dir: Path,
+    *,
+    model_meta: dict[str, Any] | None = None,
+    backtest_payload: dict[str, Any] | None = None,
+    is_macro_etf: bool = False,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for dt_str in cal_export_dates:
+        rows_raw = [dict(r) for r in picks_by_date.get(dt_str, [])]
+        sc_e = min(1.0, round(float(sc_exp_by_date.get(dt_str, 0.0)), 6))
+        df_e = min(1.0, round(float(def_exp_by_date.get(dt_str, 0.0)), 6))
+        reg_code, reg_label = classify_regime_code(sc_e, df_e, is_macro_etf=is_macro_etf)
+
+        # Order active holdings (`target_weight > 0`) first, then watchlist candidates
+        rows_sorted = sorted(
+            rows_raw,
+            key=lambda r: (0 if float(r["target_weight"]) > 0 else 1, 0 if r["asset_type"] == "stock" else 1, int(r["rank"])),
+        )
+        pos_idx = [idx for idx, r in enumerate(rows_sorted) if float(r["target_weight"]) > 1e-6]
+        if pos_idx:
+            tot_w = round(sum(round(float(rows_sorted[i]["target_weight"]), 6) for i in pos_idx), 6)
+            if tot_w > 1.0:
+                excess = round(tot_w - 1.0, 6)
+                last_i = pos_idx[-1]
+                rows_sorted[last_i]["target_weight"] = round(max(0.0, float(rows_sorted[last_i]["target_weight"]) - excess), 6)
+            sc_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "stock"), 6))
+            df_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "etf"), 6))
+        csv_path = out_dir / f"picks_{dt_str}.csv"
+        tmp_csv = out_dir / f".picks_{dt_str}.csv.tmp"
+        with tmp_csv.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(PICKS_CSV_COLUMNS))
+            writer.writeheader()
+            for r in rows_sorted:
+                qc = to_qlib_code(r["code"])
+                writer.writerow(
+                    {
+                        "code": qc,
+                        "name": names_map.get(qc, qc),
+                        "asset_type": r["asset_type"],
+                        "sleeve": r["sleeve"],
+                        "target_weight": f"{float(r['target_weight']):.6f}",
+                        "score": f"{float(r['score']):.6f}",
+                        "rank": int(r["rank"]),
+                        "close": r["close"],
+                        "lot_size": lot_size_for_code(qc),
+                        "regime": reg_code,
+                        "stock_exposure": f"{sc_e:.4f}",
+                        "def_exposure": f"{df_e:.4f}",
+                    }
+                )
+        os.replace(tmp_csv, csv_path)
+
+        active_holdings = [
+            {
+                "code": to_qlib_code(r["code"]),
+                "qmt_code": to_qmt_code(r["code"]),
+                "name": names_map.get(to_qlib_code(r["code"]), to_qlib_code(r["code"])),
+                "asset_type": r["asset_type"],
+                "sleeve": r["sleeve"],
+                "target_weight": round(float(r["target_weight"]), 6),
+                "weight_pct": round(float(r["target_weight"]) * 100.0, 2),
+                "score": round(float(r["score"]), 6),
+                "rank": int(r["rank"]),
+                "close": r["close"],
+                "lot_size": lot_size_for_code(r["code"]),
+            }
+            for r in rows_sorted
+            if float(r["target_weight"]) > 1e-6
+        ]
+        meta_day = {
+            "strategy_key": strategy_key,
+            "date": dt_str,
+            "regime": {
+                "code": reg_code,
+                "regime": reg_code,
+                "label": reg_label,
+                "regime_label": reg_label,
+                "target_exposure": sc_e if not is_macro_etf else df_e,
+                "stock_exposure": sc_e,
+                "def_exposure": df_e,
+                "def_target_exposure": df_e,
+                "csi300_rot_exposure": 0.0,
+                "defensive_mode": spec["defensive_mode"],
+            },
+            "n_target_holdings": len(active_holdings),
+            "sum_target_weight": round(sum(x["target_weight"] for x in active_holdings), 6),
+            "target_holdings": active_holdings,
+        }
+        hub_io.save_json_atomic(out_dir / f"picks_{dt_str}.meta.json", meta_day)
+
+    avail_files = sorted(
+        [p.name[6:-4] for p in out_dir.glob("picks_????-??-??.csv")],
+        reverse=True,
+    )
+    latest_dt = avail_files[0]
+    latest_meta_day = json.loads((out_dir / f"picks_{latest_dt}.meta.json").read_text(encoding="utf-8"))
+    latest_payload = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "strategy_key": strategy_key,
+        "spec": spec,
+        "latest_date": latest_dt,
+        "available_dates": avail_files,
+        "regime": latest_meta_day["regime"],
+        "n_target_holdings": latest_meta_day["n_target_holdings"],
+        "sum_target_weight": latest_meta_day["sum_target_weight"],
+        "target_holdings": latest_meta_day["target_holdings"],
+        "model_meta": model_meta or {},
+        "picks_csv_path": str(out_dir / f"picks_{latest_dt}.csv"),
+        "backtest_summary_path": str(out_dir / "backtest_summary.json"),
+    }
+    hub_io.save_json_atomic(out_dir / "latest.json", latest_payload)
+    if backtest_payload is not None:
+        hub_io.save_json_atomic(out_dir / "backtest_summary.json", backtest_payload)
+    return latest_payload
+
+
+def export_micro_m1_or_r1(
+    strategy_key: str,
+    *,
+    hub_root: Path = DEFAULT_HUB_ROOT,
+    out_root: Path = DEFAULT_OUT_ROOT,
+    target_date: str | None = None,
+    history_days: int = 20,
+    skip_backtest: bool = False,
+    shared_store: Any = None,
+    names_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    from cn_limit_lab.micro_limit.hub_v2_loader import load_fast_market_store_from_hub
+    from micro_limit_engine import (
+        AccountSimConfig,
+        PortfolioSpec,
+        build_causal_micro_regime,
+        build_eligibility_and_pools,
+        build_pure_panel_factors,
+        cs_rank_pct_np,
+        precompute_daily_orders,
+        run_account_lot_sim,
+    )
+    from run_axis_a_rules import build_rule_family_signals
+    from run_axis_b_hybrid import pivot_pred_col
+    from run_axis_c_asymmetry import build_causal_etf_sleeve_weights, overlay_twostage_panic_vbottom
+
+    spec = STRATEGY_SPECS[strategy_key]
+    names = names_map or load_security_names(hub_root)
+
+    hs = HubStore(hub_root)
+    eq_dates_tbl = hs.load_bars("equities", columns=["raw_close"], start="2026-11-01", as_arrow=True)
+    max_hub_dt = pd.to_datetime(eq_dates_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+    eff_end = target_date or max_hub_dt
+
+    store = shared_store if (shared_store is not None and shared_store.cal[-1].strftime("%Y-%m-%d") == eff_end) else load_fast_market_store_from_hub(
+        truncate_end_date=eff_end, hub_root=hub_root, legacy_end_date=eff_end
+    )
+    # Forward-fill any trailing 1-day ETF close gap if ETFs haven't appended today's bar yet
+    if store.etfs is not None:
+        for attr in ("raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"):
+            arr = pd.DataFrame(getattr(store.etfs, attr), index=store.cal, columns=store.etfs.codes).ffill()
+            setattr(store.etfs, attr, np.ascontiguousarray(arr.to_numpy(dtype=np.float64)))
+        store.etfs.adj_close_df = pd.DataFrame(store.etfs.adj_close, index=store.cal, columns=store.etfs.codes)
+
+    facs = build_pure_panel_factors(store)
+    pools_10m = build_eligibility_and_pools(store, min_listed_days=1095, min_price=2.0, min_amt_med20=1.0e7, boards="all")
+    pools_20m = build_eligibility_and_pools(store, min_listed_days=1095, min_price=2.0, min_amt_med20=2.0e7, boards="all")
+    regime_df = build_causal_micro_regime(store, pool_bot400=pools_20m["bot400"])
+    etf_w_np = build_causal_etf_sleeve_weights(store, "gold_nasdaq_trend_bond", rebal_freq=5)
+
+    model_meta: dict[str, Any] = {}
+    if strategy_key == "micro_m1_focal_k6_etf":
+        oof_df = pd.read_parquet(DEFAULT_M1_OOF_PQ, columns=["date", "code", "focal_minesweep_blend"])
+        oof_df["date"] = pd.to_datetime(oof_df["date"]).dt.tz_localize(None)
+        max_oof_dt = oof_df["date"].max()
+        live_dates = [d for d in store.cal if d > max_oof_dt]
+        if live_dates:
+            live_pred_df = score_live_m1_dates_from_hub(live_dates, hub_root=hub_root, model_dir=DEFAULT_M1_MODEL_DIR)
+            pred_all = pd.concat([oof_df, live_pred_df], ignore_index=True)
+        else:
+            pred_all = oof_df
+        if (DEFAULT_M1_MODEL_DIR / "live_meta.json").is_file():
+            model_meta = json.loads((DEFAULT_M1_MODEL_DIR / "live_meta.json").read_text(encoding="utf-8"))
+
+        fms = pivot_pred_col(pred_all, "focal_minesweep_blend", store.cal, store.codes)
+        pm = pools_20m["bot400"] & np.isfinite(fms)
+        rk_fms = np.nan_to_num(cs_rank_pct_np(fms, pm), nan=0.5).astype(np.float32)
+        el_np = pm & (rk_fms >= 0.45)
+        sc_np = np.where(el_np, facs["neg_mv"], np.nan).astype(np.float32)
+        hm_np = pools_20m["hold_safe"]
+        pspec = PortfolioSpec(mode="buffer", top_k=6, hold_buffer=18, rebal_freq=5, rebal_harvest_band=0.20, rebal_harvest_freq=5)
+        exp_s = overlay_twostage_panic_vbottom(
+            regime_df, brake_exp=0.0, dd10_trig=-0.075, limdn_trig=0.045, breadth_trig=0.22, v_bounce_trig=0.045,
+            use_rel_strength_bleed=True, bleed_exp=0.0,
+        )
+    else:
+        sc_np, el_np = build_rule_family_signals(store, facs, pools_10m["bot400"])["R4b_KongZone_PureSize"]
+        hm_np = pools_10m["hold_safe"]
+        pspec = PortfolioSpec(mode="cascade", top_k=6, n_drop=1, hold_thresh=5, rank_keep_buffer=18, rebal_harvest_band=0.0, rebal_harvest_freq=5)
+        exp_s = overlay_twostage_panic_vbottom(
+            regime_df, brake_exp=0.0, dd10_trig=-0.075, limdn_trig=0.045, breadth_trig=0.22, v_bounce_trig=0.045,
+        )
+        model_meta = {"mode": "zero_ml_pure_rule", "pit_source": "hub_v2.fg_pit_fundamental"}
+
+    assert store.etfs is not None
+    picks_by_date = simulate_stateful_daily_targets_micro(
+        store.cal, store.codes, sc_np, el_np, hm_np, store.raw_close, exp_s,
+        store.etfs.codes, etf_w_np, store.etfs.raw_close,
+        mode=pspec.mode, top_k=6, hold_buffer=18, n_drop=1, rebal_freq=5, start_date="2020-01-02",
+    )
+    sc_exp_map: dict[str, float] = {}
+    def_exp_map: dict[str, float] = {}
+    for dt_s, rlist in picks_by_date.items():
+        sc_exp_map[dt_s] = round(sum(float(x["target_weight"]) for x in rlist if x["asset_type"] == "stock"), 6)
+        def_exp_map[dt_s] = round(sum(float(x["target_weight"]) for x in rlist if x["asset_type"] == "etf"), 6)
+
+    if target_date is not None:
+        export_dates = [target_date] if target_date in picks_by_date else [store.cal[-1].strftime("%Y-%m-%d")]
+    else:
+        all_dts = [d.strftime("%Y-%m-%d") for d in store.cal if d >= pd.Timestamp("2020-01-02")]
+        export_dates = all_dts[-max(1, history_days) :]
+
+    out_dir = out_root / strategy_key
+    bt_payload: dict[str, Any] | None = None
+    if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
+        ord_pre = precompute_daily_orders(sc_np, el_np)
+        bt_1x = run_account_lot_sim(
+            store=store, sc_score_np=sc_np, sc_buy_elig_np=el_np, sc_hold_elig_np=hm_np, pspec=pspec,
+            cfg=AccountSimConfig(
+                capital=spec["default_capital"], end_date=eff_end, min_comm=spec["min_comm"],
+                sc_slip_rt_bps=30.0, def_stock_slip_rt_bps=10.0, etf_slip_rt_bps=10.0, def_mode="etf_lot",
+            ),
+            exposure_s=exp_s, etf_target_weights_np=etf_w_np, def_stock_share_of_def=0.0, sc_pre_ord=ord_pre,
+        )
+        bt_2x = run_account_lot_sim(
+            store=store, sc_score_np=sc_np, sc_buy_elig_np=el_np, sc_hold_elig_np=hm_np, pspec=pspec,
+            cfg=AccountSimConfig(
+                capital=spec["default_capital"], end_date=eff_end, min_comm=spec["min_comm"],
+                sc_slip_rt_bps=60.0, def_stock_slip_rt_bps=20.0, etf_slip_rt_bps=20.0, def_mode="etf_lot",
+            ),
+            exposure_s=exp_s, etf_target_weights_np=etf_w_np, def_stock_share_of_def=0.0, sc_pre_ord=ord_pre,
+        )
+        csi_s = store.benchmarks["SH000300"] if "SH000300" in store.benchmarks.columns else pd.Series(1.0, index=store.cal)
+        mew_s = regime_df["micro_ew"]
+
+        windows_out: dict[str, Any] = {}
+        for w_key, w_lbl, w_s in [
+            ("2020-2026", f"2020–{eff_end[:4]}（7年完整周期·整手精确回测）", "2020-01-02"),
+            ("2023-2026", f"2023–{eff_end[:4]}（纯样本外OOS·整手精确回测）", "2023-01-03"),
+        ]:
+            m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
+            m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
+            ser = _build_daily_series_payload(bt_1x["nav"], bt_1x["sc_exposure"], bt_1x["def_exposure"], csi_s, mew_s, w_s, eff_end)
+            windows_out[w_key] = {
+                "label": w_lbl,
+                "start_date": w_s,
+                "end_date": eff_end,
+                "strategies": {
+                    strategy_key: {
+                        "meta": spec,
+                        "metrics": m1,
+                        "annual": ann1,
+                        "slippage_stress": {
+                            "30bps": {w_key: m1},
+                            "60bps": {w_key: m2},
+                            "1x": m1,
+                            "2x": m2,
+                        },
+                        "stats": bt_1x["stats"],
+                        "series": ser,
+                    }
+                },
+            }
+        bt_payload = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "engine": "cn_data_hub_v2_lot_sim",
+            "default_strategy": strategy_key,
+            "fee_model": "买万1.1(最低5元) / 股票卖万6.1 / ETF免印花税(万1.1) / 股票30bps·ETF10bps双边滑点 / T+1开盘涨跌停停牌锁仓",
+            "windows": windows_out,
+        }
+
+    return _write_strategy_outputs(
+        strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
+        model_meta=model_meta, backtest_payload=bt_payload, is_macro_etf=False,
+    )
+
+
+def export_macro_core5_t0_etf(
+    *,
+    hub_root: Path = DEFAULT_HUB_ROOT,
+    out_root: Path = DEFAULT_OUT_ROOT,
+    target_date: str | None = None,
+    history_days: int = 20,
+    skip_backtest: bool = False,
+    names_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    from run_pillar_t2_etf import (
+        EtfLotSimConfig,
+        ThreeFactorParams,
+        build_three_factor_target_weights,
+        compute_etf_raw_factors,
+        run_etf_lot_backtest,
+    )
+
+    strategy_key = "macro_core5_t0_etf"
+    spec = STRATEGY_SPECS[strategy_key]
+    names = names_map or load_security_names(hub_root)
+
+    hs = HubStore(hub_root)
+    pool_qlib = ["SH518880", "SH513100", "SH513500", "SH513180", "SH511260"]
+    pool_qmt = [to_qmt_code(c) for c in pool_qlib]
+
+    eq_cal_tbl = hs.load_bars("equities", columns=["raw_close"], start="2019-01-02", end=target_date, as_arrow=True)
+    eq_cal = pd.DatetimeIndex(sorted(pd.to_datetime(eq_cal_tbl.column("date").to_pandas()).dt.tz_localize(None).unique()))
+    eff_end = target_date or eq_cal[-1].strftime("%Y-%m-%d")
+    eq_cal = eq_cal[eq_cal <= pd.Timestamp(eff_end)]
+
+    edf = hs.load_bars("etfs", codes=pool_qlib + ["SH510300"], start="2019-01-02", end=eff_end)
+    assert isinstance(edf, pd.DataFrame)
+    edf["date"] = pd.to_datetime(edf["date"]).dt.tz_localize(None)
+    edf["qmt_code"] = edf["code"].map(to_qmt_code)
+    all_qmt_codes = sorted(edf["qmt_code"].unique().tolist())
+
+    panel_dict: dict[str, pd.DataFrame] = {}
+    for col in ("raw_open", "raw_high", "raw_low", "raw_close", "adj_open", "adj_high", "adj_low", "adj_close", "amount_yuan", "limit_up_open", "limit_down_open"):
+        piv = edf.pivot(index="date", columns="qmt_code", values=col).reindex(index=eq_cal, columns=all_qmt_codes)
+        if col in ("limit_up_open", "limit_down_open"):
+            panel_dict[col] = piv.fillna(False).astype(bool)
+        else:
+            panel_dict[col] = piv.ffill().astype(np.float64)
+    is_t0_map = dict.fromkeys(all_qmt_codes, True)
+
+    params = ThreeFactorParams(
+        bias_n=20, momentum_day=25, slope_n=40, eff_n=20, switch_val=0.30, top_k=2, abs_filter=True, bond_floor_code=None
+    )
+    w_df = build_three_factor_target_weights(
+        panel_dict["adj_open"], panel_dict["adj_high"], panel_dict["adj_low"], panel_dict["adj_close"],
+        pool_qmt, params, use_cache=False,
+    )
+    bias_df, slope_df, eff_df, _ = compute_etf_raw_factors(
+        panel_dict["adj_open"][pool_qmt], panel_dict["adj_high"][pool_qmt],
+        panel_dict["adj_low"][pool_qmt], panel_dict["adj_close"][pool_qmt], params,
+    )
+
+    picks_by_date: dict[str, list[dict[str, Any]]] = {}
+    sc_exp_map: dict[str, float] = {}
+    def_exp_map: dict[str, float] = {}
+
+    sim_dates = [d for d in eq_cal if d >= pd.Timestamp("2020-01-02")]
+    for ts in sim_dates:
+        dt_str = ts.strftime("%Y-%m-%d")
+        elig = [
+            c for c in pool_qmt
+            if np.isfinite(bias_df.at[ts, c]) and np.isfinite(slope_df.at[ts, c]) and np.isfinite(eff_df.at[ts, c])
+        ]
+        scores_t: dict[str, float] = {}
+        if len(elig) > 1:
+            for d_f, wt in [(bias_df, 0.3), (slope_df, 0.3), (eff_df, 0.4)]:
+                vals = np.array([float(d_f.at[ts, c]) for c in elig], dtype=np.float64)
+                mu, sd = float(vals.mean()), float(vals.std(ddof=0))
+                for idx_c, c in enumerate(elig):
+                    z = (vals[idx_c] - mu) / sd if sd > 1e-12 else 0.0
+                    scores_t[c] = scores_t.get(c, 0.0) + wt * z
+        else:
+            for c in elig:
+                scores_t[c] = 0.0
+
+        ranked = sorted(pool_qmt, key=lambda c: (-scores_t.get(c, -99.0), c))
+        rk_map = {c: i + 1 for i, c in enumerate(ranked)}
+        rows_t: list[dict[str, Any]] = []
+        tot_def = 0.0
+        for c in ranked:
+            qc = to_qlib_code(c)
+            tw = round(float(w_df.at[ts, c]) if c in w_df.columns else 0.0, 6)
+            tot_def += tw
+            px = float(panel_dict["raw_close"].at[ts, c]) if np.isfinite(panel_dict["raw_close"].at[ts, c]) else 0.0
+            rows_t.append(
+                {
+                    "code": qc,
+                    "asset_type": "etf",
+                    "sleeve": "macro_etf",
+                    "target_weight": tw,
+                    "score": round(float(scores_t.get(c, -99.0)), 6),
+                    "rank": rk_map[c],
+                    "close": round(px, 3),
+                }
+            )
+        picks_by_date[dt_str] = rows_t
+        sc_exp_map[dt_str] = 0.0
+        def_exp_map[dt_str] = round(min(1.0, tot_def), 6)
+
+    if target_date is not None:
+        export_dates = [target_date] if target_date in picks_by_date else [sim_dates[-1].strftime("%Y-%m-%d")]
+    else:
+        export_dates = [d.strftime("%Y-%m-%d") for d in sim_dates[-max(1, history_days) :]]
+
+    out_dir = out_root / strategy_key
+    bt_payload: dict[str, Any] | None = None
+    if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
+        bt_1x = run_etf_lot_backtest(
+            panel_dict, w_df, is_t0_map,
+            EtfLotSimConfig(capital=spec["default_capital"], end_date=eff_end, slip_rt_bps=10.0, min_comm=spec["min_comm"]),
+        )
+        bt_2x = run_etf_lot_backtest(
+            panel_dict, w_df, is_t0_map,
+            EtfLotSimConfig(capital=spec["default_capital"], end_date=eff_end, slip_rt_bps=20.0, min_comm=spec["min_comm"]),
+        )
+        csi_s = panel_dict["adj_close"]["510300.SH"] if "510300.SH" in panel_dict["adj_close"].columns else pd.Series(1.0, index=eq_cal)
+        ew_macro = (1.0 + panel_dict["adj_close"][pool_qmt].pct_change().mean(axis=1).fillna(0.0)).cumprod()
+        zero_sc = pd.Series(0.0, index=bt_1x["nav"].index)
+
+        windows_out: dict[str, Any] = {}
+        for w_key, w_lbl, w_s in [
+            ("2020-2026", f"2020–{eff_end[:4]}（7年完整周期·T+0跨资产ETF整手回测）", "2020-01-02"),
+            ("2023-2026", f"2023–{eff_end[:4]}（纯样本外OOS·T+0跨资产ETF整手回测）", "2023-01-03"),
+        ]:
+            m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
+            m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
+            ser = _build_daily_series_payload(bt_1x["nav"], zero_sc, bt_1x["exposure"], csi_s, ew_macro, w_s, eff_end, is_macro_etf=True)
+            windows_out[w_key] = {
+                "label": w_lbl,
+                "start_date": w_s,
+                "end_date": eff_end,
+                "strategies": {
+                    strategy_key: {
+                        "meta": spec,
+                        "metrics": m1,
+                        "annual": ann1,
+                        "slippage_stress": {
+                            "10bps": {w_key: m1},
+                            "20bps": {w_key: m2},
+                            "1x": m1,
+                            "2x": m2,
+                        },
+                        "stats": bt_1x["stats"],
+                        "series": ser,
+                    }
+                },
+            }
+        bt_payload = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "engine": "cn_data_hub_v2_etf_lot_sim",
+            "default_strategy": strategy_key,
+            "fee_model": "ETF免印花税 / 买万1.1·卖万1.1 / 默认双边滑点10bps(2x=20bps) / 100份整手",
+            "windows": windows_out,
+        }
+
+    return _write_strategy_outputs(
+        strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
+        model_meta={"mode": "zero_ml_three_factor_macro", "pool": pool_qlib}, backtest_payload=bt_payload, is_macro_etf=True,
+    )
+
+
+STAR_CUSTOM_FEATURES: tuple[tuple[str, str], ...] = (
+    ("($open / (Ref($close, 1) + 1e-12) - 1)", "GAP_1D"),
+    ("Mean($open / (Ref($close, 1) + 1e-12) - 1, 5)", "GAP_5D"),
+    ("Mean($open / (Ref($close, 1) + 1e-12) - 1, 20)", "GAP_20D"),
+    ("($close / ($open + 1e-12) - 1)", "INTRA_1D"),
+    ("Mean($close / ($open + 1e-12) - 1, 5)", "INTRA_5D"),
+    ("Mean($close / ($open + 1e-12) - 1, 20)", "INTRA_20D"),
+    ("Mean(($open / (Ref($close, 1) + 1e-12) - 1) - ($close / ($open + 1e-12) - 1), 10)", "GAP_MINUS_INTRA_10D"),
+    ("($close / (Ref($close, 5) + 1e-12) - 1) / (Std($close / (Ref($close, 1) + 1e-12) - 1, 5) + 1e-4)", "SHARPE_MOM_5D"),
+    ("($close / (Ref($close, 20) + 1e-12) - 1) / (Std($close / (Ref($close, 1) + 1e-12) - 1, 20) + 1e-4)", "SHARPE_MOM_20D"),
+    ("($close / (Ref($close, 60) + 1e-12) - 1) / (Std($close / (Ref($close, 1) + 1e-12) - 1, 60) + 1e-4)", "SHARPE_MOM_60D"),
+    ("Std($close / (Ref($close, 1) + 1e-12) - 1, 5) / (Std($close / (Ref($close, 1) + 1e-12) - 1, 20) + 1e-4)", "VOL_RATIO_5_20"),
+    ("Std($close / (Ref($close, 1) + 1e-12) - 1, 20) / (Std($close / (Ref($close, 1) + 1e-12) - 1, 60) + 1e-4)", "VOL_RATIO_20_60"),
+    ("Log($amount + 1)", "LOG_AMT_1D"),
+    ("Mean(Log($amount + 1), 20)", "LOG_AMT_20D"),
+    ("$amount / (Mean($amount, 20) + 1e-12)", "AMT_SURGE_20D"),
+    ("Mean($amount, 5) / (Mean($amount, 20) + 1e-12)", "AMT_TREND_5_20"),
+    ("Mean($amount, 20) / (Mean($amount, 60) + 1e-12)", "AMT_TREND_20_60"),
+    ("Std(Log($amount + 1), 20)", "AMT_STD_20D"),
+    ("Mean(Abs($close / (Ref($close, 1) + 1e-12) - 1) / ($amount + 1.0), 10)", "AMIHUD_10D"),
+    ("Mean(Abs($close / (Ref($close, 1) + 1e-12) - 1) / ($amount + 1.0), 20)", "AMIHUD_20D"),
+    ("Mean(($close - $low) / ($high - $low + 1e-12), 5)", "CLV_5D"),
+    ("Mean(($close - $low) / ($high - $low + 1e-12), 20)", "CLV_20D"),
+    ("Mean(($high - $low) / (Ref($close, 1) + 1e-12), 5)", "AMP_5D"),
+    ("Mean(($high - $low) / (Ref($close, 1) + 1e-12), 20)", "AMP_20D"),
+    ("($close / ($vwap + 1e-12) - 1)", "VWAP_BIAS_1D"),
+    ("Mean($close / ($vwap + 1e-12) - 1, 5)", "VWAP_BIAS_5D"),
+    ("Mean($close / ($vwap + 1e-12) - 1, 20)", "VWAP_BIAS_20D"),
+    ("Max($close / (Ref($close, 1) + 1e-12) - 1, 20)", "MAX_RET_20D"),
+    ("Min($close / (Ref($close, 1) + 1e-12) - 1, 20)", "MIN_RET_20D"),
+    ("Max($close / (Ref($close, 1) + 1e-12) - 1, 20) + Min($close / (Ref($close, 1) + 1e-12) - 1, 20)", "RET_ASYM_20D"),
+)
+
+
+def _score_live_star_boosters_from_hub(
+    live_dates: list[pd.Timestamp],
+    star_codes: list[str],
+    hub_root: Path = DEFAULT_HUB_ROOT,
+    star_models_dir: Path = DEFAULT_STAR_MODELS_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Score `lgb_star_plus_5d.txt` & `lgb_dual20_pure_5d.txt` directly from `HubStore` via sandbox Qlib view."""
+    import contextlib
+    import io
+    import lightgbm as lgb
+
+    d_max = max(live_dates)
+    d_start = (min(live_dates) - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
+    d_end = d_max.strftime("%Y-%m-%d")
+
+    with tempfile.TemporaryDirectory(prefix="hub_v2_star_sb_") as tmp_sb:
+        proj = project_star_picker_view(hub_root, start=d_start, end=d_end, out_dir=Path(tmp_sb))
+        qlib_sb_dir = proj["written"]["qlib_sandbox_dir"]
+
+        old_cwd = os.getcwd()
+        old_sys_path = list(sys.path)
+        try:
+            # Ensure compiled `.venv` qlib (`rolling*.so`) is imported even when invoked inside an uncompiled git worktree
+            clean_sp: list[str] = []
+            for sp in old_sys_path:
+                cand_root = Path(sp if sp else old_cwd)
+                if (cand_root / "qlib" / "data" / "ops.py").is_file() and not any(
+                    (cand_root / "qlib" / "data" / "_libs").glob("rolling*.so")
+                ):
+                    continue
+                clean_sp.append(sp)
+            sys.path[:] = clean_sp
+            os.chdir(tmp_sb)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                import qlib
+                from qlib.constant import REG_CN
+                from qlib.contrib.data.loader import Alpha158DL
+                from qlib.data import D
+
+                qlib.init(provider_uri=str(qlib_sb_dir), region=REG_CN, kernels=1)
+                fields_base, names_base = Alpha158DL.get_feature_config()
+                fields = list(fields_base) + [expr for expr, _ in STAR_CUSTOM_FEATURES]
+                names = list(names_base) + [nm for _, nm in STAR_CUSTOM_FEATURES]
+                raw_df = D.features(D.instruments("star_market"), fields, start_time=d_start, end_time=d_end)
+        finally:
+            os.chdir(old_cwd)
+            sys.path[:] = old_sys_path
+
+    raw_df.columns = names
+    panel_df = raw_df.swaplevel().sort_index()
+    panel_df.index.names = ["datetime", "instrument"]
+    panel_df = panel_df.astype(np.float32)
+    for col in ("ROC5", "ROC20", "AMT_SURGE_20D", "LOG_AMT_20D", "SHARPE_MOM_20D", "GAP_5D", "INTRA_5D"):
+        if col in panel_df.columns:
+            panel_df[f"CS_RANK_{col}"] = panel_df[col].groupby(level=0).rank(pct=True).astype(np.float32)
+
+    pure_cols = json.loads((star_models_dir / "lgb_dual20_pure_5d_features.json").read_text(encoding="utf-8"))
+    plus_cols = json.loads((star_models_dir / "lgb_star_plus_5d_features.json").read_text(encoding="utf-8"))
+    bst_pure = lgb.Booster(model_file=str(star_models_dir / "lgb_dual20_pure_5d.txt"))
+    bst_plus = lgb.Booster(model_file=str(star_models_dir / "lgb_star_plus_5d.txt"))
+
+    tset = set(pd.DatetimeIndex(live_dates))
+    sub = panel_df.loc[panel_df.index.get_level_values(0).isin(tset)]
+    s_pure = pd.Series(bst_pure.predict(sub[pure_cols]), index=sub.index)
+    s_plus = pd.Series(bst_plus.predict(sub[plus_cols]), index=sub.index)
+
+    idx_dt = pd.DatetimeIndex(sorted(tset))
+    p_pure = s_pure.unstack("instrument").reindex(index=idx_dt, columns=star_codes).astype("float32")
+    p_plus = s_plus.unstack("instrument").reindex(index=idx_dt, columns=star_codes).astype("float32")
+    return p_plus, p_pure
+
+
+def export_star_c3_k6_catalyst_etf(
+    *,
+    hub_root: Path = DEFAULT_HUB_ROOT,
+    out_root: Path = DEFAULT_OUT_ROOT,
+    target_date: str | None = None,
+    history_days: int = 20,
+    skip_backtest: bool = False,
+    names_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    import importlib.util
+
+    # Import `cn_limit_lab/catalyst/hub_v2_loader.py` cleanly without shadowing `micro_limit/hub_v2_loader.py`
+    cat_spec = importlib.util.spec_from_file_location("catalyst_hub_v2_loader", CATALYST_DIR / "hub_v2_loader.py")
+    assert cat_spec is not None and cat_spec.loader is not None
+    cat_hub_mod = importlib.util.module_from_spec(cat_spec)
+    cat_spec.loader.exec_module(cat_hub_mod)
+
+    from catalyst_engine import (
+        AccountSimConfig as CatAccountConfig,
+        PortfolioConfig as CatPortfolioConfig,
+        build_causal_defensive_etf_choice,
+        build_sentiment_thermometer_exposure,
+        cs_rank_pct,
+        is_star_code,
+        run_catalyst_lot_backtest,
+    )
+
+    strategy_key = "star_c3_k6_catalyst_etf"
+    spec = STRATEGY_SPECS[strategy_key]
+    names = names_map or load_security_names(hub_root)
+
+    hs = HubStore(hub_root)
+    eq_dates_tbl = hs.load_bars("equities", columns=["raw_close"], start="2026-11-01", as_arrow=True)
+    max_hub_dt = pd.to_datetime(eq_dates_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+    eff_end = target_date or max_hub_dt
+
+    c_store = cat_hub_mod.load_catalyst_store_from_hub(
+        truncate_end_date=eff_end, hub_root=hub_root, legacy_end_date=eff_end
+    )
+    # Forward-fill any trailing 1-day ETF bar gap seamlessly
+    for ec_k, edf_v in c_store.etfs.items():
+        c_store.etfs[ec_k] = edf_v.reindex(c_store.cal).ffill()
+
+    fw = cat_hub_mod.build_feature_workspace_from_hub(c_store, hub_root=hub_root, use_hub_gold_micro=False)
+    cal, codes = c_store.cal, c_store.codes
+    star_cols = [c for c in codes if is_star_code(c)]
+    star_mask_base = pd.DataFrame(False, index=cal, columns=codes)
+    star_mask_base[star_cols] = True
+    star_liq30 = (
+        star_mask_base
+        & c_store.amount_yuan.gt(0)
+        & (~c_store.is_st)
+        & (c_store.listed_days >= 120)
+        & (fw["amt_med20"] >= 3e7)
+        & (~c_store.exact_pit_fin_risk)
+    ).fillna(False)
+
+    def _load_oof_pkl(fname: str) -> pd.DataFrame:
+        s = pd.read_pickle(DEFAULT_STAR_OOF_DIR / fname).squeeze()
+        df_s = s.reset_index()
+        df_s.columns = ["date", "code", "val"]
+        df_s["date"] = pd.to_datetime(df_s["date"]).dt.tz_localize(None)
+        piv = df_s.pivot_table(index="date", columns="code", values="val", aggfunc="last")
+        return piv.reindex(index=cal, columns=codes).astype("float32")
+
+    oof_plus = _load_oof_pkl("pred_lgb_star_plus_5d.pkl")
+    oof_d20 = _load_oof_pkl("pred_lgb_dual20_plus_20d.pkl")
+    oof_pure = _load_oof_pkl("pred_lgb_dual20_pure_5d.pkl")
+
+    # Stitch live `star_picker` boosters (`lgb_star_plus_5d.txt` + `lgb_dual20_pure_5d.txt`) on dates `> 2026-11-26`
+    oof_valid_dates = cal[oof_plus[star_cols].notna().any(axis=1)]
+    last_oof_dt = oof_valid_dates[-1] if len(oof_valid_dates) else pd.Timestamp("2026-11-26")
+    live_star_dates = [d for d in cal if d > last_oof_dt]
+    if live_star_dates:
+        live_plus, live_pure = _score_live_star_boosters_from_hub(live_star_dates, star_cols, hub_root=hub_root)
+        oof_plus.loc[live_plus.index, star_cols] = live_plus
+        oof_pure.loc[live_pure.index, star_cols] = live_pure
+        # For the auxiliary 20d slot on live post-OOF dates, use causal 60d risk-adjusted momentum (`roc_60 / vol20`)
+        mom60_sh = (fw["roc_60"] / (fw["vol20"] * math.sqrt(252.0) + 0.05)).loc[live_plus.index, star_cols].astype("float32")
+        oof_d20.loc[live_plus.index, star_cols] = mom60_sh
+
+    p1 = cs_rank_pct(oof_plus, star_liq30)
+    p2 = cs_rank_pct(oof_d20, star_liq30)
+    p3 = cs_rank_pct(oof_pure, star_liq30)
+    v4_sig = (0.55 * p1 + 0.25 * p2 + 0.20 * p3).astype("float32")
+
+    pf = c_store.pit_feats
+    cat_b = (
+        0.35 * cs_rank_pct(pf["pit_roe_chg"], star_liq30).fillna(0.5)
+        + 0.35 * cs_rank_pct(pf["pit_ocf_to_np"], star_liq30).fillna(0.5)
+        + 0.30 * cs_rank_pct(pf["pit_np_accel"], star_liq30).fillna(0.5)
+    ).astype("float32")
+    v4_cat_sig = (0.80 * v4_sig + 0.20 * cat_b).where(v4_sig.notna()).astype("float32")
+    buy_elig = (star_liq30 & v4_cat_sig.notna()).fillna(False)
+    hold_ok = ((c_store.amount_yuan > 0) & (~c_store.is_st) & (~c_store.exact_pit_fin_risk)).fillna(False)
+
+    exp_therm = build_sentiment_thermometer_exposure(fw["sentiment"], mode="thermometer_weekly_panic")
+    etf_raw = build_causal_defensive_etf_choice(c_store)
+    is_reb_etf = pd.Series((np.arange(len(c_store.cal)) % 5) == 0, index=c_store.cal)
+    etf_choice = etf_raw.where(is_reb_etf).ffill().fillna("CASH")
+
+    # Stateful daily target portfolio tracking (`K=6, hold_buffer=15, rebal_freq=5, max_per_ind=2`)
+    sim_start_i = int(cal.searchsorted(pd.Timestamp("2023-01-03")))
+    held_codes: list[str] = []
+    reb_step = 0
+    picks_by_date: dict[str, list[dict[str, Any]]] = {}
+    sc_exp_map: dict[str, float] = {}
+    def_exp_map: dict[str, float] = {}
+
+    ind_df = c_store.industry_map
+    rc_df = c_store.raw_close
+
+    for t in range(sim_start_i, len(cal)):
+        ts = cal[t]
+        dt_str = ts.strftime("%Y-%m-%d")
+        sig_row = v4_cat_sig.iloc[t]
+        el_row = buy_elig.iloc[t]
+        hok_row = hold_ok.iloc[t]
+        rc_row = rc_df.iloc[t]
+        ind_row = ind_df.iloc[t]
+
+        cands = [c for c in star_cols if bool(el_row[c]) and np.isfinite(sig_row[c]) and np.isfinite(rc_row[c]) and float(rc_row[c]) > 0]
+        cands.sort(key=lambda c: (-float(sig_row[c]), c))
+        rk_map = {c: i + 1 for i, c in enumerate(cands)}
+
+        sc_exp = float(np.clip(exp_therm.iloc[t], 0.0, 1.0))
+        rem_exp = round(max(0.0, 1.0 - sc_exp), 6)
+        etf_ch = str(etf_choice.iloc[t])
+
+        if sc_exp <= 1e-6:
+            held_codes = []
+        elif cands:
+            do_reb = (reb_step % 5 == 0) or (len(held_codes) == 0)
+            reb_step += 1
+            if do_reb:
+                kept: list[str] = []
+                ind_cnt: dict[int, int] = {}
+                for c in held_codes:
+                    if rk_map.get(c, 10**9) <= 15 and bool(hok_row[c]):
+                        iid = int(ind_row[c]) if np.isfinite(ind_row[c]) else -1
+                        if iid < 0 or ind_cnt.get(iid, 0) < 2:
+                            kept.append(c)
+                            if iid >= 0:
+                                ind_cnt[iid] = ind_cnt.get(iid, 0) + 1
+                kept_set = set(kept)
+                for c in cands:
+                    if len(kept) >= 6:
+                        break
+                    if c in kept_set:
+                        continue
+                    iid = int(ind_row[c]) if np.isfinite(ind_row[c]) else -1
+                    if iid >= 0 and ind_cnt.get(iid, 0) >= 2:
+                        continue
+                    kept.append(c)
+                    kept_set.add(c)
+                    if iid >= 0:
+                        ind_cnt[iid] = ind_cnt.get(iid, 0) + 1
+                held_codes = kept[:6]
+
+        rows_t: list[dict[str, Any]] = []
+        slot_w = (sc_exp / float(len(held_codes))) if (sc_exp > 1e-6 and len(held_codes) > 0) else 0.0
+        held_sorted = sorted(held_codes, key=lambda c: (rk_map.get(c, 9999), -float(sig_row[c]) if np.isfinite(sig_row[c]) else 0.0))
+        for c in held_sorted:
+            rows_t.append(
+                {
+                    "code": c,
+                    "asset_type": "stock",
+                    "sleeve": "star_equity",
+                    "target_weight": round(slot_w, 6),
+                    "score": round(float(sig_row[c]) if np.isfinite(sig_row[c]) else 0.0, 6),
+                    "rank": int(rk_map.get(c, 999)),
+                    "close": round(float(rc_row[c]), 2),
+                }
+            )
+        held_set = set(held_codes)
+        for c in cands:
+            if c in held_set:
+                continue
+            if len(rows_t) >= 25:
+                break
+            rows_t.append(
+                {
+                    "code": c,
+                    "asset_type": "stock",
+                    "sleeve": "star_equity",
+                    "target_weight": 0.0,
+                    "score": round(float(sig_row[c]), 6),
+                    "rank": int(rk_map[c]),
+                    "close": round(float(rc_row[c]), 2),
+                }
+            )
+
+        actual_def = 0.0
+        if rem_exp > 1e-6 and etf_ch != "CASH" and etf_ch in c_store.etfs:
+            epx = float(c_store.etfs[etf_ch]["raw_close"].reindex([ts]).ffill().iloc[0])
+            rows_t.append(
+                {
+                    "code": to_qlib_code(etf_ch),
+                    "asset_type": "etf",
+                    "sleeve": "etf_def",
+                    "target_weight": rem_exp,
+                    "score": 1.0,
+                    "rank": 1,
+                    "close": round(epx, 3),
+                }
+            )
+            actual_def = rem_exp
+
+        picks_by_date[dt_str] = rows_t
+        sc_exp_map[dt_str] = round(sum(float(x["target_weight"]) for x in rows_t if x["asset_type"] == "stock"), 6)
+        def_exp_map[dt_str] = round(actual_def, 6)
+
+    all_star_dts = sorted(picks_by_date.keys())
+    if target_date is not None:
+        export_dates = [target_date] if target_date in picks_by_date else [all_star_dts[-1]]
+    else:
+        export_dates = all_star_dts[-max(1, history_days) :]
+
+    out_dir = out_root / strategy_key
+    bt_payload: dict[str, Any] | None = None
+    if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
+        pcfg = CatPortfolioConfig(top_k=6, n_drop=2, hold_thresh=5, rebal_freq=5, max_per_ind=2, hold_buffer=15, ew_harvest_band=0.25)
+        bt_1x = run_catalyst_lot_backtest(
+            c_store, v4_cat_sig, buy_elig, hold_ok, pcfg,
+            CatAccountConfig(capital=spec["default_capital"], start_date="2023-01-03", end_date=eff_end, slip_rt_bps=30.0, min_comm=spec["min_comm"]),
+            exp_therm, etf_choice,
+        )
+        bt_2x = run_catalyst_lot_backtest(
+            c_store, v4_cat_sig, buy_elig, hold_ok, pcfg,
+            CatAccountConfig(capital=spec["default_capital"], start_date="2023-01-03", end_date=eff_end, slip_rt_bps=60.0, min_comm=spec["min_comm"]),
+            exp_therm, etf_choice,
+        )
+        d1 = bt_1x["daily"]
+        d2 = bt_2x["daily"]
+        star_ew_ret = c_store.adj_close[star_cols].pct_change(fill_method=None).mean(axis=1).fillna(0.0)
+        star_ew_nav = (1.0 + star_ew_ret).cumprod()
+        csi_s = c_store.benchmarks["SH000300"] if "SH000300" in c_store.benchmarks.columns else star_ew_nav
+
+        m1, ann1 = _format_dual_metrics(d1["nav"], d1["turnover"], d1["exposure"], "2023-01-03", eff_end)
+        m2, _ = _format_dual_metrics(d2["nav"], d2["turnover"], d2["exposure"], "2023-01-03", eff_end)
+        ser = _build_daily_series_payload(d1["nav"], d1["stock_exposure"], d1["def_exposure"], csi_s, star_ew_nav, "2023-01-03", eff_end)
+
+        win_obj = {
+            "label": f"2023–{eff_end[:4]}（8折严格无泄露OOS+实盘延伸·200+1股整手回测）",
+            "start_date": "2023-01-03",
+            "end_date": eff_end,
+            "strategies": {
+                strategy_key: {
+                    "meta": spec,
+                    "metrics": m1,
+                    "annual": ann1,
+                    "slippage_stress": {
+                        "rt_30bps": m1,
+                        "rt_60bps": m2,
+                        "30bps": {"2023-2026": m1, "2020-2026": m1},
+                        "60bps": {"2023-2026": m2, "2020-2026": m2},
+                        "1x": m1,
+                        "2x": m2,
+                    },
+                    "trade_count": int(bt_1x.get("stats", {}).get("buy_trades", 0) + bt_1x.get("stats", {}).get("sell_trades", 0)),
+                    "series": ser,
+                }
+            },
+        }
+        bt_payload = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "engine": "cn_data_hub_v2_star_lot_sim",
+            "universe": "star_market (SH688* 200+1sh exact lots, ADV>=30M)",
+            "oos_range": ["2023-01-03", eff_end],
+            "default_strategy": strategy_key,
+            "fee_model": "买万1.1(最低5元) / 股票卖万6.1 / ETF免印花税 / 股票30bps·ETF10bps双边滑点 / 科创板200+1股整手",
+            "windows": {
+                "2023-2026": win_obj,
+                "2020-2026": win_obj,
+            },
+        }
+
+    s_meta = {}
+    if (DEFAULT_STAR_MODELS_DIR / "model_meta.json").is_file():
+        s_meta = json.loads((DEFAULT_STAR_MODELS_DIR / "model_meta.json").read_text(encoding="utf-8"))
+    return _write_strategy_outputs(
+        strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
+        model_meta=s_meta, backtest_payload=bt_payload, is_macro_etf=False,
+    )
+
+
+def export_strategy_signals(
+    strategy: str = "all",
+    *,
+    target_date: str | None = None,
+    hub_root: Path | str = DEFAULT_HUB_ROOT,
+    out_root: Path | str = DEFAULT_OUT_ROOT,
+    history_days: int = 20,
+    skip_backtest: bool = False,
+) -> dict[str, Any]:
+    """Unified Python entrypoint to export picks CSVs, `latest.json`, and `backtest_summary.json`."""
+    t0 = time.time()
+    h_root = Path(hub_root).expanduser()
+    o_root = Path(out_root).expanduser()
+    o_root.mkdir(parents=True, exist_ok=True)
+
+    key_req = strategy.strip().lower()
+    if key_req == "all":
+        keys = list(ALL_STRATEGY_KEYS)
+    elif key_req in STRATEGY_SPECS:
+        keys = [key_req]
+    else:
+        raise ValueError(f"Unknown strategy {strategy!r}; expected 'all' or one of {ALL_STRATEGY_KEYS}")
+
+    names_map = load_security_names(h_root)
+    shared_micro_store = None
+    if sum(1 for k in keys if k in ("micro_m1_focal_k6_etf", "micro_r1_rule_k6_etf")) >= 2:
+        from cn_limit_lab.micro_limit.hub_v2_loader import load_fast_market_store_from_hub
+
+        hs = HubStore(h_root)
+        eq_dates_tbl = hs.load_bars("equities", columns=["raw_close"], start="2026-11-01", as_arrow=True)
+        max_dt = pd.to_datetime(eq_dates_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+        eff_end = target_date or max_dt
+        shared_micro_store = load_fast_market_store_from_hub(
+            truncate_end_date=eff_end, hub_root=h_root, legacy_end_date=eff_end
+        )
+
+    results: dict[str, Any] = {}
+    for k in keys:
+        tk0 = time.time()
+        if k in ("micro_m1_focal_k6_etf", "micro_r1_rule_k6_etf"):
+            res = export_micro_m1_or_r1(
+                k, hub_root=h_root, out_root=o_root, target_date=target_date,
+                history_days=history_days, skip_backtest=skip_backtest,
+                shared_store=shared_micro_store, names_map=names_map,
+            )
+        elif k == "macro_core5_t0_etf":
+            res = export_macro_core5_t0_etf(
+                hub_root=h_root, out_root=o_root, target_date=target_date,
+                history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
+            )
+        elif k == "star_c3_k6_catalyst_etf":
+            res = export_star_c3_k6_catalyst_etf(
+                hub_root=h_root, out_root=o_root, target_date=target_date,
+                history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
+            )
+        else:
+            raise ValueError(k)
+        results[k] = {
+            "latest_date": res["latest_date"],
+            "regime": res["regime"]["code"],
+            "stock_exposure": res["regime"]["stock_exposure"],
+            "def_exposure": res["regime"]["def_exposure"],
+            "n_target_holdings": res["n_target_holdings"],
+            "sum_target_weight": res["sum_target_weight"],
+            "picks_csv_path": res["picks_csv_path"],
+            "backtest_summary_path": res["backtest_summary_path"],
+            "elapsed_sec": round(time.time() - tk0, 2),
+        }
+
+    return {
+        "ok": True,
+        "hub_root": str(h_root),
+        "out_root": str(o_root),
+        "strategies": results,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Export Hub-v2 flagship live picks & backtest summaries.")
+    ap.add_argument("--strategy", default="all", help=f"'all' or one of {list(ALL_STRATEGY_KEYS)}")
+    ap.add_argument("--date", default=None, help="Optional target date YYYY-MM-DD (defaults to latest HubStore date)")
+    ap.add_argument("--hub-root", default=str(DEFAULT_HUB_ROOT))
+    ap.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
+    ap.add_argument("--history-days", type=int, default=20)
+    ap.add_argument("--skip-backtest", action="store_true", help="Skip regenerating backtest_summary.json if present")
+    ap.add_argument("--json", action="store_true", help="Print structured JSON output")
+    args = ap.parse_args(argv)
+
+    summary = export_strategy_signals(
+        strategy=args.strategy,
+        target_date=args.date,
+        hub_root=args.hub_root,
+        out_root=args.out_root,
+        history_days=args.history_days,
+        skip_backtest=args.skip_backtest,
+    )
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        print(f"[live_signals] Exported {len(summary['strategies'])} strategies in {summary['elapsed_sec']:.2f}s:")
+        for k, v in summary["strategies"].items():
+            print(
+                f"  - {k}: date={v['latest_date']}, regime={v['regime']} "
+                f"(stock={v['stock_exposure']:.2f}, def={v['def_exposure']:.2f}), "
+                f"n_holdings={v['n_target_holdings']}, sum_w={v['sum_target_weight']:.4f} ({v['elapsed_sec']:.2f}s)"
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
