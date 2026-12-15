@@ -39,6 +39,8 @@ from qlib.data import D
 from qlib.utils import init_instance_by_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_star_lgb_experiments as lgb_exp  # noqa: E402
@@ -204,9 +206,10 @@ def generate_picks(
             )
             print(
                 f"[STAR Picks] Data update done: latest={update_info.get('latest_date')}, "
-                f"bs_updated={update_info.get('official_updated_stocks', 0)}, "
+                f"official_updated={update_info.get('official_updated_stocks', 0)}, "
                 f"new_ipos={update_info.get('new_stocks_added', 0)}, "
-                f"tx_patched={update_info.get('tencent_patched_stocks', 0)} "
+                f"snapshot_patched={update_info.get('tencent_patched_stocks', 0)}, "
+                f"providers={update_info.get('providers', [])} "
                 f"({update_info.get('elapsed_sec', 0)}s)",
                 flush=True,
             )
@@ -441,9 +444,9 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--qlib-dir", type=Path, default=QLIB_DATA_DIR, help="Qlib cn_data_full directory")
     parser.add_argument("--models-dir", type=Path, default=None, help="Optional STAR models directory")
-    parser.add_argument("--skip-fetch", action="store_true", help="Skip BaoStock/Tencent data update and run on local Qlib data")
-    parser.add_argument("--no-tencent-patch", action="store_true", help="Disable Tencent post-close patch (BaoStock official only)")
-    parser.add_argument("--discover-new", action="store_true", help="Force BaoStock query_all_stock to discover newly listed STAR IPOs")
+    parser.add_argument("--skip-fetch", action="store_true", help="Skip cn_data_hub update and run on local Qlib data")
+    parser.add_argument("--no-tencent-patch", action="store_true", help="Disable post-close snapshot patch (final bars only)")
+    parser.add_argument("--discover-new", action="store_true", help="Force cn_data_hub universe discovery for newly listed STAR IPOs")
     parser.add_argument("--mirror-main", action="store_true")
     args = parser.parse_args()
     generate_picks(
