@@ -1,0 +1,611 @@
+"""Unified CLI for ``cn_data_hub`` v2 (``python -m cn_data_hub.v2 <subcommand>``).
+
+Subcommands:
+- ``status``         Inspect Silver lake, Gold feature store, and manifest/Drive sync state.
+- ``verify``         Verify local shards against ``manifests/manifest.json`` (size & SHA-256).
+- ``manifest``       Build or refresh ``manifests/manifest.json`` preserving Drive IDs.
+- ``cloud push``     Incrementally sync cold/hot shards to private Google Drive folder.
+- ``cloud pull``     Zero-popup dual-mode pull into headless Colab runtime.
+- ``cloud verify-remote``  Verify Colab scratch dir SHA-256 parity against local manifest.
+- ``silver``         Delegate to Phase 1 Silver lake build/update helpers when installed.
+- ``features``       Delegate to Phase 2 Gold feature store build/update helpers when installed.
+- ``sync-daily``     One-shot daily pipeline: silver update -> features update -> manifest verify -> hot cloud push.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import inspect
+import json
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from cn_data_hub.v2.cloud import (
+    DEFAULT_COLAB_SCRATCH_DIR,
+    DEFAULT_GDRIVE_FOLDER,
+    DEFAULT_HUB_ROOT,
+    DEFAULT_PULL_LAYERS,
+    build_manifest,
+    collect_hub_status,
+    pull_into_colab,
+    push_to_gdrive,
+    verify_manifest,
+    verify_remote_colab,
+)
+
+
+def _parse_csv(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
+
+
+def _parse_years(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    out: list[int] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = tok.split("-", 1)
+            out.extend(range(int(a.strip()), int(b.strip()) + 1))
+        else:
+            out.append(int(tok))
+    return sorted(set(out)) or None
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool, human_fn: Any = None) -> None:
+    if as_json or human_fn is None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+    else:
+        print(human_fn(payload), flush=True)
+
+
+def _fmt_status(st: dict[str, Any]) -> str:
+    lines = [
+        f"cn_data_hub v2 status ({st['hub_root']})",
+        f"  Total local footprint: {st['total_mb']:.2f} MB",
+    ]
+    for layer, info in st.get("layers", {}).items():
+        lines.append(f"  Layer [{layer}]: {info['shard_count']} shards, {info['total_mb']:.2f} MB")
+        for grp, ginfo in sorted(info.get("groups", {}).items()):
+            lines.append(
+                f"    - {grp}: {ginfo['shards']} shards "
+                f"(cold={ginfo['cold']}, hot={ginfo['hot']}), {ginfo['mb']:.2f} MB"
+            )
+    m = st.get("manifest", {})
+    if m.get("exists"):
+        lines.append(
+            f"  Manifest: {m['path']} (sha={str(m.get('manifest_sha256') or '')[:12]}, "
+            f"shards={m.get('shard_count', 0)}, cold={m.get('cold_count', 0)}, "
+            f"hot={m.get('hot_count', 0)}, gdrive_synced={m.get('synced_to_gdrive', 0)})"
+        )
+    else:
+        lines.append(f"  Manifest: NOT FOUND ({m.get('path')})")
+    return "\n".join(lines)
+
+
+def _fmt_verify(res: dict[str, Any]) -> str:
+    tag = "OK" if res["ok"] else "FAILED"
+    lines = [
+        f"cn_data_hub v2 verify: {tag}",
+        f"  Manifest: {res['manifest_path']} (sha={str(res.get('manifest_sha256') or '')[:12]})",
+        f"  Verified: {res['verified_count']}/{res['total_entries']} shards "
+        f"(cold={res['cold_count']}, hot={res['hot_count']}, synced={res['synced_count']}, "
+        f"{res['total_mb']:.2f} MB)",
+    ]
+    if res["missing"]:
+        lines.append(f"  Missing ({len(res['missing'])}): {', '.join(res['missing'][:5])}")
+    if res["size_mismatch"]:
+        lines.append(f"  Size mismatch ({len(res['size_mismatch'])}): {res['size_mismatch'][:3]}")
+    if res["sha256_mismatch"]:
+        lines.append(f"  SHA256 mismatch ({len(res['sha256_mismatch'])}): {res['sha256_mismatch'][:3]}")
+    if res["untracked"]:
+        lines.append(f"  Untracked ({len(res['untracked'])}): {', '.join(res['untracked'][:5])}")
+    return "\n".join(lines)
+
+
+def _fmt_push(res: dict[str, Any]) -> str:
+    prefix = "[DRY-RUN] " if res.get("dry_run") else ""
+    return (
+        f"{prefix}cn_data_hub v2 cloud push -> {res['folder_name']} "
+        f"(root_id={res.get('root_folder_id')})\n"
+        f"  uploaded={len(res['uploaded'])}, updated={len(res['updated'])}, "
+        f"skipped_cold={len(res['skipped_cold'])}, skipped_unchanged={len(res['skipped_unchanged'])}\n"
+        f"  transferred={res['bytes_transferred'] / 1e6:.2f} MB, "
+        f"skipped={res['bytes_skipped'] / 1e6:.2f} MB, "
+        f"calls={res['gdrive_calls']}, retries={res['gdrive_retries']}, "
+        f"elapsed={res['elapsed_sec']:.2f}s"
+    )
+
+
+def _fmt_pull(res: dict[str, Any]) -> str:
+    if res.get("dry_run"):
+        return (
+            f"[DRY-RUN] cn_data_hub v2 cloud pull mode={res['mode']} -> {res['remote_dir']}\n"
+            f"  selected_shards={len(res['selected_shards'])}, "
+            f"selected_mb={res['selected_bytes'] / 1e6:.2f} MB"
+        )
+    return (
+        f"cn_data_hub v2 cloud pull mode={res['mode']} -> {res['remote_dir']}\n"
+        f"  downloaded={len(res['downloaded'])}, skipped={len(res['skipped'])}\n"
+        f"  transferred={res['bytes_transferred'] / 1e6:.2f} MB, "
+        f"skipped={res['bytes_skipped'] / 1e6:.2f} MB, "
+        f"elapsed={res['elapsed_sec']:.2f}s, throughput={res.get('throughput_mb_s', 0):.2f} MB/s"
+    )
+
+
+def _fmt_sync_daily(res: dict[str, Any]) -> str:
+    tag = "OK" if res.get("ok") else "FAILED"
+    steps = res.get("steps", {})
+    verify_s = steps.get("verify", {})
+    cloud_s = steps.get("cloud")
+    lines = [
+        f"cn_data_hub v2 sync-daily: {tag} (target_date={res.get('target_date') or 'latest'})",
+        f"  Manifest verify: ok={verify_s.get('ok')} ({verify_s.get('verified_count', 0)}/{verify_s.get('total_entries', 0)} shards)",
+    ]
+    if cloud_s is None:
+        lines.append("  Cloud push: skipped (--no-cloud)")
+    else:
+        lines.append(
+            f"  Cloud push: uploaded={len(cloud_s.get('uploaded', []))}, "
+            f"updated={len(cloud_s.get('updated', []))}, "
+            f"skipped={len(cloud_s.get('skipped_cold', [])) + len(cloud_s.get('skipped_unchanged', []))}, "
+            f"calls={cloud_s.get('gdrive_calls', 0)}"
+        )
+    return "\n".join(lines)
+
+
+def run_sync_daily(
+    hub_root: Path | str = DEFAULT_HUB_ROOT,
+    *,
+    target_date: str | None = None,
+    lookback_days: int = 140,
+    no_cloud: bool = False,
+    folder_name: str = DEFAULT_GDRIVE_FOLDER,
+    dry_run: bool = False,
+    log_fn: Any = None,
+    silver_update_fn: Any = None,
+    features_update_fn: Any = None,
+    cloud_push_fn: Any = None,
+) -> dict[str, Any]:
+    """Run one-shot daily chain: silver update -> features update -> manifest verify -> hot cloud push."""
+    root = Path(hub_root).expanduser()
+    silver_dir = root / "silver"
+    features_dir = root / "features"
+
+    if silver_update_fn is not None:
+        silver_res = silver_update_fn(silver_dir=silver_dir, target_date=target_date)
+    else:
+        silver_res = _call_optional_module_fn(
+            "cn_data_hub.v2.silver",
+            ("append_daily_equities", "update_daily_silver"),
+            {"hub_root": root, "silver_dir": silver_dir, "target_date": target_date},
+        )
+
+    eff_date: str | None = str(target_date) if target_date else None
+    dates_to_update: list[str] = []
+    if eff_date is not None:
+        dates_to_update = [eff_date]
+    elif isinstance(silver_res, dict):
+        appended = [str(d) for d in (silver_res.get("appended_dates") or []) if d]
+        if appended:
+            dates_to_update = sorted(set(appended))
+            eff_date = dates_to_update[-1]
+        else:
+            raw_last = (
+                silver_res.get("last_date")
+                or silver_res.get("target_date")
+                or silver_res.get("latest_date")
+            )
+            eff_date = str(raw_last) if raw_last else None
+
+    feat_res: Any
+    if not dates_to_update:
+        if eff_date is None:
+            raise ValueError(
+                "Cannot determine target_date for features update: silver update returned "
+                "neither appended_dates nor last_date"
+            )
+        feat_meta_path = features_dir / "features_meta.json"
+        feat_max_date: str | None = None
+        if feat_meta_path.is_file():
+            try:
+                fmeta = json.loads(feat_meta_path.read_text(encoding="utf-8"))
+                dr = fmeta.get("date_range") if isinstance(fmeta, dict) else None
+                if isinstance(dr, list) and len(dr) >= 2 and dr[1]:
+                    feat_max_date = str(dr[1])[:10]
+            except Exception:
+                feat_max_date = None
+        if feat_max_date is not None and feat_max_date >= eff_date[:10]:
+            feat_res = {"status": "up_to_date", "target_date": eff_date, "skipped": True}
+        else:
+            dates_to_update = [eff_date]
+
+    if dates_to_update:
+        per_day_results: list[Any] = []
+        for upd_date in dates_to_update:
+            if features_update_fn is not None:
+                r = features_update_fn(
+                    silver_dir=silver_dir,
+                    out_dir=features_dir,
+                    target_date=upd_date,
+                    lookback_days=lookback_days,
+                )
+            else:
+                r = _call_optional_module_fn(
+                    "cn_data_hub.v2.features",
+                    ("update_daily_features",),
+                    {
+                        "silver_dir": silver_dir,
+                        "out_dir": features_dir,
+                        "target_date": upd_date,
+                        "lookback_days": lookback_days,
+                    },
+                )
+            per_day_results.append(r)
+        if len(per_day_results) == 1:
+            feat_res = per_day_results[0]
+        else:
+            feat_res = {
+                "status": "ok",
+                "updated_dates": dates_to_update,
+                "results": per_day_results,
+            }
+
+    manifest = build_manifest(root, preserve_existing=True, write=True, gdrive_folder_name=folder_name)
+    verify_res = verify_manifest(root)
+
+    steps: dict[str, Any] = {
+        "silver": silver_res if isinstance(silver_res, dict) else {"result": str(silver_res)},
+        "features": feat_res if isinstance(feat_res, dict) else {"result": str(feat_res)},
+        "manifest": {
+            "manifest_sha256": manifest.get("manifest_sha256"),
+            "summary": manifest.get("summary"),
+        },
+        "verify": verify_res,
+        "cloud": None,
+    }
+
+    if not verify_res.get("ok"):
+        return {
+            "ok": False,
+            "target_date": eff_date,
+            "hub_root": str(root),
+            "error": "Manifest verification failed; aborted cloud push",
+            "steps": steps,
+        }
+
+    if not no_cloud:
+        push_fn = cloud_push_fn or push_to_gdrive
+        cloud_res = push_fn(
+            root,
+            folder_name=folder_name,
+            layers=DEFAULT_PULL_LAYERS,
+            hot_only=True,
+            dry_run=dry_run,
+            log_fn=log_fn,
+        )
+        steps["cloud"] = cloud_res
+        ok = bool(cloud_res.get("ok"))
+    else:
+        ok = True
+
+    return {
+        "ok": ok,
+        "target_date": eff_date,
+        "hub_root": str(root),
+        "steps": steps,
+    }
+
+
+def _call_optional_module_fn(
+    module_name: str,
+    candidate_names: Sequence[str],
+    kwargs: dict[str, Any],
+) -> Any:
+    mod = importlib.import_module(module_name)
+    for fn_name in candidate_names:
+        fn = getattr(mod, fn_name, None)
+        if callable(fn):
+            sig = inspect.signature(fn)
+            accepted: dict[str, Any] = {}
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            for k, v in kwargs.items():
+                if v is None:
+                    continue
+                if has_var_kw or k in sig.parameters:
+                    accepted[k] = v
+            return fn(**accepted)
+    raise AttributeError(
+        f"None of {list(candidate_names)} found in {module_name}"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m cn_data_hub.v2",
+        description="Unified CLI for cn_data_hub v2 (Silver Lake, Gold Features, Cloud Sync)",
+    )
+    parser.add_argument(
+        "--hub-root",
+        default=str(DEFAULT_HUB_ROOT),
+        help=f"Root directory of hub_v2 store (default: {DEFAULT_HUB_ROOT})",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # status
+    p_status = sub.add_parser("status", help="Show local Silver/Features/Manifest status")
+    p_status.add_argument("--manifest", default=None, help="Override manifest.json path")
+    p_status.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
+    # verify
+    p_verify = sub.add_parser("verify", help="Verify local shards against manifest.json")
+    p_verify.add_argument("--manifest", default=None, help="Override manifest.json path")
+    p_verify.add_argument(
+        "--ignore-untracked",
+        action="store_true",
+        help="Do not fail if untracked files exist on disk",
+    )
+    p_verify.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
+    # manifest
+    p_manifest = sub.add_parser("manifest", help="Build or refresh manifests/manifest.json")
+    p_manifest.add_argument("--out", default=None, help="Override output manifest.json path")
+    p_manifest.add_argument(
+        "--no-preserve",
+        action="store_true",
+        help="Discard cached gdrive_file_id metadata when rebuilding manifest",
+    )
+    p_manifest.add_argument(
+        "--hot-year",
+        type=int,
+        default=None,
+        help="Treat year >= hot-year shards as hot (default: only *_ytd & unsharded are hot)",
+    )
+    p_manifest.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
+    # cloud
+    p_cloud = sub.add_parser("cloud", help="Google Drive & Colab cloud synchronization")
+    cloud_sub = p_cloud.add_subparsers(dest="cloud_cmd", required=True)
+
+    p_push = cloud_sub.add_parser("push", help="Incremental cold/hot sync to Google Drive")
+    p_push.add_argument("--manifest", default=None)
+    p_push.add_argument("--folder-name", default=DEFAULT_GDRIVE_FOLDER)
+    p_push.add_argument(
+        "--layers",
+        default=None,
+        help="Comma-separated layers (default: all tracked; e.g. silver,features or features_u8)",
+    )
+    p_push.add_argument("--groups", default=None, help="Comma-separated groups to sync")
+    p_push.add_argument("--hot-only", action="store_true", help="Only sync hot/YTD shards")
+    p_push.add_argument("--force", action="store_true", help="Force re-upload/update all selected shards")
+    p_push.add_argument("--dry-run", action="store_true", help="Plan sync without mutating Drive")
+    p_push.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
+    p_pull = cloud_sub.add_parser("pull", help="Zero-popup dual-mode pull into Colab runtime")
+    p_pull.add_argument("--manifest", default=None)
+    p_pull.add_argument("--mode", choices=["auto", "drive", "delta"], default="auto")
+    p_pull.add_argument("--remote-dir", default=DEFAULT_COLAB_SCRATCH_DIR)
+    p_pull.add_argument(
+        "--layers",
+        default=None,
+        help="Comma-separated layers (default: silver,features lossless main store; pass features_u8 explicitly if needed)",
+    )
+    p_pull.add_argument("--groups", default=None, help="Comma-separated groups")
+    p_pull.add_argument("--years", default=None, help="Year list or range, e.g. 2020-2026")
+    p_pull.add_argument("--columns", default=None, help="Optional comma-separated feature columns")
+    p_pull.add_argument("--max-workers", type=int, default=4)
+    p_pull.add_argument("--chunk-mb", type=int, default=16)
+    p_pull.add_argument("--force", action="store_true")
+    p_pull.add_argument("--dry-run", action="store_true")
+    p_pull.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
+    p_vrem = cloud_sub.add_parser(
+        "verify-remote", help="Verify Colab scratch dir SHA-256 parity against local manifest"
+    )
+    p_vrem.add_argument("--manifest", default=None)
+    p_vrem.add_argument("--remote-dir", default=DEFAULT_COLAB_SCRATCH_DIR)
+    p_vrem.add_argument(
+        "--layers",
+        default=None,
+        help="Comma-separated layers (default: silver,features lossless main store)",
+    )
+    p_vrem.add_argument("--groups", default=None)
+    p_vrem.add_argument("--years", default=None)
+    p_vrem.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
+    # silver (delegates to cn_data_hub.v2.silver)
+    p_silver = sub.add_parser("silver", help="Silver bitemporal data lake commands")
+    silver_sub = p_silver.add_subparsers(dest="silver_cmd", required=True)
+    p_sb = silver_sub.add_parser("build", help="Bootstrap Silver bitemporal data lake")
+    p_sb.add_argument("--json", action="store_true", dest="cmd_json")
+    p_su = silver_sub.add_parser("update", help="Incrementally append daily Silver bars")
+    p_su.add_argument("--target-date", default=None)
+    p_su.add_argument("--json", action="store_true", dest="cmd_json")
+
+    # features (delegates to cn_data_hub.v2.features)
+    p_feat = sub.add_parser("features", help="Gold central feature store commands")
+    feat_sub = p_feat.add_subparsers(dest="features_cmd", required=True)
+    p_fb = feat_sub.add_parser("build", help="Build full 2019-2026 Gold feature store")
+    p_fb.add_argument("--json", action="store_true", dest="cmd_json")
+    p_fu = feat_sub.add_parser("update", help="Stream-batch isomorphic daily feature update")
+    p_fu.add_argument("--target-date", required=True)
+    p_fu.add_argument("--lookback-days", type=int, default=140)
+    p_fu.add_argument("--json", action="store_true", dest="cmd_json")
+
+    # sync-daily
+    p_sd = sub.add_parser(
+        "sync-daily",
+        help="One-shot daily chain: silver update -> features update -> manifest verify -> hot cloud push",
+    )
+    p_sd.add_argument("--target-date", default=None, help="Target trade date YYYY-MM-DD (default: latest)")
+    p_sd.add_argument("--lookback-days", type=int, default=140, help="Trailing lookback days for features update")
+    p_sd.add_argument("--no-cloud", action="store_true", help="Skip Google Drive hot push")
+    p_sd.add_argument("--folder-name", default=DEFAULT_GDRIVE_FOLDER)
+    p_sd.add_argument("--dry-run", action="store_true", help="Dry-run cloud push step")
+    p_sd.add_argument("--json", action="store_true", dest="cmd_json")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    as_json = bool(getattr(args, "json", False) or getattr(args, "cmd_json", False))
+    hub_root = Path(args.hub_root).expanduser()
+
+    log_fn = None if as_json else (lambda msg: print(msg, file=sys.stderr, flush=True))
+
+    if args.command == "status":
+        res = collect_hub_status(hub_root, manifest_path=args.manifest)
+        _emit(res, as_json=as_json, human_fn=_fmt_status)
+        return 0
+
+    if args.command == "verify":
+        res = verify_manifest(
+            hub_root,
+            manifest_path=args.manifest,
+            check_untracked=not args.ignore_untracked,
+        )
+        _emit(res, as_json=as_json, human_fn=_fmt_verify)
+        return 0 if res["ok"] else 1
+
+    if args.command == "manifest":
+        m = build_manifest(
+            hub_root,
+            manifest_path=args.out,
+            preserve_existing=not args.no_preserve,
+            write=True,
+            hot_year=args.hot_year,
+        )
+        out = {
+            "ok": True,
+            "manifest_path": str(args.out or (hub_root / "manifests" / "manifest.json")),
+            "manifest_sha256": m["manifest_sha256"],
+            "summary": m["summary"],
+        }
+        _emit(out, as_json=as_json)
+        return 0
+
+    if args.command == "cloud":
+        if args.cloud_cmd == "push":
+            res = push_to_gdrive(
+                hub_root,
+                manifest_path=args.manifest,
+                folder_name=args.folder_name,
+                layers=_parse_csv(args.layers),
+                groups=_parse_csv(args.groups),
+                hot_only=args.hot_only,
+                force=args.force,
+                dry_run=args.dry_run,
+                log_fn=log_fn,
+            )
+            _emit(res, as_json=as_json, human_fn=_fmt_push)
+            return 0 if res.get("ok") else 1
+
+        if args.cloud_cmd == "pull":
+            res = pull_into_colab(
+                hub_root,
+                manifest_path=args.manifest,
+                mode=args.mode,
+                remote_dir=args.remote_dir,
+                layers=_parse_csv(args.layers),
+                groups=_parse_csv(args.groups),
+                years=_parse_years(args.years),
+                columns=_parse_csv(args.columns),
+                max_workers=args.max_workers,
+                chunk_mb=args.chunk_mb,
+                force=args.force,
+                dry_run=args.dry_run,
+                log_fn=log_fn,
+            )
+            _emit(res, as_json=as_json, human_fn=_fmt_pull)
+            return 0 if res.get("ok") else 1
+
+        if args.cloud_cmd == "verify-remote":
+            res = verify_remote_colab(
+                hub_root,
+                manifest_path=args.manifest,
+                remote_dir=args.remote_dir,
+                layers=_parse_csv(args.layers),
+                groups=_parse_csv(args.groups),
+                years=_parse_years(args.years),
+            )
+            _emit(res, as_json=as_json)
+            return 0 if res.get("ok") else 1
+
+    if args.command == "silver":
+        silver_dir = hub_root / "silver"
+        if args.silver_cmd == "build":
+            res = _call_optional_module_fn(
+                "cn_data_hub.v2.silver",
+                ("build_silver_lake", "materialize_silver_lake", "bootstrap_silver"),
+                {"hub_root": hub_root, "silver_dir": silver_dir, "out_dir": silver_dir},
+            )
+        else:
+            res = _call_optional_module_fn(
+                "cn_data_hub.v2.silver",
+                ("update_daily_silver", "append_daily_equities"),
+                {
+                    "hub_root": hub_root,
+                    "silver_dir": silver_dir,
+                    "target_date": args.target_date,
+                },
+            )
+        payload = res if isinstance(res, dict) else {"ok": True, "result": str(res)}
+        _emit(payload, as_json=as_json)
+        return 0
+
+    if args.command == "features":
+        silver_dir = hub_root / "silver"
+        features_dir = hub_root / "features"
+        if args.features_cmd == "build":
+            res = _call_optional_module_fn(
+                "cn_data_hub.v2.features",
+                ("build_all_features",),
+                {"silver_dir": silver_dir, "out_dir": features_dir, "hub_root": hub_root},
+            )
+        else:
+            res = _call_optional_module_fn(
+                "cn_data_hub.v2.features",
+                ("update_daily_features",),
+                {
+                    "silver_dir": silver_dir,
+                    "out_dir": features_dir,
+                    "target_date": args.target_date,
+                    "lookback_days": args.lookback_days,
+                },
+            )
+        payload = res if isinstance(res, dict) else {"ok": True, "result": str(res)}
+        _emit(payload, as_json=as_json)
+        return 0
+
+    if args.command == "sync-daily":
+        res = run_sync_daily(
+            hub_root,
+            target_date=args.target_date,
+            lookback_days=args.lookback_days,
+            no_cloud=args.no_cloud,
+            folder_name=args.folder_name,
+            dry_run=args.dry_run,
+            log_fn=log_fn,
+        )
+        _emit(res, as_json=as_json, human_fn=_fmt_sync_daily)
+        return 0 if res.get("ok") else 1
+
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
