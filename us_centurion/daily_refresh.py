@@ -9,9 +9,10 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -27,6 +28,45 @@ CACHE_DIR = Path(os.environ.get("CENTURION_CACHE_DIR", "~/.qlib/us_centurion_cac
 MODELS_DIR = Path(os.environ.get("CENTURION_MODELS_DIR", "~/.qlib/us_centurion_models")).expanduser()
 APEX_CACHE = Path("~/.qlib/us_apex_cache").expanduser()
 LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
+ET = ZoneInfo("America/New_York")
+CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
+
+
+class StaleSignalError(RuntimeError):
+    """盘后刷新完成后最新信号日仍滞后于目标已收盘交易日。"""
+
+
+def _is_us_trading_day(d: date) -> bool:
+    cbq_src = CBQ_ROOT / "src"
+    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
+        sys.path.insert(0, str(cbq_src))
+    try:
+        from cb_quant import ib_data  # type: ignore[import-not-found]
+        return bool(ib_data.is_trading_day(d.strftime("%Y%m%d")))
+    except Exception:
+        return d.weekday() < 5
+
+
+def _expected_post_close_date(as_of: str | None = None, *, now_et: datetime | None = None) -> str:
+    """计算盘后刷新应达到的目标已收盘美股交易日（YYYY-MM-DD）。"""
+    if as_of:
+        ymd = _norm_ymd(as_of)
+        assert ymd is not None
+        return f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]}"
+    if now_et is None:
+        et_now = datetime.now(ET)
+    elif now_et.tzinfo is None:
+        et_now = now_et.replace(tzinfo=ET)
+    else:
+        et_now = now_et.astimezone(ET)
+    cur_d = et_now.date()
+    if et_now.time() < dtime(16, 0) or not _is_us_trading_day(cur_d):
+        cur_d = cur_d - timedelta(days=1)
+    for _ in range(15):
+        if _is_us_trading_day(cur_d):
+            break
+        cur_d = cur_d - timedelta(days=1)
+    return cur_d.strftime("%Y-%m-%d")
 
 
 def _load_module(name: str, path: Path):
@@ -70,9 +110,34 @@ def _cs_rank_norm_single_day(df: pd.DataFrame, cols: list[str]) -> np.ndarray:
     return out
 
 
-def run_post_close(as_of: str | None = None, *, skip_apex_refresh: bool = False) -> dict[str, Any]:
+def _apex_cache_ready(expected_d: str, apex_cache: Path | None = None) -> bool:
+    """检查上游 APEX_CACHE 三个核心文件是否均已更新至 >= expected_d。"""
+    root = apex_cache or APEX_CACHE
+    for fname in ("us_apex_panel.parquet", "pred_monotone_trees.parquet", "pred_master_gate.parquet"):
+        p = root / fname
+        if not p.is_file():
+            return False
+        try:
+            dates_s = pd.read_parquet(p, columns=["date"])["date"]
+            if dates_s.empty:
+                return False
+            mx = pd.to_datetime(dates_s).max()
+            if pd.isna(mx) or mx.strftime("%Y-%m-%d") < expected_d:
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def run_post_close(
+    as_of: str | None = None,
+    *,
+    skip_apex_refresh: bool = False,
+    now_et: datetime | None = None,
+) -> dict[str, Any]:
     """盘后增量推理：先刷新 us_apex_cache，再从 APEX_CACHE 构建 > max_hist_d 新增日特征并推理 H=5，绝不以 0 填补缺失模型分。"""
     t0 = time.time()
+    expected_d = _expected_post_close_date(as_of=as_of, now_et=now_et)
     meta_p = MODELS_DIR / "centurion_live_meta.json"
     if not meta_p.is_file():
         raise FileNotFoundError(f"缺少实盘权重元数据 {meta_p}，请先运行 02_train_centurion_colab.py --only-live-fold")
@@ -81,10 +146,21 @@ def run_post_close(as_of: str | None = None, *, skip_apex_refresh: bool = False)
 
     apex_refresh = Path(os.environ.get("CBQ_US_APEX_REFRESH_SCRIPT", "/Users/lee/code/qlib/us_apex/daily_refresh.py")).expanduser()
     if not skip_apex_refresh and apex_refresh.is_file():
-        env = dict(os.environ)
-        env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-        env["OMP_NUM_THREADS"] = "1"
-        subprocess.run([sys.executable, str(apex_refresh)], env=env, timeout=600, check=True)
+        if _apex_cache_ready(expected_d, APEX_CACHE):
+            print(
+                f"[Centurion] APEX_CACHE already fresh through >= {expected_d}, skipping upstream apex_refresh",
+                flush=True,
+            )
+        else:
+            env = dict(os.environ)
+            env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+            env["OMP_NUM_THREADS"] = "1"
+            subprocess.run(
+                [sys.executable, str(apex_refresh), "--expected-date", expected_d],
+                env=env,
+                timeout=600,
+                check=True,
+            )
 
     ps_p = CACHE_DIR / "preds_short_wf.parquet"
     if not ps_p.is_file():
@@ -159,10 +235,30 @@ def run_post_close(as_of: str | None = None, *, skip_apex_refresh: bool = False)
     mod_03 = _load_module("export_03", US_CENTURION_DIR / "03_export_and_audit.py")
     mod_03.main()
     latest_d = pd.to_datetime(pd.read_parquet(ps_p, columns=["date"])["date"]).max().strftime("%Y-%m-%d")
+    if latest_d < expected_d:
+        msg = (
+            f"[ERROR] Centurion post_close 信号滞后：latest_signal_date={latest_d} "
+            f"< expected_trading_day={expected_d}（appended_rows={appended_rows}），"
+            "上游 us_apex_cache 尚未更新至目标已收盘交易日，拒绝静默成功"
+        )
+        stale_res = {
+            "mode": "post_close",
+            "status": "stale",
+            "latest_signal_date": latest_d,
+            "expected_signal_date": expected_d,
+            "appended_rows": appended_rows,
+            "error": msg,
+            "elapsed_sec": round(time.time() - t0, 2),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        _atomic_write_text(CACHE_DIR / "live_post_close_status.json", json.dumps(stale_res, indent=2, ensure_ascii=False))
+        print(msg, file=sys.stderr, flush=True)
+        raise StaleSignalError(msg)
     res = {
         "mode": "post_close",
         "status": "ok",
         "latest_signal_date": latest_d,
+        "expected_signal_date": expected_d,
         "appended_rows": appended_rows,
         "elapsed_sec": round(time.time() - t0, 2),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -358,7 +454,10 @@ def main() -> None:
     with LOCK_FILE.open("w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if args.mode == "post_close":
-            res = run_post_close(as_of=args.as_of, skip_apex_refresh=bool(args.skip_apex_refresh))
+            try:
+                res = run_post_close(as_of=args.as_of, skip_apex_refresh=bool(args.skip_apex_refresh))
+            except StaleSignalError:
+                raise SystemExit(2)
         else:
             res = run_morning_0935(as_of=args.as_of, bars_json=args.bars_json, live_strict=bool(args.live_strict))
     print(json.dumps(res, ensure_ascii=False))
