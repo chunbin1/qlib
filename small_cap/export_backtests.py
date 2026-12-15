@@ -12,7 +12,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import time
 from typing import Any
 
@@ -23,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 from small_cap.engine import compute_metrics, load_panels, run_backtest
-from small_cap.micro_recommend import load_stock_names
+from small_cap.micro_recommend import load_stock_names, mirror_output_files
 from small_cap.research_v1_baseline import build_buffer_weights
 from small_cap.research_v2_factors import cs_rank_pct
 from small_cap.research_v3_timing_and_final import build_timed_weights, load_other_strategies_2023_2026
@@ -402,10 +401,11 @@ def main() -> None:
     exported_files.append(rot_path)
 
     if args.mirror_main:
-        MAIN_OUT_DIR.mkdir(parents=True, exist_ok=True)
-        for p in exported_files:
-            shutil.copy2(p, MAIN_OUT_DIR / p.name)
-        print(f"[export] Mirrored {len(exported_files)} files to {MAIN_OUT_DIR}")
+        copied = mirror_output_files(exported_files, MAIN_OUT_DIR)
+        if copied:
+            print(f"[export] Mirrored {len(copied)} files to {MAIN_OUT_DIR}")
+        elif OUT_DIR.expanduser().resolve() == MAIN_OUT_DIR.expanduser().resolve():
+            print(f"[export] Skipped mirroring (same directory: {MAIN_OUT_DIR})")
 
     print(f"[export] Done in {time.time() - t0:.1f}s")
 

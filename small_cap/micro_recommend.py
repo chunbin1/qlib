@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from datetime import datetime, timezone
 import json
 import os
@@ -84,6 +85,47 @@ def _safe_round(val: Any, digits: int = 4) -> float | None:
     return round(f, digits)
 
 
+def _is_same_file_path(src: Path, dst: Path) -> bool:
+    try:
+        if src.resolve() == dst.resolve():
+            return True
+        return dst.exists() and os.path.samefile(src, dst)
+    except (OSError, RuntimeError):
+        return False
+
+
+def mirror_output_files(files: Iterable[Path], target_dir: Path) -> list[Path]:
+    """Mirror output files to `target_dir`, safely skipping any file resolving to the same path."""
+    dest_dir = Path(target_dir).expanduser()
+    if not dest_dir.parent.is_dir():
+        return []
+    if dest_dir.is_symlink() and not dest_dir.exists():
+        return []
+
+    copied: list[Path] = []
+    dir_ready = False
+    for src in files:
+        src_path = Path(src).expanduser()
+        dst_path = dest_dir / src_path.name
+        if _is_same_file_path(src_path, dst_path):
+            continue
+        if not dir_ready:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dir_ready = True
+        tmp_path = dest_dir / f".{dst_path.name}.tmp.{os.getpid()}"
+        try:
+            shutil.copy2(src_path, tmp_path)
+            os.replace(tmp_path, dst_path)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        copied.append(dst_path)
+    return copied
+
+
 def generate_micro_picks(
     out_dir: Path = OUT_DIR,
     *,
@@ -96,6 +138,8 @@ def generate_micro_picks(
     no_tencent_patch: bool = False,
     main_out_dir: Path = MAIN_OUT_DIR,
 ) -> Path:
+    out_dir = Path(out_dir).expanduser()
+    main_out_dir = Path(main_out_dir).expanduser()
     cdir = Path(cache_dir or CACHE_DIR).expanduser()
     qdir = cdir.parent
     mdir = Path(models_dir or MODEL_DIR).expanduser()
@@ -324,11 +368,12 @@ def generate_micro_picks(
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     print(f"[micro_recommend] Saved {csv_path}, {meta_path}, {md_path}", flush=True)
 
-    if mirror_main and main_out_dir.parent.is_dir():
-        main_out_dir.mkdir(parents=True, exist_ok=True)
-        for p in (csv_path, meta_path, md_path):
-            shutil.copy2(p, main_out_dir / p.name)
-        print(f"[micro_recommend] Mirrored to {main_out_dir}", flush=True)
+    if mirror_main:
+        copied = mirror_output_files((csv_path, meta_path, md_path), main_out_dir)
+        if copied:
+            print(f"[micro_recommend] Mirrored {len(copied)} files to {main_out_dir}", flush=True)
+        elif out_dir.resolve() == main_out_dir.resolve():
+            print(f"[micro_recommend] Skipped mirroring (same directory: {main_out_dir})", flush=True)
 
     return csv_path
 
