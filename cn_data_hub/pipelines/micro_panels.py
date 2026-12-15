@@ -1466,14 +1466,13 @@ def update_micro_panels(
                             failed_codes_since.pop(code, None)
                         continue
                     if code in retry_failed:
-                        retry_still_pending.add(code)
                         run_warnings.append(f"retry_failed:{code}:{retry_failed[code]}")
-                        continue
                     df_raw = retry_bars.get(code)
-                    if df_raw is None:
+                    if df_raw is None or df_raw.empty:
+                        # (a) Fallback to main-batch bars when available (covers single-day holes on prev_official_date)
                         df_raw = stock_res.bars.get(code)
                     if df_raw is None or df_raw.empty:
-                        if code in stock_res.failed:
+                        if code in stock_res.failed and code not in retry_failed:
                             run_warnings.append(f"retry_failed:{code}:{stock_res.failed[code]}")
                         retry_still_pending.add(code)
                         continue
@@ -1519,9 +1518,19 @@ def update_micro_panels(
 
                     min_raw_d = str(df_raw["date"].min())
                     max_raw_d = str(df_raw["date"].max())
-                    # Only stitch contiguous bars starting from <= fill_dts[0]; if head is truncated,
-                    # do NOT stitch across missing earlier dates (keep since intact for future retry).
-                    if min_raw_d > fill_dts[0].strftime("%Y-%m-%d"):
+                    head_truncated = min_raw_d > fill_dts[0].strftime("%Y-%m-%d")
+                    if head_truncated and not new_rows_bf.empty and anchor_rc_bf > 0:
+                        first_r = new_rows_bf.sort_values("date").iloc[0]
+                        first_pre = (
+                            float(first_r.preclose)
+                            if hasattr(first_r, "preclose") and pd.notna(first_r.preclose)
+                            else np.nan
+                        )
+                        if math.isfinite(first_pre) and abs(first_pre - anchor_rc_bf) / anchor_rc_bf <= ANCHOR_TOLERANCE:
+                            head_truncated = False
+                    # Only stitch contiguous bars starting from <= fill_dts[0] (or matching anchor preclose after a halt);
+                    # if head is truncated, do NOT stitch across missing earlier dates (preserve I2 adj_close chain!).
+                    if head_truncated:
                         retry_still_pending.add(code)
                         run_warnings.append(
                             f"retry_truncated_head:{code}:min_raw={min_raw_d}:first_hole={fill_dts[0].strftime('%Y-%m-%d')}"
@@ -1664,13 +1673,27 @@ def update_micro_panels(
                     j = code_to_col.get(code)
                     if j is None:
                         continue
+                    # Strict I2 guard: never stitch today's adj_close across an unresolved historical hole
+                    # in (since, base_ts], otherwise the hole's return is permanently lost from adj_close!
+                    if code in retry_still_pending:
+                        since_chk = failed_codes_since.get(code)
+                        if since_chk:
+                            since_chk_ts = pd.Timestamp(since_chk)
+                            still_has_hole = any(
+                                pd.isna(panels["raw_close"].at[ts, code]) or pd.isna(panels["adj_close"].at[ts, code])
+                                for ts in hist_cal
+                                if since_chk_ts < ts <= base_ts
+                            )
+                            if still_has_hole:
+                                continue
                     if code in stock_res.failed:
                         failed_codes_since.setdefault(code, prev_official_date)
                         run_warnings.append(f"fetch_failed:{code}:{stock_res.failed[code]}")
                         continue
                     df_raw = stock_res.bars.get(code)
                     if df_raw is None or df_raw.empty:
-                        failed_codes_since.pop(code, None)
+                        if code not in retry_still_pending:
+                            failed_codes_since.pop(code, None)
                         continue
 
                     # Anchor strictly <= base_ts
