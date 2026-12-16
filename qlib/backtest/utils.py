@@ -8,7 +8,7 @@ from typing import Any, Set, Tuple, TYPE_CHECKING, Union
 
 import numpy as np
 
-from qlib.utils.time import epsilon_change
+from qlib.utils.time import Freq, epsilon_change
 
 if TYPE_CHECKING:
     from qlib.backtest.decision import BaseTradeDecision
@@ -128,7 +128,33 @@ class TradeCalendarManager:
         if trade_step is None:
             trade_step = self.get_trade_step()
         calendar_index = self.start_index + trade_step - shift
-        return self._calendar[calendar_index], epsilon_change(self._calendar[calendar_index + 1])
+        current_time = pd.Timestamp(self._calendar[calendar_index])
+        if calendar_index + 1 < len(self._calendar):
+            next_time = pd.Timestamp(self._calendar[calendar_index + 1])
+        else:
+            next_time = self._infer_next_step_time(current_time)
+        return current_time, epsilon_change(next_time)
+
+    def _infer_next_step_time(self, current_time: pd.Timestamp) -> pd.Timestamp:
+        try:
+            count, base = Freq.parse(self.freq)
+        except (TypeError, ValueError):
+            count, base = None, None
+        if count is not None and count > 0:
+            if base == Freq.NORM_FREQ_DAY:
+                return current_time + pd.Timedelta(days=count)
+            if base == Freq.NORM_FREQ_MINUTE:
+                return current_time + pd.Timedelta(minutes=count)
+            if base == Freq.NORM_FREQ_WEEK:
+                week_start = current_time - pd.Timedelta(days=current_time.dayofweek)
+                return week_start + pd.Timedelta(weeks=count)
+            if base == Freq.NORM_FREQ_MONTH:
+                return current_time.replace(day=1) + pd.DateOffset(months=count)
+        if len(self._calendar) >= 2:
+            delta = pd.Timestamp(self._calendar[-1]) - pd.Timestamp(self._calendar[-2])
+            if delta > pd.Timedelta(0):
+                return current_time + delta
+        return current_time + pd.Timedelta(days=1)
 
     def get_data_cal_range(self, rtype: str = "full") -> Tuple[int, int]:
         """
