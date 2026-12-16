@@ -62,6 +62,8 @@ CENTURION_FILE_MAP: dict[str, str] = {
     "daily_short_horizon_panel.parquet": "gold/us_centurion/daily_short_horizon_panel.parquet",
     "centurion_intraday_signals.parquet": "gold/us_centurion/centurion_intraday_signals.parquet",
     "centurion_ultra_daily.parquet": "gold/us_centurion/centurion_ultra_daily.parquet",
+    "vanguard_intraday_signals.parquet": "gold/us_centurion/vanguard_intraday_signals.parquet",
+    "vanguard_model_meta.json": "gold/us_centurion/vanguard_model_meta.json",
     "preds_intraday_wf.parquet": "gold/us_centurion/preds_intraday_wf.parquet",
     "preds_short_wf.parquet": "gold/us_centurion/preds_short_wf.parquet",
     "pit_audit_report.json": "gold/us_centurion/pit_audit_report.json",

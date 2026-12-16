@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -24,7 +25,8 @@ RETRAIN_MAX_DAYS = 180
 LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
 LOCK_WAIT_TIMEOUT_SEC = 300
 ET = ZoneInfo("America/New_York")
-MACRO_ETFS = ("SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM")
+LEVERAGED_ETFS: tuple[str, ...] = ("UGL", "QLD", "SSO", "TQQQ", "UPRO", "TNA")
+MACRO_ETFS: tuple[str, ...] = ("SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM", *LEVERAGED_ETFS)
 DAILY_SYNC_CLIENT_ID_DEFAULT = 28
 
 
@@ -424,11 +426,225 @@ def _merge_predictions(
     return merged[keep_cols].reset_index(drop=True)
 
 
-def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
+def _atomic_to_parquet(df: pd.DataFrame, path: Path, *, index: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    df.to_parquet(tmp, index=False)
+    df.to_parquet(tmp, index=index)
     tmp.replace(path)
+
+
+def _candidate_etf_csv_paths(sym: str, cbq_data_dir: Path) -> list[Path]:
+    ib_dir = cbq_data_dir / "ib"
+    out: list[Path] = []
+    for suffix in ("_1d_20y.csv", "_1d_15y.csv", "_1d_10y.csv", "_1d_5y.csv", "_1d_3y.csv", "_1d_1y.csv"):
+        p = ib_dir / f"{sym}{suffix}"
+        if p.is_file() and p.stat().st_size > 60:
+            out.append(p)
+    alp = cbq_data_dir / "alpaca" / f"{sym}_1d.csv"
+    if alp.is_file() and alp.stat().st_size > 60:
+        out.append(alp)
+    return out
+
+
+def _load_clean_etf_daily_df(path: Path) -> pd.DataFrame | None:
+    try:
+        df = pd.read_csv(path)
+    except Exception:
+        return None
+    if df.empty or "date" not in df.columns:
+        return None
+    df["date"] = pd.to_datetime(df["date"].astype(str).str.slice(0, 8), format="%Y%m%d", errors="coerce")
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in df.columns:
+            return None
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"]).copy()
+    df = df[(df["volume"] > 0) & (df["open"] > 0) & (df["close"] > 0)]
+    corrupt = ((df["open"] > 50000.0) | (df["close"] > 50000.0)) & (df["volume"] < 1000.0)
+    if corrupt.any():
+        df = df[~corrupt].copy()
+    if df.empty:
+        return None
+    return df.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+
+
+def _best_etf_daily_df(sym: str, cbq_data_dir: Path) -> tuple[pd.DataFrame | None, str]:
+    best_df: pd.DataFrame | None = None
+    best_key: tuple[str, int] = ("", -1)
+    for cand in _candidate_etf_csv_paths(sym, cbq_data_dir):
+        df = _load_clean_etf_daily_df(cand)
+        if df is None or df.empty:
+            continue
+        max_ymd = df["date"].max().strftime("%Y%m%d")
+        key = (max_ymd, len(df))
+        if key > best_key:
+            best_key = key
+            best_df = df
+    return best_df, best_key[0]
+
+
+def _refresh_etf_daily_csv(sym: str, target_ymd: str, cbq_data_dir: Path) -> None:
+    """Pull latest daily bars for `sym` up to `target_ymd` via IBHistory (20Y) with Alpaca SIP fallback."""
+    if not CBQ_PYTHON.is_file():
+        return
+    code = r"""
+import os, sys
+from pathlib import Path
+
+sym = sys.argv[1]
+target_ymd = sys.argv[2]
+data_dir = Path(sys.argv[3]).expanduser()
+ib_dir = data_dir / "ib"
+alp_dir = data_dir / "alpaca"
+ib_dir.mkdir(parents=True, exist_ok=True)
+alp_dir.mkdir(parents=True, exist_ok=True)
+
+from cb_quant import alpaca_data, ib_data
+from cb_quant.bars import Bar
+from cb_quant.data import read_csv, write_csv
+
+done = False
+client_id = int(os.environ.get("IB_QLIB_US_ETF_SYNC_CLIENT_ID", "29"))
+hist = ib_data.IBHistory(client_id=client_id, pause=0.2)
+try:
+    p20 = ib_dir / f"{sym}_1d_20y.csv"
+    bars = None
+    if p20.is_file():
+        cached = read_csv(p20)
+        if cached:
+            new_bars = hist._fetch(sym, "60 D")
+            same = next((b for b in new_bars if b.date[:8] == cached[-1].date[:8]), None)
+            if same is not None and abs(same.close - cached[-1].close) <= 1e-5 * max(1.0, cached[-1].close):
+                bars = [b for b in cached if b.date[:8] < new_bars[0].date[:8]] + list(new_bars)
+    if bars is None:
+        bars = hist._fetch(sym, "20 Y")
+    if bars:
+        write_csv(p20, bars)
+        if bars[-1].date[:8] >= target_ymd:
+            done = True
+except Exception as exc:
+    print(f"[ETF-Backfill] IB fetch for {sym} failed ({exc}); trying Alpaca fallback...", flush=True)
+finally:
+    hist.close()
+
+if not done and alpaca_data.enabled():
+    raw = alpaca_data._bars(sym, "1Day", "20160101", target_ymd)
+    bars_a = alpaca_data._after_gap(
+        sorted(
+            {
+                b.date: b
+                for b in (
+                    Bar(
+                        alpaca_data._et(x["t"]).strftime("%Y%m%d"),
+                        float(x["o"]),
+                        float(x["h"]),
+                        float(x["l"]),
+                        float(x["c"]),
+                        float(x["v"]) * alpaca_data.VOLUME_FACTOR,
+                    )
+                    for x in raw
+                )
+            }.values(),
+            key=lambda b: b.date,
+        )
+    )
+    if bars_a:
+        write_csv(alp_dir / f"{sym}_1d.csv", bars_a)
+"""
+    env = _env()
+    env["CBQ_DATA_DIR"] = str(cbq_data_dir)
+    proc = subprocess.run(
+        [str(CBQ_PYTHON), "-c", code, sym, target_ymd, str(cbq_data_dir)],
+        cwd=str(CBQ_ROOT),
+        env=env,
+        check=False,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        print(f"[ETF-Backfill] Subprocess for {sym} exited with rc={proc.returncode}", file=sys.stderr, flush=True)
+
+
+def backfill_wide_etf_columns(
+    cache_dir: Path,
+    cbq_data_dir: Path,
+    symbols: Sequence[str] = LEVERAGED_ETFS,
+) -> dict[str, str]:
+    """Ensure `symbols` exist in `wide_{open,high,low,close,vol}.parquet` aligned to `wide_close` latest date,
+    while keeping `wide_{spx,ndx,univ}_mask[sym] == False` across all dates so ETFs never leak into stock selection.
+    """
+    cdir = Path(cache_dir).expanduser()
+    ddir = Path(cbq_data_dir).expanduser()
+    wc_path = cdir / "wide_close.parquet"
+    if not wc_path.is_file():
+        raise FileNotFoundError(f"Missing wide_close.parquet in {cdir}")
+
+    w_close = pd.read_parquet(wc_path)
+    calendar = pd.DatetimeIndex(pd.to_datetime(w_close.index))
+    target_ymd = calendar[-1].strftime("%Y%m%d")
+
+    field_to_wide_name = {
+        "open": "wide_open.parquet",
+        "high": "wide_high.parquet",
+        "low": "wide_low.parquet",
+        "close": "wide_close.parquet",
+        "volume": "wide_vol.parquet",
+    }
+    wide_mats: dict[str, pd.DataFrame] = {}
+    for csv_col, fname in field_to_wide_name.items():
+        fp = cdir / fname
+        if fp.is_file():
+            df_m = pd.read_parquet(fp)
+            df_m.index = pd.DatetimeIndex(pd.to_datetime(df_m.index))
+            wide_mats[csv_col] = df_m.reindex(calendar)
+
+    status: dict[str, str] = {}
+    for raw_sym in symbols:
+        sym = str(raw_sym).strip().upper()
+        if not sym:
+            continue
+        df_etf, max_ymd = _best_etf_daily_df(sym, ddir)
+        # Also fetch 20Y if existing local CSV starts after 2016 while wide_close starts in 2014 or lags target_ymd
+        needs_refresh = df_etf is None or max_ymd < target_ymd
+        if needs_refresh:
+            _refresh_etf_daily_csv(sym, target_ymd, ddir)
+            df_etf, max_ymd = _best_etf_daily_df(sym, ddir)
+
+        if df_etf is None or df_etf.empty:
+            for df_m in wide_mats.values():
+                if sym not in df_m.columns:
+                    df_m[sym] = float("nan")
+            status[sym] = "missing"
+            continue
+
+        indexed = df_etf.set_index("date").reindex(calendar)
+        for csv_col, df_m in wide_mats.items():
+            df_m[sym] = indexed[csv_col].astype("float64")
+
+        valid_idx = wide_mats["close"][sym].dropna().index
+        status[sym] = valid_idx[-1].strftime("%Y-%m-%d") if len(valid_idx) > 0 else "missing"
+
+    for csv_col, df_m in wide_mats.items():
+        _atomic_to_parquet(df_m, cdir / field_to_wide_name[csv_col], index=True)
+
+    all_cols = list(wide_mats["close"].columns)
+    for mask_fname in ("wide_spx_mask.parquet", "wide_ndx_mask.parquet", "wide_univ_mask.parquet"):
+        mfp = cdir / mask_fname
+        if mfp.is_file():
+            mdf = pd.read_parquet(mfp)
+            mdf.index = pd.DatetimeIndex(pd.to_datetime(mdf.index))
+            mdf = mdf.reindex(calendar)
+        else:
+            mdf = pd.DataFrame(False, index=calendar, columns=all_cols)
+        for col in all_cols:
+            if col not in mdf.columns:
+                mdf[col] = False
+        for etf_sym in set(MACRO_ETFS) | {str(s).strip().upper() for s in symbols if str(s).strip()}:
+            if etf_sym in mdf.columns:
+                mdf[etf_sym] = False
+        mdf = mdf.fillna(False).astype(bool)
+        _atomic_to_parquet(mdf, mfp, index=True)
+
+    return status
 
 
 def _incremental_infer() -> None:

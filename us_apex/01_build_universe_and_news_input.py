@@ -28,7 +28,8 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 ET = news_core.ET
 START_DATE = "2014-01-01"
-MACRO_ETFS = ["SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM"]
+LEVERAGED_ETFS: tuple[str, ...] = ("UGL", "QLD", "SSO", "TQQQ", "UPRO", "TNA")
+MACRO_ETFS = ["SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM", *LEVERAGED_ETFS]
 
 RENAMES: dict[str, str] = {
     "FB": "META", "ANTM": "ELV", "ABC": "COR", "BLL": "BALL", "FBHS": "FBIN", "FLT": "CPAY", "GPS": "GAP",
@@ -260,6 +261,11 @@ def build_universe_and_daily(
         if nd_cur:
             ndx_mask.loc[dt, list(nd_cur)] = True
 
+    for m in MACRO_ETFS:
+        if m in spx_mask.columns:
+            spx_mask[m] = False
+        if m in ndx_mask.columns:
+            ndx_mask[m] = False
     univ_mask = (spx_mask | ndx_mask) & close_m.notna()
     for m in MACRO_ETFS:
         if m in univ_mask.columns:
