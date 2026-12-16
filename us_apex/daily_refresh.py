@@ -9,15 +9,15 @@ import os
 import subprocess
 import sys
 import time
-from datetime import date, datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 US_APEX_DIR = Path(__file__).resolve().parent
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
-MODELS_DIR = Path("~/.qlib/us_apex_models").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
+MODELS_DIR = Path(os.environ.get("CBQ_US_APEX_MODELS_DIR", "~/.qlib/us_apex_models")).expanduser()
 CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
 CBQ_PYTHON = CBQ_ROOT / ".venv" / "bin" / "python"
 RETRAIN_MAX_DAYS = 180
@@ -380,8 +380,16 @@ def _models_need_retrain(force: bool) -> bool:
         return True
     try:
         meta = json.loads((MODELS_DIR / "trees_meta.json").read_text(encoding="utf-8"))
-        trained_at = datetime.fromisoformat(str(meta["trained_at"]))
-        return (datetime.now() - trained_at) > timedelta(days=RETRAIN_MAX_DAYS)
+        raw_ts = str(meta["trained_at"]).strip()
+        if raw_ts.endswith("Z"):
+            raw_ts = raw_ts[:-1] + "+00:00"
+        trained_at = datetime.fromisoformat(raw_ts)
+        if trained_at.tzinfo is not None:
+            now_dt = datetime.now(timezone.utc)
+            trained_at = trained_at.astimezone(timezone.utc)
+        else:
+            now_dt = datetime.now()
+        return (now_dt - trained_at) > timedelta(days=RETRAIN_MAX_DAYS)
     except Exception:
         return True
 
