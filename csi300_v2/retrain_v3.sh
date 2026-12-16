@@ -84,9 +84,10 @@ if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh 
   echo "[retrain_v3] 检测到远程 win-gpu (CUDA) 可达，通过 SSH 调度 V3 Live Fold 训练..."
   REMOTE_TMP="~/code/qlib/.v3_live_retrain_tmp"
   LOCAL_STAGE_DIR="$(mktemp -d)"
+  SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
   _cleanup_remote_and_stage() {
     rm -rf "$LOCAL_STAGE_DIR"
-    ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "rm -rf $REMOTE_TMP" >/dev/null 2>&1 || true
+    ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP" >/dev/null 2>&1 || true
   }
   trap _cleanup_remote_and_stage EXIT
 
@@ -97,16 +98,18 @@ if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh 
     done
   fi
 
-  ssh -o BatchMode=yes win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out"
-  scp -q -o BatchMode=yes \
+  ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out $REMOTE_TMP/code/csi300_v2 ~/code/qlib/csi300_v2"
+  scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR"/*.py "win-gpu:$REMOTE_TMP/code/csi300_v2/"
+  scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR"/*.py "win-gpu:~/code/qlib/csi300_v2/"
+  scp -q "${SSH_OPTS[@]}" \
     "$DATA_DIR/csi300_v2_dataset.parquet" \
     "$DATA_DIR/csi300_v2_meta.json" \
     "$DATA_DIR/csi300_v3_extra_features.parquet" \
     "$DATA_DIR/csi300_v3_meta.json" \
     "$DATA_DIR/benchmark_regime.parquet" \
     "win-gpu:$REMOTE_TMP/data/"
-  ssh -o BatchMode=yes win-gpu "cd ~/code/qlib && KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 .venv/bin/python -u csi300_v2/export_v3_live.py --train-live-fold --cache-dir $REMOTE_TMP/data --models-dir $REMOTE_TMP/out${EXTRA_QUOTED} && tar -czf $REMOTE_TMP/v3_live_models.tar.gz -C $REMOTE_TMP/out ."
-  scp -q -o BatchMode=yes "win-gpu:$REMOTE_TMP/v3_live_models.tar.gz" "$LOCAL_STAGE_DIR/v3_live_models.tar.gz"
+  ssh "${SSH_OPTS[@]}" win-gpu "cd ~/code/qlib && PYTHONPATH=$REMOTE_TMP/code:~/code/qlib KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 .venv/bin/python -u $REMOTE_TMP/code/csi300_v2/export_v3_live.py --train-live-fold --cache-dir $REMOTE_TMP/data --models-dir $REMOTE_TMP/out${EXTRA_QUOTED} && tar -czf $REMOTE_TMP/v3_live_models.tar.gz -C $REMOTE_TMP/out ."
+  scp -q "${SSH_OPTS[@]}" "win-gpu:$REMOTE_TMP/v3_live_models.tar.gz" "$LOCAL_STAGE_DIR/v3_live_models.tar.gz"
   mkdir -p "$LOCAL_STAGE_DIR/extracted"
   tar -xzf "$LOCAL_STAGE_DIR/v3_live_models.tar.gz" -C "$LOCAL_STAGE_DIR/extracted"
   if [[ ! -f "$LOCAL_STAGE_DIR/extracted/v3_live_meta.json" ]]; then

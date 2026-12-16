@@ -42,10 +42,11 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   export OMP_NUM_THREADS=1
 fi
 
-RAW_CACHE_DIR="${CBQ_QLIB_MICRO_CACHE_DIR:-$HOME/.qlib/qlib_data/cn_data_full/small_cap_cache}"
-DATA_DIR="${CBQ_QLIB_MICRO_V2_CACHE_DIR:-${CBQ_SMALL_CAP_V2_CACHE_DIR:-$HOME/.qlib/small_cap_v2_cache}}"
+RAW_CACHE_DIR="${CBQ_QLIB_MICRO_CACHE_DIR:-${CBQ_SMALL_CAP_V2_RAW_CACHE_DIR:-$HOME/.qlib/qlib_data/cn_data_full/small_cap_cache}}"
+DATA_DIR="${CBQ_QLIB_MICRO_V2_CACHE_DIR:-${CBQ_SMALL_CAP_V2_CACHE_DIR:-${CBQ_SMALL_CAP_V2_DATA_DIR:-$HOME/.qlib/small_cap_v2_cache}}}"
 MODELS_DIR="${CBQ_QLIB_MICRO_V2_MODELS_DIR:-${CBQ_SMALL_CAP_V2_MODELS_DIR:-$HOME/.qlib/small_cap_v2_models}}"
-OUT_DIR="${CBQ_QLIB_MICRO_OUT_DIR:-$REPO_ROOT/outputs/micro_picks}"
+OUT_DIR="${CBQ_QLIB_MICRO_V2_OUT_DIR:-${CBQ_SMALL_CAP_V2_OUT_DIR:-${CBQ_QLIB_MICRO_OUT_DIR:-${CBQ_QLIB_MICRO_DIR:-$REPO_ROOT/outputs/micro_picks}}}}"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 
 _maybe_refresh_dataset() {
   if [[ "$SKIP_BUILD_DATASET" == "1" ]]; then
@@ -123,7 +124,7 @@ if [[ "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o Connec
   LOCAL_STAGE_DIR="$(mktemp -d)"
   _cleanup_remote_and_stage() {
     rm -rf "$LOCAL_STAGE_DIR"
-    ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "rm -rf $REMOTE_TMP" >/dev/null 2>&1 || true
+    ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP" >/dev/null 2>&1 || true
   }
   trap _cleanup_remote_and_stage EXIT
 
@@ -134,17 +135,17 @@ if [[ "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o Connec
     done
   fi
 
-  ssh -o BatchMode=yes win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out ~/code/qlib/small_cap_v2"
-  scp -q -o BatchMode=yes "$SCRIPT_DIR/export_v2_live.py" "win-gpu:~/code/qlib/small_cap_v2/export_v2_live.py"
-  scp -q -o BatchMode=yes \
+  ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out ~/code/qlib/small_cap_v2"
+  scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR/export_v2_live.py" "win-gpu:~/code/qlib/small_cap_v2/export_v2_live.py"
+  scp -q "${SSH_OPTS[@]}" \
     "$DATA_DIR/small_cap_v2_dataset.parquet" \
     "$DATA_DIR/small_cap_v2_meta.json" \
     "win-gpu:$REMOTE_TMP/data/"
 
-  ssh -o BatchMode=yes win-gpu \
+  ssh "${SSH_OPTS[@]}" win-gpu \
     "cd ~/code/qlib && KMP_DUPLICATE_LIB_OK=TRUE .venv/bin/python -u small_cap_v2/export_v2_live.py --train-live-fold --use-gpu --data-dir $REMOTE_TMP/data --models-dir $REMOTE_TMP/out${EXTRA_QUOTED} && tar -czf $REMOTE_TMP/v2_live_models.tar.gz -C $REMOTE_TMP/out ."
 
-  scp -q -o BatchMode=yes "win-gpu:$REMOTE_TMP/v2_live_models.tar.gz" "$LOCAL_STAGE_DIR/v2_live_models.tar.gz"
+  scp -q "${SSH_OPTS[@]}" "win-gpu:$REMOTE_TMP/v2_live_models.tar.gz" "$LOCAL_STAGE_DIR/v2_live_models.tar.gz"
   mkdir -p "$LOCAL_STAGE_DIR/extracted"
   tar -xzf "$LOCAL_STAGE_DIR/v2_live_models.tar.gz" -C "$LOCAL_STAGE_DIR/extracted"
   if [[ ! -f "$LOCAL_STAGE_DIR/extracted/v2_live_meta.json" ]]; then
