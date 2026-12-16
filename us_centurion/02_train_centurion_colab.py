@@ -13,10 +13,12 @@ Model families:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import time
 from pathlib import Path
+from typing import Any, Sequence
 
 import lightgbm as lgb
 import numpy as np
@@ -234,8 +236,70 @@ def train_5seed_gate(
         preds_all += fold_p / len(SEEDS)
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"d_feat": d_feat, "d_mkt": d_mkt, "states": saved_states}, save_path)
+        tmp_path = save_path.with_name(f".{save_path.name}.tmp.{os.getpid()}")
+        torch.save({"d_feat": d_feat, "d_mkt": d_mkt, "states": saved_states}, tmp_path)
+        os.replace(tmp_path, save_path)
     return preds_all
+
+
+REQUIRED_LIVE_WEIGHT_FILES: tuple[str, ...] = (
+    "lgb_0940.txt",
+    "cat_0940.cbm",
+    "gate_0940_5s.pt",
+    "lgb_h5.txt",
+    "cat_h5.cbm",
+)
+
+
+def verify_centurion_live_weights(
+    models_dir: Path,
+    *,
+    intraday_saved: bool,
+    daily_saved: bool,
+) -> None:
+    """Assert both live folds ran and all 5 weight files exist and are non-empty before writing meta."""
+    if not intraday_saved or not daily_saved:
+        raise RuntimeError(
+            f"US Centurion live-fold training incomplete (intraday_saved={intraday_saved}, daily_saved={daily_saved}); refusing to write centurion_live_meta.json"
+        )
+    missing_or_empty = [
+        fn for fn in REQUIRED_LIVE_WEIGHT_FILES
+        if not (models_dir / fn).is_file() or (models_dir / fn).stat().st_size == 0
+    ]
+    if missing_or_empty:
+        raise RuntimeError(
+            f"Missing or empty US Centurion live weights before meta write: {missing_or_empty}"
+        )
+
+
+def compute_dynamic_centurion_cutoffs(
+    intraday_dates: Sequence[Any],
+    daily_dates: Sequence[Any],
+    *,
+    intraday_purge_td: int = 5,
+    daily_purge_td: int = 15,
+) -> dict[str, Any]:
+    """Compute strictly leak-free US Centurion live-fold cutoffs (5 td intraday, 15 td daily purge)."""
+    ev_cal = sorted({str(d).replace("-", "")[:8] for d in intraday_dates if str(d).strip()})
+    dp_cal = sorted({str(d).replace("-", "")[:8] for d in daily_dates if str(d).strip()})
+    if len(ev_cal) < intraday_purge_td + 60 or len(dp_cal) < daily_purge_td + 60:
+        raise ValueError(
+            f"Insufficient Centurion calendar length (intraday={len(ev_cal)}, daily={len(dp_cal)})"
+        )
+    ev_cut_idx = len(ev_cal) - 1 - int(intraday_purge_td)
+    dp_cut_idx = len(dp_cal) - 1 - int(daily_purge_td)
+    ev_te_s_idx = min(len(ev_cal) - 1, ev_cut_idx + 1)
+    dp_te_s_idx = min(len(dp_cal) - 1, dp_cut_idx + 1)
+    return {
+        "train_end_intraday": ev_cal[ev_cut_idx],
+        "test_start_intraday": ev_cal[ev_te_s_idx],
+        "latest_intraday_date": ev_cal[-1],
+        "intraday_purge_td": len(ev_cal) - 1 - ev_cut_idx,
+        "train_end_daily_purge": dp_cal[dp_cut_idx],
+        "test_start_daily": dp_cal[dp_te_s_idx],
+        "latest_daily_date": dp_cal[-1],
+        "daily_purge_td": len(dp_cal) - 1 - dp_cut_idx,
+    }
 
 
 def main() -> None:
@@ -244,15 +308,40 @@ def main() -> None:
     parser.add_argument("--out-dir", default="~/.qlib/us_centurion_cache")
     parser.add_argument("--models-dir", default=os.environ.get("CENTURION_MODELS_DIR", "~/.qlib/us_centurion_models"))
     parser.add_argument("--only-live-fold", action="store_true", help="Train & export only the latest fold weights for daily inference without touching WF parquets")
+    parser.add_argument("--dynamic-live-cutoff", action="store_true", help="Compute dynamic live cutoff (5td intraday / 15td daily purge) from latest panel dates")
+    parser.add_argument("--backend-label", default="", help="Backend label stamped into centurion_live_meta.json")
+    parser.add_argument("--dry-run", action="store_true", help="Compute dynamic cutoffs and exit without training")
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir).expanduser()
     out_dir = Path(args.out_dir).expanduser()
     models_dir = Path(args.models_dir).expanduser()
+
+    if args.dry_run:
+        ev_d = pd.read_parquet(data_dir / "intraday_event_panel.parquet", columns=["d"])["d"]
+        dp_d = pd.to_datetime(
+            pd.read_parquet(data_dir / "daily_short_horizon_panel.parquet", columns=["date"])["date"]
+        ).dt.strftime("%Y%m%d")
+        cutoffs = compute_dynamic_centurion_cutoffs(ev_d, dp_d)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "data_dir": str(data_dir),
+                    "models_dir": str(models_dir),
+                    "cutoffs": cutoffs,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+        return
+
     out_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
     device = _pick_device()
-    print(f"Using compute device: {device} (only_live_fold={args.only_live_fold})")
+    print(f"Using compute device: {device} (only_live_fold={args.only_live_fold}, dynamic={args.dynamic_live_cutoff})")
 
     t0 = time.time()
     ev = pd.read_parquet(data_dir / "intraday_event_panel.parquet").sort_values(["d", "sym"]).reset_index(drop=True)
@@ -285,12 +374,28 @@ def main() -> None:
     x_0950_all = _cs_rank_norm(ev_940, FEATS_0950, "d")
     x_1005_all = _cs_rank_norm(ev, FEATS_1005, "d")
 
-    fold_indices = [len(FOLDS) - 1] if args.only_live_fold else list(range(len(FOLDS)))
+    active_folds = list(FOLDS)
+    dyn_cutoffs: dict[str, Any] | None = None
+    if args.only_live_fold and args.dynamic_live_cutoff:
+        dp_dates_only = pd.to_datetime(
+            pd.read_parquet(data_dir / "daily_short_horizon_panel.parquet", columns=["date"])["date"]
+        ).dt.strftime("%Y%m%d")
+        dyn_cutoffs = compute_dynamic_centurion_cutoffs(ev["d"], dp_dates_only)
+        active_folds[-1] = (
+            dyn_cutoffs["train_end_intraday"],
+            dyn_cutoffs["train_end_daily_purge"],
+            dyn_cutoffs["test_start_intraday"],
+            dyn_cutoffs["latest_intraday_date"],
+        )
+
+    fold_indices = [len(active_folds) - 1] if args.only_live_fold else list(range(len(active_folds)))
     oos_ev_chunks = []
-    live_tr_e = FOLDS[-1][0]
-    live_tr_d5 = FOLDS[-1][1]
+    live_tr_e = active_folds[-1][0]
+    live_tr_d5 = active_folds[-1][1]
+    intraday_live_saved = False
+    daily_live_saved = False
     for fi in fold_indices:
-        tr_e, _, te_s, te_e = FOLDS[fi]
+        tr_e, _, te_s, te_e = active_folds[fi]
         m_tr = (ev_940["d"] <= tr_e).to_numpy()
         m_te = ((ev_940["d"] >= te_s) & (ev_940["d"] <= te_e)).to_numpy()
         m_tr_1005 = (ev["d"] <= tr_e).to_numpy()
@@ -321,8 +426,13 @@ def main() -> None:
             save_path=(models_dir / "gate_0940_5s.pt") if is_last_fold else None,
         )
         if is_last_fold:
-            lgb_940.booster_.save_model(str(models_dir / "lgb_0940.txt"))
-            cat_940.save_model(str(models_dir / "cat_0940.cbm"))
+            tmp_lgb = models_dir / f".lgb_0940.txt.tmp.{os.getpid()}"
+            lgb_940.booster_.save_model(str(tmp_lgb))
+            os.replace(tmp_lgb, models_dir / "lgb_0940.txt")
+            tmp_cat = models_dir / f".cat_0940.cbm.tmp.{os.getpid()}"
+            cat_940.save_model(str(tmp_cat))
+            os.replace(tmp_cat, models_dir / "cat_0940.cbm")
+            intraday_live_saved = True
             if args.only_live_fold:
                 print(f"  [Live Intraday Fold {fi+1}/18] Saved 09:40 models to {models_dir}")
                 continue
@@ -401,7 +511,10 @@ def main() -> None:
 
     oos_d5_chunks = []
     for fi in fold_indices:
-        _, tr_e_purge, te_s, te_e = FOLDS[fi]
+        _, tr_e_purge, te_s, te_e = active_folds[fi]
+        if args.only_live_fold and dyn_cutoffs is not None:
+            te_s = dyn_cutoffs["test_start_daily"]
+            te_e = dyn_cutoffs["latest_daily_date"]
         m_tr = ((dp["d"] <= tr_e_purge) & dp["y5_cs"].notna()).to_numpy()
         m_te = ((dp["d"] >= te_s) & (dp["d"] <= te_e)).to_numpy()
         if m_tr.sum() < 1000 or m_te.sum() == 0:
@@ -423,8 +536,13 @@ def main() -> None:
         )
         cat_5.fit(x_d5_all[m_tr], y5)
         if is_last_fold:
-            lgb_5.booster_.save_model(str(models_dir / "lgb_h5.txt"))
-            cat_5.save_model(str(models_dir / "cat_h5.cbm"))
+            tmp_lgb5 = models_dir / f".lgb_h5.txt.tmp.{os.getpid()}"
+            lgb_5.booster_.save_model(str(tmp_lgb5))
+            os.replace(tmp_lgb5, models_dir / "lgb_h5.txt")
+            tmp_cat5 = models_dir / f".cat_h5.cbm.tmp.{os.getpid()}"
+            cat_5.save_model(str(tmp_cat5))
+            os.replace(tmp_cat5, models_dir / "cat_h5.cbm")
+            daily_live_saved = True
             if args.only_live_fold:
                 print(f"  [Live Daily H5 Fold {fi+1}/18] Saved H5 models to {models_dir}")
                 continue
@@ -445,16 +563,29 @@ def main() -> None:
         oos_d5_chunks.append(out_d)
         print(f"  [Daily H5 Fold {fi+1:2d}/18] {te_s}->{te_e} tr={len(tr_df)} te={len(te_df)} elapsed={time.time()-t0:.1f}s")
 
+    if args.only_live_fold:
+        verify_centurion_live_weights(
+            models_dir,
+            intraday_saved=intraday_live_saved,
+            daily_saved=daily_live_saved,
+        )
+
     live_meta = {
-        "fold_index": len(FOLDS) - 1,
+        "fold_index": len(active_folds) - 1,
         "train_end_intraday": live_tr_e,
         "train_end_daily_purge": live_tr_d5,
+        "latest_intraday_date": dyn_cutoffs["latest_intraday_date"] if dyn_cutoffs else active_folds[-1][3],
+        "latest_daily_date": dyn_cutoffs["latest_daily_date"] if dyn_cutoffs else active_folds[-1][3],
+        "daily_purge_td": dyn_cutoffs["daily_purge_td"] if dyn_cutoffs else 15,
+        "backend": args.backend_label or ("local-cuda" if device.type == "cuda" else str(device)),
         "feats_0940": FEATS_0940,
         "mkt_cols": mkt_cols,
         "feats_h5": f_d5,
-        "trained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "trained_at": datetime.now(timezone.utc).isoformat(),
     }
-    (models_dir / "centurion_live_meta.json").write_text(json.dumps(live_meta, indent=2), encoding="utf-8")
+    tmp_meta = models_dir / f".centurion_live_meta.json.tmp.{os.getpid()}"
+    tmp_meta.write_text(json.dumps(live_meta, indent=2), encoding="utf-8")
+    os.replace(tmp_meta, models_dir / "centurion_live_meta.json")
 
     if args.only_live_fold:
         print("LIVE FOLD EXPORT COMPLETE:", live_meta)
