@@ -38,7 +38,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 import warnings
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -632,6 +632,222 @@ def simulate_stateful_daily_targets_micro(
 
 
 # ---------------------------------------------------------------------------
+# Causal Trade Ledger Extractor (`trades.json`) & `--skip-backtest` Preserver
+# ---------------------------------------------------------------------------
+
+
+def build_trades_from_daily_targets(
+    strategy_key: str,
+    spec: dict[str, Any],
+    cal_dates: list[str],
+    picks_by_date: dict[str, list[dict[str, Any]]],
+    sc_exp_by_date: dict[str, float],
+    def_exp_by_date: dict[str, float],
+    price_lookup: Callable[[str, str], float | None],
+    names_map: dict[str, str],
+    *,
+    min_weight_delta: float = 0.01,
+    is_macro_etf: bool = False,
+) -> dict[str, Any]:
+    """Extract causal next-open trade ledger (`BUY`/`SELL`) from daily target weight transitions.
+
+    Signal on close of `cal_dates[i]` executes at `T+1` open (`cal_dates[i + 1]`).
+    Returns `{"strategy": key, "generated_at": ..., "total": N, "trades": [...]}` sorted newest-first.
+    """
+    buf = int(spec.get("buffer_rank", 18))
+    if strategy_key == "micro_m1_focal_k6_etf":
+        stock_buy_prefix = "Bot400 Focal排雷安全池小市值调入"
+    elif strategy_key == "micro_r1_rule_k6_etf":
+        stock_buy_prefix = "Bot400 低关注度纯规则安全池调入"
+    elif strategy_key == "star_c3_k6_catalyst_etf":
+        stock_buy_prefix = "科创C3 PIT催化模型调入"
+    else:
+        stock_buy_prefix = "策略信号调入"
+
+    trades: list[dict[str, Any]] = []
+    prev_weights: dict[str, float] = {}
+    prev_meta: dict[str, dict[str, Any]] = {}
+    prev_sc_exp = 0.0
+    prev_def_exp = 0.0
+
+    for i in range(len(cal_dates) - 1):
+        sig_dt = cal_dates[i]
+        exec_dt = cal_dates[i + 1]
+        rows_raw = picks_by_date.get(sig_dt, [])
+
+        curr_weights: dict[str, float] = {}
+        curr_info: dict[str, dict[str, Any]] = {}
+        active_order: list[str] = []
+        for r in rows_raw:
+            qc = to_qlib_code(r["code"])
+            w = round(float(r.get("target_weight", 0.0)), 6)
+            curr_info[qc] = {
+                "asset_type": str(r.get("asset_type") or "stock"),
+                "sleeve": str(r.get("sleeve") or ""),
+                "rank": int(r["rank"]) if r.get("rank") is not None else None,
+                "close": float(r["close"]) if r.get("close") is not None else None,
+            }
+            if w > 1e-6:
+                curr_weights[qc] = w
+                active_order.append(qc)
+
+        if active_order:
+            tot_w = round(sum(curr_weights.values()), 6)
+            if tot_w > 1.0:
+                last_c = active_order[-1]
+                curr_weights[last_c] = round(max(0.0, curr_weights[last_c] - round(tot_w - 1.0, 6)), 6)
+                if curr_weights[last_c] <= 1e-6:
+                    curr_weights.pop(last_c, None)
+
+        sc_e = min(1.0, round(float(sc_exp_by_date.get(sig_dt, 0.0)), 6))
+        df_e = min(1.0, round(float(def_exp_by_date.get(sig_dt, 0.0)), 6))
+        reg_code, _ = classify_regime_code(sc_e, df_e, is_macro_etf=is_macro_etf)
+
+        all_codes = sorted(set(prev_weights.keys()) | set(curr_weights.keys()))
+        for code in all_codes:
+            pw = prev_weights.get(code, 0.0)
+            cw = curr_weights.get(code, 0.0)
+            delta = cw - pw
+            if abs(delta) <= min_weight_delta:
+                continue
+
+            action = "BUY" if delta > 0 else "SELL"
+            info_c = curr_info.get(code)
+            info_p = prev_meta.get(code)
+            meta_ref = info_c or info_p or {}
+            is_etf = str(meta_ref.get("asset_type") or "") == "etf"
+            rk = info_c.get("rank") if info_c is not None else None
+
+            raw_px = price_lookup(exec_dt, code)
+            if raw_px is None or not math.isfinite(raw_px) or raw_px <= 0.0:
+                fallback_px = (info_c or {}).get("close") or (info_p or {}).get("close")
+                raw_px = float(fallback_px) if fallback_px is not None and math.isfinite(float(fallback_px)) and float(fallback_px) > 0.0 else None
+            px_out = round(float(raw_px), 3 if is_etf else 2) if raw_px is not None else None
+
+            if is_macro_etf:
+                if action == "BUY":
+                    reason = f"CoreMacro5 三因子动量调入 (Rank #{rk})" if (pw <= 1e-6 and rk) else (
+                        "CoreMacro5 三因子动量调入" if pw <= 1e-6 else f"CoreMacro5 动量加仓 (Rank #{rk})" if rk else "CoreMacro5 动量加仓"
+                    )
+                else:
+                    if df_e <= 1e-6:
+                        reason = "绝对动量转弱空仓避险"
+                    elif cw <= 1e-6 and df_e < prev_def_exp - 0.05:
+                        reason = "绝对动量过滤调出降仓"
+                    elif cw <= 1e-6:
+                        reason = f"CoreMacro5 动量轮换调出 (Rank #{rk})" if rk else "CoreMacro5 动量轮换调出"
+                    else:
+                        reason = "CoreMacro5 再平衡减仓"
+            elif is_etf:
+                if action == "BUY":
+                    if sc_e <= 1e-6 and prev_sc_exp > 1e-6:
+                        reason = "急刹触发切换防守ETF"
+                    elif pw <= 1e-6:
+                        reason = "防守ETF调入"
+                    else:
+                        reason = "防守ETF袖口加仓"
+                else:
+                    if df_e <= 1e-6 and sc_e > prev_sc_exp:
+                        reason = "股票多头恢复清仓防守ETF"
+                    elif cw <= 1e-6:
+                        reason = "防守ETF轮换调出"
+                    else:
+                        reason = "防守ETF再平衡减仓"
+            else:
+                if action == "BUY":
+                    if pw <= 1e-6:
+                        reason = f"{stock_buy_prefix} (Rank #{rk})" if rk else stock_buy_prefix
+                    elif sc_e > prev_sc_exp + 0.05:
+                        reason = "多头仓位恢复加仓"
+                    else:
+                        reason = "周度再平衡加仓"
+                else:
+                    if sc_e <= 1e-6 and prev_sc_exp > 1e-6:
+                        reason = "急刹触发切换防守ETF" if df_e > 1e-6 else "急刹触发空仓避险"
+                    elif cw <= 1e-6:
+                        if rk is not None and rk > buf:
+                            reason = f"跌出缓冲池调出 (Rank #{rk} > {buf})"
+                        else:
+                            reason = f"跌出缓冲池调出 (Buffer {buf})"
+                    elif sc_e < prev_sc_exp - 0.05:
+                        reason = "仓位控险减仓"
+                    else:
+                        reason = "周度再平衡止盈减仓"
+
+            trades.append(
+                {
+                    "date": exec_dt,
+                    "code": code,
+                    "name": names_map.get(code, code),
+                    "action": action,
+                    "price": px_out,
+                    "weight_pct": round(cw * 100.0, 2),
+                    "weight_change_pct": round(delta * 100.0, 2),
+                    "regime": reg_code,
+                    "reason": reason,
+                }
+            )
+
+        prev_weights = curr_weights
+        prev_meta = {c: curr_info[c] for c in curr_weights if c in curr_info}
+        prev_sc_exp = sc_e
+        prev_def_exp = df_e
+
+    trades.sort(
+        key=lambda x: (
+            -int(str(x["date"]).replace("-", "")[:8] or "0"),
+            0 if x["action"] == "SELL" else 1,
+            -abs(float(x["weight_change_pct"])),
+            str(x["code"]),
+        )
+    )
+    return {
+        "strategy": strategy_key,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(trades),
+        "trades": trades,
+    }
+
+
+def _resolve_trades_payload_for_write(
+    out_dir: Path,
+    fresh_payload: dict[str, Any],
+    *,
+    skip_backtest: bool,
+) -> dict[str, Any] | None:
+    """Write full ledger normally; on `--skip-backtest`, preserve existing `trades.json` and only prepend strictly newer dates."""
+    trades_path = out_dir / "trades.json"
+    if not skip_backtest or not trades_path.is_file():
+        return fresh_payload
+    try:
+        existing = json.loads(trades_path.read_text(encoding="utf-8"))
+        old_trades = existing.get("trades") if isinstance(existing, dict) and isinstance(existing.get("trades"), list) else None
+    except (OSError, json.JSONDecodeError):
+        return fresh_payload
+    if old_trades is None:
+        return fresh_payload
+    max_old_dt = max((str(it.get("date") or "") for it in old_trades if isinstance(it, dict)), default="")
+    newer = [it for it in fresh_payload.get("trades", []) if str(it.get("date") or "") > max_old_dt]
+    if not newer:
+        return None
+    merged = newer + old_trades
+    merged.sort(
+        key=lambda x: (
+            -int(str(x.get("date") or "0").replace("-", "")[:8] or "0"),
+            0 if str(x.get("action") or "").upper() == "SELL" else 1,
+            -abs(float(x.get("weight_change_pct") or 0.0)),
+            str(x.get("code") or ""),
+        )
+    )
+    return {
+        "strategy": fresh_payload["strategy"],
+        "generated_at": fresh_payload["generated_at"],
+        "total": len(merged),
+        "trades": merged,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Per-Strategy Export Builders
 # ---------------------------------------------------------------------------
 
@@ -648,6 +864,9 @@ def _write_strategy_outputs(
     *,
     model_meta: dict[str, Any] | None = None,
     backtest_payload: dict[str, Any] | None = None,
+    trades_payload: dict[str, Any] | None = None,
+    pool_count_by_date: dict[str, int] | None = None,
+    eligible_count_by_date: dict[str, int] | None = None,
     is_macro_etf: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -713,9 +932,15 @@ def _write_strategy_outputs(
             for r in rows_sorted
             if float(r["target_weight"]) > 1e-6
         ]
+        p_cnt = int(pool_count_by_date[dt_str]) if (pool_count_by_date and dt_str in pool_count_by_date) else len(rows_sorted)
+        e_cnt = int(eligible_count_by_date[dt_str]) if (eligible_count_by_date and dt_str in eligible_count_by_date) else len(rows_sorted)
+        if p_cnt < e_cnt:
+            p_cnt = e_cnt
         meta_day = {
             "strategy_key": strategy_key,
             "date": dt_str,
+            "pool_count": p_cnt,
+            "eligible_count": e_cnt,
             "regime": {
                 "code": reg_code,
                 "regime": reg_code,
@@ -734,6 +959,19 @@ def _write_strategy_outputs(
         }
         hub_io.save_json_atomic(out_dir / f"picks_{dt_str}.meta.json", meta_day)
 
+    if trades_payload is not None:
+        hub_io.save_json_atomic(out_dir / "trades.json", trades_payload)
+    trade_count_val = 0
+    if trades_payload is not None:
+        trade_count_val = int(trades_payload.get("total", len(trades_payload.get("trades") or [])))
+    elif (out_dir / "trades.json").is_file():
+        try:
+            _ex_t = json.loads((out_dir / "trades.json").read_text(encoding="utf-8"))
+            if isinstance(_ex_t, dict):
+                trade_count_val = int(_ex_t.get("total", len(_ex_t.get("trades") or [])))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            trade_count_val = 0
+
     avail_files = sorted(
         [p.name[6:-4] for p in out_dir.glob("picks_????-??-??.csv")],
         reverse=True,
@@ -746,12 +984,16 @@ def _write_strategy_outputs(
         "spec": spec,
         "latest_date": latest_dt,
         "available_dates": avail_files,
+        "pool_count": int(latest_meta_day.get("pool_count", latest_meta_day["n_target_holdings"])),
+        "eligible_count": int(latest_meta_day.get("eligible_count", latest_meta_day["n_target_holdings"])),
         "regime": latest_meta_day["regime"],
         "n_target_holdings": latest_meta_day["n_target_holdings"],
         "sum_target_weight": latest_meta_day["sum_target_weight"],
         "target_holdings": latest_meta_day["target_holdings"],
+        "trade_count": trade_count_val,
         "model_meta": model_meta or {},
         "picks_csv_path": str(out_dir / f"picks_{latest_dt}.csv"),
+        "trades_path": str(out_dir / "trades.json"),
         "backtest_summary_path": str(out_dir / "backtest_summary.json"),
     }
     hub_io.save_json_atomic(out_dir / "latest.json", latest_payload)
@@ -845,16 +1087,27 @@ def export_micro_m1_or_r1(
         model_meta = {"mode": "zero_ml_pure_rule", "pit_source": "hub_v2.fg_pit_fundamental"}
 
     assert store.etfs is not None
+    pool_mask_base = pools_20m["bot400"] if strategy_key == "micro_m1_focal_k6_etf" else pools_10m["bot400"]
     picks_by_date = simulate_stateful_daily_targets_micro(
         store.cal, store.codes, sc_np, el_np, hm_np, store.raw_close, exp_s,
         store.etfs.codes, etf_w_np, store.etfs.raw_close,
         mode=pspec.mode, top_k=6, hold_buffer=18, n_drop=1, rebal_freq=5, start_date="2020-01-02",
     )
+    cal_dates_all = sorted(picks_by_date.keys())
+    dt_to_row = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(store.cal)}
     sc_exp_map: dict[str, float] = {}
     def_exp_map: dict[str, float] = {}
-    for dt_s, rlist in picks_by_date.items():
+    pool_count_map: dict[str, int] = {}
+    eligible_count_map: dict[str, int] = {}
+    for dt_s in cal_dates_all:
+        rlist = picks_by_date[dt_s]
         sc_exp_map[dt_s] = round(sum(float(x["target_weight"]) for x in rlist if x["asset_type"] == "stock"), 6)
         def_exp_map[dt_s] = round(sum(float(x["target_weight"]) for x in rlist if x["asset_type"] == "etf"), 6)
+        ri = dt_to_row[dt_s]
+        p_c = int(pool_mask_base[ri].sum())
+        e_c = int(el_np[ri].sum())
+        pool_count_map[dt_s] = max(p_c, e_c)
+        eligible_count_map[dt_s] = e_c
 
     if target_date is not None:
         export_dates = [target_date] if target_date in picks_by_date else [store.cal[-1].strftime("%Y-%m-%d")]
@@ -863,6 +1116,29 @@ def export_micro_m1_or_r1(
         export_dates = all_dts[-max(1, history_days) :]
 
     out_dir = out_root / strategy_key
+    sc_col_map = {to_qlib_code(c): j for j, c in enumerate(store.codes)}
+    etf_col_map = {to_qlib_code(c): j for j, c in enumerate(store.etfs.codes)}
+
+    def _micro_open_px(exec_dt: str, code: str) -> float | None:
+        ri = dt_to_row.get(exec_dt)
+        if ri is None:
+            return None
+        cj = sc_col_map.get(code)
+        if cj is not None:
+            v = float(store.raw_open[ri, cj])
+            return v if math.isfinite(v) and v > 0.0 else None
+        ej = etf_col_map.get(code)
+        if ej is not None:
+            v = float(store.etfs.raw_open[ri, ej])
+            return v if math.isfinite(v) and v > 0.0 else None
+        return None
+
+    fresh_trades = build_trades_from_daily_targets(
+        strategy_key, spec, cal_dates_all, picks_by_date, sc_exp_map, def_exp_map,
+        _micro_open_px, names, min_weight_delta=0.01, is_macro_etf=False,
+    )
+    trades_to_write = _resolve_trades_payload_for_write(out_dir, fresh_trades, skip_backtest=skip_backtest)
+
     bt_payload: dict[str, Any] | None = None
     if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
         ord_pre = precompute_daily_orders(sc_np, el_np)
@@ -893,6 +1169,7 @@ def export_micro_m1_or_r1(
             m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
             m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
             ser = _build_daily_series_payload(bt_1x["nav"], bt_1x["sc_exposure"], bt_1x["def_exposure"], csi_s, mew_s, w_s, eff_end)
+            w_trade_cnt = sum(1 for tr in fresh_trades["trades"] if w_s <= tr["date"] <= eff_end)
             windows_out[w_key] = {
                 "label": w_lbl,
                 "start_date": w_s,
@@ -909,6 +1186,7 @@ def export_micro_m1_or_r1(
                             "2x": m2,
                         },
                         "stats": bt_1x["stats"],
+                        "trade_count": w_trade_cnt,
                         "series": ser,
                     }
                 },
@@ -923,7 +1201,8 @@ def export_micro_m1_or_r1(
 
     return _write_strategy_outputs(
         strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
-        model_meta=model_meta, backtest_payload=bt_payload, is_macro_etf=False,
+        model_meta=model_meta, backtest_payload=bt_payload, trades_payload=trades_to_write,
+        pool_count_by_date=pool_count_map, eligible_count_by_date=eligible_count_map, is_macro_etf=False,
     )
 
 
@@ -987,6 +1266,8 @@ def export_macro_core5_t0_etf(
     picks_by_date: dict[str, list[dict[str, Any]]] = {}
     sc_exp_map: dict[str, float] = {}
     def_exp_map: dict[str, float] = {}
+    pool_count_map: dict[str, int] = {}
+    eligible_count_map: dict[str, int] = {}
 
     sim_dates = [d for d in eq_cal if d >= pd.Timestamp("2020-01-02")]
     for ts in sim_dates:
@@ -1030,6 +1311,8 @@ def export_macro_core5_t0_etf(
         picks_by_date[dt_str] = rows_t
         sc_exp_map[dt_str] = 0.0
         def_exp_map[dt_str] = round(min(1.0, tot_def), 6)
+        pool_count_map[dt_str] = len(pool_qmt)
+        eligible_count_map[dt_str] = len(elig)
 
     if target_date is not None:
         export_dates = [target_date] if target_date in picks_by_date else [sim_dates[-1].strftime("%Y-%m-%d")]
@@ -1037,6 +1320,26 @@ def export_macro_core5_t0_etf(
         export_dates = [d.strftime("%Y-%m-%d") for d in sim_dates[-max(1, history_days) :]]
 
     out_dir = out_root / strategy_key
+    macro_dates_all = sorted(picks_by_date.keys())
+    open_df_m = panel_dict["raw_open"]
+    m_open_np = open_df_m.to_numpy(dtype=np.float64)
+    m_dt_row = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(open_df_m.index)}
+    m_code_col = {to_qlib_code(c): j for j, c in enumerate(open_df_m.columns)}
+
+    def _macro_open_px(exec_dt: str, code: str) -> float | None:
+        ri = m_dt_row.get(exec_dt)
+        cj = m_code_col.get(code)
+        if ri is None or cj is None:
+            return None
+        v = float(m_open_np[ri, cj])
+        return v if math.isfinite(v) and v > 0.0 else None
+
+    fresh_trades = build_trades_from_daily_targets(
+        strategy_key, spec, macro_dates_all, picks_by_date, sc_exp_map, def_exp_map,
+        _macro_open_px, names, min_weight_delta=0.01, is_macro_etf=True,
+    )
+    trades_to_write = _resolve_trades_payload_for_write(out_dir, fresh_trades, skip_backtest=skip_backtest)
+
     bt_payload: dict[str, Any] | None = None
     if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
         bt_1x = run_etf_lot_backtest(
@@ -1059,6 +1362,7 @@ def export_macro_core5_t0_etf(
             m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
             m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
             ser = _build_daily_series_payload(bt_1x["nav"], zero_sc, bt_1x["exposure"], csi_s, ew_macro, w_s, eff_end, is_macro_etf=True)
+            w_trade_cnt = sum(1 for tr in fresh_trades["trades"] if w_s <= tr["date"] <= eff_end)
             windows_out[w_key] = {
                 "label": w_lbl,
                 "start_date": w_s,
@@ -1075,6 +1379,7 @@ def export_macro_core5_t0_etf(
                             "2x": m2,
                         },
                         "stats": bt_1x["stats"],
+                        "trade_count": w_trade_cnt,
                         "series": ser,
                     }
                 },
@@ -1089,7 +1394,9 @@ def export_macro_core5_t0_etf(
 
     return _write_strategy_outputs(
         strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
-        model_meta={"mode": "zero_ml_three_factor_macro", "pool": pool_qlib}, backtest_payload=bt_payload, is_macro_etf=True,
+        model_meta={"mode": "zero_ml_three_factor_macro", "pool": pool_qlib},
+        backtest_payload=bt_payload, trades_payload=trades_to_write,
+        pool_count_by_date=pool_count_map, eligible_count_by_date=eligible_count_map, is_macro_etf=True,
     )
 
 
@@ -1307,6 +1614,8 @@ def export_star_c3_k6_catalyst_etf(
     picks_by_date: dict[str, list[dict[str, Any]]] = {}
     sc_exp_map: dict[str, float] = {}
     def_exp_map: dict[str, float] = {}
+    pool_count_map: dict[str, int] = {}
+    eligible_count_map: dict[str, int] = {}
 
     ind_df = c_store.industry_map
     rc_df = c_store.raw_close
@@ -1410,6 +1719,10 @@ def export_star_c3_k6_catalyst_etf(
         picks_by_date[dt_str] = rows_t
         sc_exp_map[dt_str] = round(sum(float(x["target_weight"]) for x in rows_t if x["asset_type"] == "stock"), 6)
         def_exp_map[dt_str] = round(actual_def, 6)
+        p_c = int(star_liq30.iloc[t].sum())
+        e_c = int(buy_elig.iloc[t].sum())
+        pool_count_map[dt_str] = max(p_c, e_c)
+        eligible_count_map[dt_str] = e_c
 
     all_star_dts = sorted(picks_by_date.keys())
     if target_date is not None:
@@ -1418,6 +1731,34 @@ def export_star_c3_k6_catalyst_etf(
         export_dates = all_star_dts[-max(1, history_days) :]
 
     out_dir = out_root / strategy_key
+    c_open_np = c_store.raw_open.to_numpy(dtype=np.float64)
+    c_dt_row = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(c_store.cal)}
+    c_code_col = {to_qlib_code(c): j for j, c in enumerate(c_store.raw_open.columns)}
+    c_etf_open_map: dict[str, np.ndarray] = {}
+    for ec_k, edf_v in c_store.etfs.items():
+        if "raw_open" in edf_v.columns:
+            c_etf_open_map[to_qlib_code(ec_k)] = edf_v["raw_open"].to_numpy(dtype=np.float64)
+
+    def _star_open_px(exec_dt: str, code: str) -> float | None:
+        ri = c_dt_row.get(exec_dt)
+        if ri is None:
+            return None
+        cj = c_code_col.get(code)
+        if cj is not None:
+            v = float(c_open_np[ri, cj])
+            return v if math.isfinite(v) and v > 0.0 else None
+        earr = c_etf_open_map.get(code)
+        if earr is not None and ri < len(earr):
+            v = float(earr[ri])
+            return v if math.isfinite(v) and v > 0.0 else None
+        return None
+
+    fresh_trades = build_trades_from_daily_targets(
+        strategy_key, spec, all_star_dts, picks_by_date, sc_exp_map, def_exp_map,
+        _star_open_px, names, min_weight_delta=0.01, is_macro_etf=False,
+    )
+    trades_to_write = _resolve_trades_payload_for_write(out_dir, fresh_trades, skip_backtest=skip_backtest)
+
     bt_payload: dict[str, Any] | None = None
     if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
         pcfg = CatPortfolioConfig(top_k=6, n_drop=2, hold_thresh=5, rebal_freq=5, max_per_ind=2, hold_buffer=15, ew_harvest_band=0.25)
@@ -1458,7 +1799,7 @@ def export_star_c3_k6_catalyst_etf(
                         "1x": m1,
                         "2x": m2,
                     },
-                    "trade_count": int(bt_1x.get("stats", {}).get("buy_trades", 0) + bt_1x.get("stats", {}).get("sell_trades", 0)),
+                    "trade_count": int(fresh_trades["total"]),
                     "series": ser,
                 }
             },
@@ -1481,7 +1822,8 @@ def export_star_c3_k6_catalyst_etf(
         s_meta = json.loads((DEFAULT_STAR_MODELS_DIR / "model_meta.json").read_text(encoding="utf-8"))
     return _write_strategy_outputs(
         strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
-        model_meta=s_meta, backtest_payload=bt_payload, is_macro_etf=False,
+        model_meta=s_meta, backtest_payload=bt_payload, trades_payload=trades_to_write,
+        pool_count_by_date=pool_count_map, eligible_count_by_date=eligible_count_map, is_macro_etf=False,
     )
 
 
@@ -1544,12 +1886,16 @@ def export_strategy_signals(
             raise ValueError(k)
         results[k] = {
             "latest_date": res["latest_date"],
+            "pool_count": res.get("pool_count"),
+            "eligible_count": res.get("eligible_count"),
             "regime": res["regime"]["code"],
             "stock_exposure": res["regime"]["stock_exposure"],
             "def_exposure": res["regime"]["def_exposure"],
             "n_target_holdings": res["n_target_holdings"],
             "sum_target_weight": res["sum_target_weight"],
+            "trade_count": res.get("trade_count", 0),
             "picks_csv_path": res["picks_csv_path"],
+            "trades_path": res.get("trades_path"),
             "backtest_summary_path": res["backtest_summary_path"],
             "elapsed_sec": round(time.time() - tk0, 2),
         }
