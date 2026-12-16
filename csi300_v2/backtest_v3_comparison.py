@@ -257,8 +257,11 @@ def main() -> None:
     all_sigs = {**v1_sigs, **v2_sigs, **v3_sigs}
     sig_mats = {k: signal_series_to_matrix(s, market) for k, s in all_sigs.items()}
 
-    base_close = ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", deal_price="close", slippage_bps=0.0, risk_degree=0.98)
-    base_open = ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", deal_price="open", slippage_bps=0.0, risk_degree=0.98)
+    eff_end = market.dates[-1].strftime("%Y-%m-%d")
+    win_20_key = f"2020-{eff_end[:4]}"
+    win_23_key = f"2023-{eff_end[:4]}"
+    base_close = ExecutionConfig(start_date="2020-01-02", end_date=eff_end, deal_price="close", slippage_bps=0.0, risk_degree=0.98)
+    base_open = ExecutionConfig(start_date="2020-01-02", end_date=eff_end, deal_price="open", slippage_bps=0.0, risk_degree=0.98)
 
     results: dict[str, dict[str, Any]] = {}
 
@@ -276,7 +279,7 @@ def main() -> None:
             "windows": res.metrics_by_window,
         }
         results[key] = entry
-        m20, m23, m25 = res.metrics_by_window["2020-2026"], res.metrics_by_window["2023-2026"], res.metrics_by_window["2025"]
+        m20, m23, m25 = res.metrics_by_window[win_20_key], res.metrics_by_window[win_23_key], res.metrics_by_window["2025"]
         print(
             f"  [{cat:<10s}] {key:<40s} | 20-26:{m20['tot_ret']*100:+6.1f}% ir={m20['ir']:.2f} | "
             f"23-26:{m23['tot_ret']*100:+6.1f}% ex={m23['ann_excess']*100:+5.1f}% sh={m23['sharpe']:.2f} ir={m23['ir']:.2f} "
@@ -292,7 +295,7 @@ def main() -> None:
     _run("baseline", "v1_r50_t50_h1", "Baseline v1 Rank50 (Top50/Drop5/h1)", "v1_rank50", TopKConfig(topk=50, n_drop=5, hold_thresh=1, rebalance_period=1), base_close)
     _run("baseline", "v1_r50_t50_h1_open", "Baseline v1 Rank50 (Top50/Drop5/h1, NextOpen)", "v1_rank50", TopKConfig(topk=50, n_drop=5, hold_thresh=1, rebalance_period=1), base_open)
     _run("baseline", "v2_hyb_cvxpy", "V2 Track A Hybrid50/50 · CVXPY(±5%, λ=1.0)", "v2_hybrid_50_50", CVXPYConfig(max_weight=0.05, ind_active_cap=0.05, lam=1.0, gamma=6.0), base_close)
-    _run("baseline", "v2_pure_step_cy2", "V2 Track B Pure V2 CVXPY + step(2% cash)", "v2_eq_rank", CVXPYConfig(max_weight=0.05, ind_active_cap=0.05, lam=1.0, gamma=6.0), ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", cash_yield_annual=0.02), "trend_breadth_step")
+    _run("baseline", "v2_pure_step_cy2", "V2 Track B Pure V2 CVXPY + step(2% cash)", "v2_eq_rank", CVXPYConfig(max_weight=0.05, ind_active_cap=0.05, lam=1.0, gamma=6.0), ExecutionConfig(start_date="2020-01-02", end_date=eff_end, cash_yield_annual=0.02), "trend_breadth_step")
 
     # 2) All V3 signals on fast TopK constructors (Cascade Top20/h5, Top50/h1, Weekly Top20) — Close & NextOpen
     print("\n[2/4] Evaluating V3 Signals on Cascade Top20/h5, Top50/h1 & Weekly Top20 (Close & NextOpen)...", flush=True)
@@ -320,8 +323,8 @@ def main() -> None:
     # 3) Lightweight CVXPY (IS-frozen λ*=1.0, ±5%) + Track B trend_breadth_step on key V3 champions
     print("\n[3/4] Running CVXPY (±5%, IS-frozen λ*=1.0) & Track B trend_breadth_step on V3 champions...", flush=True)
     cvx_cfg = CVXPYConfig(max_weight=0.05, ind_active_cap=0.05, lam=1.0, gamma=6.0)
-    ec_cy0 = ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", cash_yield_annual=0.0)
-    ec_cy2 = ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", cash_yield_annual=0.02)
+    ec_cy0 = ExecutionConfig(start_date="2020-01-02", end_date=eff_end, cash_yield_annual=0.0)
+    ec_cy2 = ExecutionConfig(start_date="2020-01-02", end_date=eff_end, cash_yield_annual=0.02)
 
     for skey in dict.fromkeys([best_v3_pure, "v3_gbdt_close", "v3_gbdt_plus_deep_v2", "v3_v1_zscore_50_50"]):
         _run("v3_cvxpy", f"{skey}_cvxpy", f"Track A · {skey} · CVXPY(±5%, λ=1.0)", skey, cvx_cfg, base_close)
@@ -329,7 +332,7 @@ def main() -> None:
         _run("v3_trackB", f"{skey}_cvxpy_step_cy2", f"Track B · {skey} CVXPY + step(2% cash)", skey, cvx_cfg, ec_cy2, "trend_breadth_step")
 
     # Fast Track B Cascade Top20/h5 + trend_breadth_step (2% cash) & NextOpen V3+V1 CVXPY/TrackB
-    ec_cy2_open = ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", deal_price="open", cash_yield_annual=0.02)
+    ec_cy2_open = ExecutionConfig(start_date="2020-01-02", end_date=eff_end, deal_price="open", cash_yield_annual=0.02)
     for skey in dict.fromkeys([best_v3_pure, "v3_v1_zscore_50_50"]):
         _run("v3_trackB", f"{skey}_t20_h5_step_cy2", f"Track B · {skey} Cascade Top20/h5 + step(2%)", skey, t20_h5, ec_cy2, "trend_breadth_step")
     _run("v3_cvxpy", "v3_v1_open_50_50_cvxpy_open", "Track A · v3_v1_open_50_50 · CVXPY(±5%, λ=1.0, NextOpen)", "v3_v1_open_50_50", cvx_cfg, base_open)
@@ -376,10 +379,10 @@ def main() -> None:
             s for s in stress_scenarios if s[0] in ("close_0bp", "close_5bp", "close_10bp_2x", "open_5bp", "lot_50w_open_5bp", "lot_100w_open_5bp")
         ]
         for sname, skw in scens:
-            ec = ExecutionConfig(start_date="2020-01-02", end_date="2026-11-26", cash_yield_annual=cy, **skw)
+            ec = ExecutionConfig(start_date="2020-01-02", end_date=eff_end, cash_yield_annual=cy, **skw)
             res = run_simulation(f"{clabel} [{sname}]", market, sig_mats[skey], ctor, ec, regime_exposure=reg_arr)
             stress_out[cid]["scenarios"][sname] = {"exec": asdict(ec), "windows": res.metrics_by_window}
-            m23 = res.metrics_by_window["2023-2026"]
+            m23 = res.metrics_by_window[win_23_key]
             print(
                 f"  [stress    ] {cid:<24s} | {sname:<17s} | 23-26: ret={m23['tot_ret']*100:+6.1f}% ex={m23['ann_excess']*100:+5.1f}% "
                 f"sh={m23['sharpe']:.2f} ir={m23['ir']:.2f} mdd={m23['mdd']*100:+5.1f}% cal={m23['calmar']:.2f} to={m23['turnover_daily_2way']*100:4.1f}%",

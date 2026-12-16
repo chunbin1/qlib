@@ -1161,10 +1161,11 @@ def export_micro_m1_or_r1(
         csi_s = store.benchmarks["SH000300"] if "SH000300" in store.benchmarks.columns else pd.Series(1.0, index=store.cal)
         mew_s = regime_df["micro_ew"]
 
+        end_yr = eff_end[:4]
         windows_out: dict[str, Any] = {}
         for w_key, w_lbl, w_s in [
-            ("2020-2026", f"2020–{eff_end[:4]}（7年完整周期·整手精确回测）", "2020-01-02"),
-            ("2023-2026", f"2023–{eff_end[:4]}（纯样本外OOS·整手精确回测）", "2023-01-03"),
+            (f"2020-{end_yr}", f"2020–{end_yr}（7年完整周期·整手精确回测）", "2020-01-02"),
+            (f"2023-{end_yr}", f"2023–{end_yr}（纯样本外OOS·整手精确回测）", "2023-01-03"),
         ]:
             m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
             m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
@@ -1354,10 +1355,11 @@ def export_macro_core5_t0_etf(
         ew_macro = (1.0 + panel_dict["adj_close"][pool_qmt].pct_change().mean(axis=1).fillna(0.0)).cumprod()
         zero_sc = pd.Series(0.0, index=bt_1x["nav"].index)
 
+        end_yr = eff_end[:4]
         windows_out: dict[str, Any] = {}
         for w_key, w_lbl, w_s in [
-            ("2020-2026", f"2020–{eff_end[:4]}（7年完整周期·T+0跨资产ETF整手回测）", "2020-01-02"),
-            ("2023-2026", f"2023–{eff_end[:4]}（纯样本外OOS·T+0跨资产ETF整手回测）", "2023-01-03"),
+            (f"2020-{end_yr}", f"2020–{end_yr}（7年完整周期·T+0跨资产ETF整手回测）", "2020-01-02"),
+            (f"2023-{end_yr}", f"2023–{end_yr}（纯样本外OOS·T+0跨资产ETF整手回测）", "2023-01-03"),
         ]:
             m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
             m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
@@ -1782,8 +1784,11 @@ def export_star_c3_k6_catalyst_etf(
         m2, _ = _format_dual_metrics(d2["nav"], d2["turnover"], d2["exposure"], "2023-01-03", eff_end)
         ser = _build_daily_series_payload(d1["nav"], d1["stock_exposure"], d1["def_exposure"], csi_s, star_ew_nav, "2023-01-03", eff_end)
 
+        end_yr = eff_end[:4]
+        w_key_2023 = f"2023-{end_yr}"
+        w_key_2020 = f"2020-{end_yr}"
         win_obj = {
-            "label": f"2023–{eff_end[:4]}（8折严格无泄露OOS+实盘延伸·200+1股整手回测）",
+            "label": f"2023–{end_yr}（8折严格无泄露OOS+实盘延伸·200+1股整手回测）",
             "start_date": "2023-01-03",
             "end_date": eff_end,
             "strategies": {
@@ -1794,8 +1799,8 @@ def export_star_c3_k6_catalyst_etf(
                     "slippage_stress": {
                         "rt_30bps": m1,
                         "rt_60bps": m2,
-                        "30bps": {"2023-2026": m1, "2020-2026": m1},
-                        "60bps": {"2023-2026": m2, "2020-2026": m2},
+                        "30bps": {w_key_2023: m1, w_key_2020: m1},
+                        "60bps": {w_key_2023: m2, w_key_2020: m2},
                         "1x": m1,
                         "2x": m2,
                     },
@@ -1812,8 +1817,8 @@ def export_star_c3_k6_catalyst_etf(
             "default_strategy": strategy_key,
             "fee_model": "买万1.1(最低5元) / 股票卖万6.1 / ETF免印花税 / 股票30bps·ETF10bps双边滑点 / 科创板200+1股整手",
             "windows": {
-                "2023-2026": win_obj,
-                "2020-2026": win_obj,
+                w_key_2023: win_obj,
+                w_key_2020: win_obj,
             },
         }
 

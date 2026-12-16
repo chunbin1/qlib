@@ -51,18 +51,28 @@ V1_ROLLING_DIR = Path(os.environ.get("QLIB_V1_ROLLING_DIR", str(Path.home() / ".
 V2_CACHE_DIR = Path(os.environ.get("QLIB_V2_CACHE_DIR", str(Path.home() / ".qlib" / "csi300_v2_cache"))).expanduser()
 OUTPUT_DIR = REPO_ROOT / "outputs" / "csi300_v2"
 
-EVAL_WINDOWS: list[tuple[str, str, str]] = [
-    ("2020-2026", "2020-01-02", "2026-11-26"),
-    ("2020-2022", "2020-01-02", "2022-12-30"),
-    ("2023-2026", "2023-01-03", "2026-11-26"),
-    ("2020", "2020-01-02", "2020-12-31"),
-    ("2021", "2021-01-01", "2021-12-31"),
-    ("2022", "2022-01-01", "2022-12-31"),
-    ("2023", "2023-01-01", "2023-12-31"),
-    ("2024", "2024-01-01", "2024-12-31"),
-    ("2025", "2025-01-01", "2025-12-31"),
-    ("2026", "2026-01-01", "2026-11-26"),
-]
+def resolve_latest_calendar_date(qlib_dir: Path = QLIB_DATA_DIR) -> str:
+    cal_path = qlib_dir / "calendars" / "day.txt"
+    if cal_path.is_file():
+        lines = [d.strip() for d in cal_path.read_text(encoding="utf-8").splitlines() if d.strip()]
+        if lines:
+            return lines[-1]
+    raise RuntimeError(f"Qlib calendar not found or empty: {cal_path}")
+
+
+def build_eval_windows(end_date: str | None = None) -> list[tuple[str, str, str]]:
+    eff_end = end_date or resolve_latest_calendar_date()
+    end_year = int(eff_end[:4])
+    windows: list[tuple[str, str, str]] = [
+        (f"2020-{end_year}", "2020-01-02", eff_end),
+        ("2020-2022", "2020-01-02", "2022-12-30"),
+        (f"2023-{end_year}", "2023-01-03", eff_end),
+    ]
+    for yr in range(2020, end_year + 1):
+        s_dt = "2020-01-02" if yr == 2020 else f"{yr}-01-01"
+        e_dt = eff_end if yr == end_year else f"{yr}-12-31"
+        windows.append((str(yr), s_dt, e_dt))
+    return windows
 
 IS_END_DATE = "2022-12-30"
 OOS_START_DATE = "2023-01-03"
@@ -91,7 +101,7 @@ NON_MODEL_COLS = {
 @dataclass(frozen=True)
 class ExecutionConfig:
     start_date: str = "2020-01-02"
-    end_date: str = "2026-11-26"
+    end_date: str | None = None
     initial_cash: float = 100_000_000.0
     deal_price: Literal["close", "open"] = "close"
     open_cost: float = 0.00011
@@ -231,7 +241,7 @@ def _board_limit_threshold(code: str, dt: pd.Timestamp) -> float:
 
 def load_market_data(
     start_date: str = "2019-06-01",
-    end_date: str = "2026-11-26",
+    end_date: str | None = None,
     v2_dataset_path: Path | None = None,
     bench_regime_path: Path | None = None,
 ) -> MarketData:
@@ -815,7 +825,7 @@ def run_simulation(
     dates = market.dates
     T, N = market.close_px.shape
     start_ts = pd.Timestamp(exec_cfg.start_date)
-    end_ts = pd.Timestamp(exec_cfg.end_date)
+    end_ts = pd.Timestamp(exec_cfg.end_date) if exec_cfg.end_date else dates[-1]
 
     sim_indices = [i for i, d in enumerate(dates) if start_ts <= d <= end_ts]
     assert len(sim_indices) > 0, f"No trading dates in [{exec_cfg.start_date}, {exec_cfg.end_date}]"
@@ -1399,7 +1409,10 @@ def compute_slice_metrics(df_slice: pd.DataFrame) -> dict[str, Any]:
 
 def compute_window_metrics(daily_df: pd.DataFrame) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for wname, s_dt, e_dt in EVAL_WINDOWS:
+    if daily_df.empty:
+        return out
+    eff_end = pd.Timestamp(daily_df.index.max()).strftime("%Y-%m-%d")
+    for wname, s_dt, e_dt in build_eval_windows(eff_end):
         sl = daily_df.loc[s_dt:e_dt]
         if not sl.empty:
             out[wname] = compute_slice_metrics(sl)
@@ -1668,7 +1681,8 @@ def _attach_signal_ic(
 ) -> None:
     ic1 = calc_daily_rank_ic(signal_s, labels["y_1d"]) if "y_1d" in labels else pd.Series(dtype=float)
     ic5 = calc_daily_rank_ic(signal_s, labels["y_5d"]) if "y_5d" in labels else pd.Series(dtype=float)
-    for wname, s_dt, e_dt in EVAL_WINDOWS:
+    eff_end = pd.Timestamp(signal_s.index.get_level_values(0).max()).strftime("%Y-%m-%d") if len(signal_s) else None
+    for wname, s_dt, e_dt in build_eval_windows(eff_end):
         if wname not in metrics_by_window:
             continue
         if not ic1.empty:
@@ -1755,10 +1769,13 @@ def run_full_suite(
     print("[FullSuite] Loading market data + V2 metadata...", flush=True)
     market = load_market_data(
         start_date="2019-06-01",
-        end_date="2026-11-26",
+        end_date=None,
         v2_dataset_path=dataset_path,
         bench_regime_path=regime_path if regime_path.is_file() else None,
     )
+    eff_end = market.dates[-1].strftime("%Y-%m-%d")
+    eval_windows = build_eval_windows(eff_end)
+    win_23_key = f"2023-{eff_end[:4]}"
     regimes = compute_regime_exposures(market.bench_regime)
 
     print("[FullSuite] Loading v1 baseline & building zero-lookahead V2 ensembles...", flush=True)
@@ -1802,7 +1819,7 @@ def run_full_suite(
     # Even better: store BOTH `cost_1x` (0bp slip) as primary apples-to-apples with v1, AND run full stress matrix (5bp, 10bp, next_open, 50w/100w lots) on top Track A & Track B candidates!
     base_exec = ExecutionConfig(
         start_date="2020-01-02",
-        end_date="2026-11-26",
+        end_date=eff_end,
         initial_cash=100_000_000.0,
         deal_price="close",
         open_cost=0.00011,
@@ -2056,7 +2073,7 @@ def run_full_suite(
         for sname, s_kwargs in stress_scenarios:
             ec = ExecutionConfig(
                 start_date="2020-01-02",
-                end_date="2026-11-26",
+                end_date=eff_end,
                 open_cost=0.00011,
                 close_cost=0.00061,
                 cash_yield_annual=cy,
@@ -2069,9 +2086,9 @@ def run_full_suite(
                 "exec": asdict(ec),
                 "windows": res.metrics_by_window,
             }
-            m23 = res.metrics_by_window["2023-2026"]
+            m23 = res.metrics_by_window[win_23_key]
             print(
-                f"  [stress    ] {cid:<20s} | {sname:<18s} | 23-26: ret={m23['tot_ret']*100:+6.1f}% ex={m23['ann_excess']*100:+5.1f}% "
+                f"  [stress    ] {cid:<20s} | {sname:<18s} | {win_23_key}: ret={m23['tot_ret']*100:+6.1f}% ex={m23['ann_excess']*100:+5.1f}% "
                 f"sh={m23['sharpe']:.2f} ir={m23['ir']:.2f} mdd={m23['mdd']*100:+6.1f}% cal={m23['calmar']:.2f} to={m23['turnover_daily_2way']*100:4.1f}%",
                 flush=True,
             )
@@ -2082,13 +2099,13 @@ def run_full_suite(
         s_exp = pd.Series(exp_arr, index=market.dates).shift(1)
         regime_stats[rname] = {
             **rmeta,
-            "avg_exposure_2020_2026": round(float(s_exp.loc["2020-01-02":"2026-11-26"].mean()), 4),
+            "avg_exposure_2020_latest": round(float(s_exp.loc["2020-01-02":eff_end].mean()), 4),
             "avg_exposure_2020_2022": round(float(s_exp.loc["2020-01-02":"2022-12-30"].mean()), 4),
-            "avg_exposure_2023_2026": round(float(s_exp.loc["2023-01-03":"2026-11-26"].mean()), 4),
-            "pct_cash_full_2023_2026": round(float((s_exp.loc["2023-01-03":"2026-11-26"] <= 1e-6).mean()), 4),
+            "avg_exposure_2023_latest": round(float(s_exp.loc["2023-01-03":eff_end].mean()), 4),
+            "pct_cash_full_2023_latest": round(float((s_exp.loc["2023-01-03":eff_end] <= 1e-6).mean()), 4),
             "yearly_avg_exposure": {
                 yr: round(float(s_exp.loc[s_dt:e_dt].mean()), 4)
-                for yr, s_dt, e_dt in EVAL_WINDOWS
+                for yr, s_dt, e_dt in eval_windows
                 if len(yr) == 4
             },
         }
@@ -2104,7 +2121,7 @@ def run_full_suite(
             "limit_down_blocks_sell": True,
             "suspended_blocks_all": True,
             "is_window_for_all_selection": ["2020-01-02", IS_END_DATE],
-            "oos_window_strictly_untouched": [OOS_START_DATE, "2026-11-26"],
+            "oos_window_strictly_untouched": [OOS_START_DATE, eff_end],
             "primary_v2_blend_selected_on_is": best_blend_key,
             "blend_is_selection_table": blend_is_selection,
             "cvxpy_lambda_selected_on_is": lam_star,

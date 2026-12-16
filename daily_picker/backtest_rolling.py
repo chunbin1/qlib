@@ -56,17 +56,46 @@ STATIC_LABEL_PKL = (
 )
 
 OOS_START = "2023-01-01"
-OOS_END = "2026-11-26"
 MIN_PURGE_CALENDAR_DAYS = 7
 MIN_PURGE_TRADING_DAYS = 3  # Label is Ref($close, -2)/Ref($close, -1) - 1 => depends on T+1, T+2
 
-ANNUAL_WINDOWS: list[tuple[str, str, str]] = [
-    ("2023-2026", "2023-01-01", "2026-11-26"),
-    ("2023", "2023-01-01", "2023-12-31"),
-    ("2024", "2024-01-01", "2024-12-31"),
-    ("2025", "2025-01-01", "2025-12-31"),
-    ("2026", "2026-01-01", "2026-11-26"),
-]
+
+def resolve_oos_end(
+    rolling_dir: Path | None = None,
+    qlib_dir: Path = QLIB_DATA_DIR,
+    explicit_end: str | None = None,
+) -> str:
+    """Resolve effective OOS end date dynamically from rolling predictions & Qlib calendar."""
+    candidates: list[pd.Timestamp] = []
+    cal_path = qlib_dir / "calendars" / "day.txt"
+    if cal_path.is_file():
+        cal_lines = [d.strip() for d in cal_path.read_text(encoding="utf-8").splitlines() if d.strip()]
+        if cal_lines:
+            candidates.append(pd.Timestamp(cal_lines[-1]))
+    if rolling_dir is not None:
+        for fname in ("pred_transformer.pkl", "pred_lightgbm.pkl"):
+            p = rolling_dir / fname
+            if p.is_file():
+                df = load_pred_df(p)
+                if not df.empty:
+                    candidates.append(df.index.get_level_values(0).max())
+    if explicit_end is not None:
+        candidates.append(pd.Timestamp(explicit_end))
+    if not candidates:
+        raise RuntimeError(f"Cannot resolve OOS end date from {qlib_dir} / {rolling_dir}")
+    return min(candidates).strftime("%Y-%m-%d")
+
+
+def build_annual_windows(start_date: str = OOS_START, end_date: str | None = None) -> list[tuple[str, str, str]]:
+    eff_end = end_date or resolve_oos_end()
+    start_year = int(start_date[:4])
+    end_year = int(eff_end[:4])
+    windows: list[tuple[str, str, str]] = [(f"{start_year}-{end_year}", start_date, eff_end)]
+    for yr in range(start_year, end_year + 1):
+        s_dt = start_date if yr == start_year else f"{yr}-01-01"
+        e_dt = eff_end if yr == end_year else f"{yr}-12-31"
+        windows.append((str(yr), s_dt, e_dt))
+    return windows
 
 
 @dataclass(frozen=True)
@@ -803,8 +832,11 @@ def run_continuous_bt_with_annual_breakdown(
     topk: int,
     n_drop: int,
     hold_thresh: int = 1,
+    oos_end: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Run one continuous 2023-2026 backtest (matching backtest_ensemble.py exactly) and decompose by year."""
+    """Run one continuous OOS backtest (matching backtest_ensemble.py exactly) and decompose by year."""
+    eff_end = oos_end or signal.index.get_level_values(0).max().strftime("%Y-%m-%d")
+    annual_windows = build_annual_windows(OOS_START, eff_end)
     strategy = TopkDropoutStrategy(
         signal=signal,
         topk=topk,
@@ -814,7 +846,7 @@ def run_continuous_bt_with_annual_breakdown(
     exec_obj = executor.SimulatorExecutor(time_per_step="day", generate_portfolio_metrics=True)
     portfolio_metric_dict, _ = backtest(
         start_time=OOS_START,
-        end_time=OOS_END,
+        end_time=eff_end,
         strategy=strategy,
         executor=exec_obj,
         benchmark="SH000300",
@@ -832,7 +864,7 @@ def run_continuous_bt_with_annual_breakdown(
     lbl_sorted = label.sort_index()
 
     results: dict[str, dict[str, Any]] = {}
-    for win_name, s_dt, e_dt in ANNUAL_WINDOWS:
+    for win_name, s_dt, e_dt in annual_windows:
         rep_slice = report.loc[s_dt:e_dt]
         sig_slice = sig_sorted.loc[s_dt:e_dt]
         lbl_slice = lbl_sorted.loc[s_dt:e_dt]
@@ -872,11 +904,13 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
     roll_tr_ver = assert_stitched_predictions(roll_tr_df, tr_audit.get("folds", []), cal, "rolling_transformer")
     roll_lgb_ver = assert_stitched_predictions(roll_lgb_df, lgb_audit.get("folds", []), cal, "rolling_lightgbm")
 
-    # Load static baseline predictions & labels, restricted to exact same OOS range [2023-01-01, 2026-11-26]
-    stat_tr_df = load_pred_df(STATIC_TRANSFORMER_PRED).loc[OOS_START:OOS_END]
-    stat_lgb_df = load_pred_df(STATIC_LIGHTGBM_PRED).loc[OOS_START:OOS_END]
+    # Load static baseline predictions & labels, restricted to exact same OOS range
+    oos_end = resolve_oos_end(rolling_dir=rolling_dir)
+    annual_windows = build_annual_windows(OOS_START, oos_end)
+    stat_tr_df = load_pred_df(STATIC_TRANSFORMER_PRED).loc[OOS_START:oos_end]
+    stat_lgb_df = load_pred_df(STATIC_LIGHTGBM_PRED).loc[OOS_START:oos_end]
     if STATIC_LABEL_PKL.is_file():
-        lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:OOS_END].dropna()
+        lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:oos_end].dropna()
     else:
         print(
             f"[backtest] STATIC_LABEL_PKL not found at {STATIC_LABEL_PKL}; "
@@ -884,18 +918,18 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
             flush=True,
         )
         cal_full = pd.DatetimeIndex(D.calendar(start_time=OOS_START, end_time=None))
-        oos_ts = pd.Timestamp(OOS_END)
+        oos_ts = pd.Timestamp(oos_end)
         after_oos = cal_full[cal_full > oos_ts]
         if len(after_oos) < 2:
             print(
-                f"[WARNING] Only {len(after_oos)} trading day(s) available after OOS_END={OOS_END}; "
+                f"[WARNING] Only {len(after_oos)} trading day(s) available after oos_end={oos_end}; "
                 "tail 1-2 days of fallback label may be NaN.",
                 flush=True,
             )
         fetch_end = (
             str(after_oos[min(MIN_PURGE_TRADING_DAYS - 1, len(after_oos) - 1)].date())
             if len(after_oos) > 0
-            else OOS_END
+            else oos_end
         )
         lbl_df = D.features(
             D.instruments("csi300"),
@@ -905,7 +939,7 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
         )
         lbl_s = lbl_df.swaplevel().sort_index().squeeze()
         lbl_s.index.names = ["datetime", "instrument"]
-        lbl_s = lbl_s.loc[OOS_START:OOS_END].dropna()
+        lbl_s = lbl_s.loc[OOS_START:oos_end].dropna()
     lbl_s.index.names = ["datetime", "instrument"]
 
     # Assert exact index alignment across all 4 prediction series
@@ -938,11 +972,11 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
         _, roll_sig, _, _, _ = roll_signals[key]
 
         print(f"[Backtest] Running {label_name} (static vs rolling)...")
-        stat_res = run_continuous_bt_with_annual_breakdown(stat_sig, lbl_s, topk=topk, n_drop=n_drop, hold_thresh=hold_thresh)
-        roll_res = run_continuous_bt_with_annual_breakdown(roll_sig, lbl_s, topk=topk, n_drop=n_drop, hold_thresh=hold_thresh)
+        stat_res = run_continuous_bt_with_annual_breakdown(stat_sig, lbl_s, topk=topk, n_drop=n_drop, hold_thresh=hold_thresh, oos_end=oos_end)
+        roll_res = run_continuous_bt_with_annual_breakdown(roll_sig, lbl_s, topk=topk, n_drop=n_drop, hold_thresh=hold_thresh, oos_end=oos_end)
 
         delta_res: dict[str, dict[str, float]] = {}
-        for win_name, _, _ in ANNUAL_WINDOWS:
+        for win_name, _, _ in annual_windows:
             delta_res[win_name] = {
                 m: float(roll_res[win_name][m] - stat_res[win_name][m])
                 for m in ("tot_ret", "ann_excess", "ir", "mdd", "ex_mdd", "turnover", "rank_ic")
@@ -980,7 +1014,7 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
 
     summary_payload: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "oos_window": {"start": OOS_START, "end": OOS_END, "common_rows": int(len(common_idx))},
+        "oos_window": {"start": OOS_START, "end": oos_end, "common_rows": int(len(common_idx))},
         "pool": {
             "name": "csi300_dynamic",
             "unique_historical_stocks": len(unique_codes),
@@ -1020,7 +1054,12 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
 
 def print_summary_tables(summary: dict[str, Any]) -> None:
     strategies = summary["strategies"]
-    for win_name, s_dt, e_dt in ANNUAL_WINDOWS:
+    oos_win = summary.get("oos_window") or {}
+    annual_windows = build_annual_windows(
+        str(oos_win.get("start") or OOS_START),
+        str(oos_win.get("end") or resolve_oos_end()),
+    )
+    for win_name, s_dt, e_dt in annual_windows:
         print(f"=== Window: {win_name} ({s_dt} ~ {e_dt}) ===")
         print(
             f"{'策略':<36} | {'模式':<6} | {'总收益':>8} | {'基准':>7} | {'年化超额':>8} | "

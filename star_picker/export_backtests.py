@@ -44,17 +44,20 @@ SH000688_CSV = REPO_ROOT / "outputs" / "star_market" / "sh000688.csv"
 NAMES_JSON = QLIB_DATA_DIR / "star_stock_names.json"
 
 OOS_START = "2023-01-01"
-OOS_END = "2026-11-26"
 OPEN_COST = 0.00011
 CLOSE_COST = 0.00061
 LIMIT_THRESHOLD = 0.195
 
-ANNUAL_WINDOWS = [
-    ("2023", "2023-01-01", "2023-12-31"),
-    ("2024", "2024-01-01", "2024-12-31"),
-    ("2025", "2025-01-01", "2025-12-31"),
-    ("2026", "2026-01-01", "2026-11-26"),
-]
+
+def build_annual_windows(start_date: str, end_date: str) -> list[tuple[str, str, str]]:
+    start_year = int(start_date[:4])
+    end_year = int(end_date[:4])
+    windows: list[tuple[str, str, str]] = []
+    for yr in range(start_year, end_year + 1):
+        s_dt = start_date if yr == start_year else f"{yr}-01-01"
+        e_dt = end_date if yr == end_year else f"{yr}-12-31"
+        windows.append((str(yr), s_dt, e_dt))
+    return windows
 
 STAR_STRATEGY_SPECS: list[dict[str, Any]] = [
     {
@@ -222,11 +225,13 @@ def simulate_with_trades(
     mkt: dict[str, Any],
     names: dict[str, str],
     *,
+    oos_end: str | None = None,
     slippage_one_way: float = 0.0,
     record_trades: bool = True,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     sig_mat = signal.unstack("instrument").sort_index()
-    dates = sig_mat.loc[OOS_START:OOS_END].index
+    eff_end = oos_end or min(sig_mat.index.max(), mkt["ret"].index.max()).strftime("%Y-%m-%d")
+    dates = sig_mat.loc[OOS_START:eff_end].index
 
     ret_mat = mkt["ret"].reindex(dates)
     vol_mat = mkt["volume"].reindex(dates)
@@ -506,8 +511,10 @@ def summarize_report(rep: pd.DataFrame, ew_ret: pd.Series, s50_ret: pd.Series) -
         }
 
     overall = _calc(net, eb, sb, rep)
+    eff_end = dates.max().strftime("%Y-%m-%d")
+    annual_windows = build_annual_windows(OOS_START, eff_end)
     annual = {}
-    for yr, s_dt, e_dt in ANNUAL_WINDOWS:
+    for yr, s_dt, e_dt in annual_windows:
         sl_net = net.loc[s_dt:e_dt]
         if len(sl_net) > 0:
             annual[yr] = _calc(sl_net, eb.loc[s_dt:e_dt], sb.loc[s_dt:e_dt], rep.loc[s_dt:e_dt])
@@ -532,8 +539,8 @@ def summarize_report(rep: pd.DataFrame, ew_ret: pd.Series, s50_ret: pd.Series) -
     return {"metrics": overall, "annual": annual, "series": series}
 
 
-def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
-    qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN)
+def export_all(out_dir: Path, mirror_dir: Path | None = None, end_date: str | None = None) -> Path:
+    qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN, kernels=1)
     mkt = load_market_data()
     names = load_names()
 
@@ -542,6 +549,14 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
     p_star_plus5 = pd.read_pickle(V2_DIR / "pred_lgb_star_plus_5d.pkl").squeeze().sort_index()
 
     common_idx = p_pure5.index.intersection(p_tr5.index).intersection(p_star_plus5.index)
+    max_sig_ts = common_idx.get_level_values(0).max()
+    max_mkt_ts = mkt["ret"].index.max()
+    eff_end_ts = min(max_sig_ts, max_mkt_ts)
+    if end_date is not None:
+        eff_end_ts = min(eff_end_ts, pd.Timestamp(end_date))
+    oos_end = eff_end_ts.strftime("%Y-%m-%d")
+    annual_windows = build_annual_windows(OOS_START, oos_end)
+    window_key = f"{OOS_START[:4]}-{oos_end[:4]}"
     r_pure5 = cs_rank(p_pure5.loc[common_idx])
     r_tr5 = cs_rank(p_tr5.loc[common_idx])
     r_dual5 = 0.5 * r_pure5 + 0.5 * r_tr5
@@ -564,12 +579,12 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
         sig = signal_map[spec["signal_kind"]]
         ms = mine_map[spec["mine_kind"]]
         print(f"[STAR Export] Running {key} ({spec['name']})...", flush=True)
-        rep, trades = simulate_with_trades(spec, sig, ms, mkt, names, slippage_one_way=0.0, record_trades=True)
+        rep, trades = simulate_with_trades(spec, sig, ms, mkt, names, oos_end=oos_end, slippage_one_way=0.0, record_trades=True)
         summary = summarize_report(rep, mkt["ew_ret"], mkt["s50_ret"])
 
         # Slippage stress tests (round-trip 20bps & 40bps)
-        rep_s20, _ = simulate_with_trades(spec, sig, ms, mkt, names, slippage_one_way=0.0010, record_trades=False)
-        rep_s40, _ = simulate_with_trades(spec, sig, ms, mkt, names, slippage_one_way=0.0020, record_trades=False)
+        rep_s20, _ = simulate_with_trades(spec, sig, ms, mkt, names, oos_end=oos_end, slippage_one_way=0.0010, record_trades=False)
+        rep_s40, _ = simulate_with_trades(spec, sig, ms, mkt, names, oos_end=oos_end, slippage_one_way=0.0020, record_trades=False)
         m20 = summarize_report(rep_s20, mkt["ew_ret"], mkt["s50_ret"])["metrics"]
         m40 = summarize_report(rep_s40, mkt["ew_ret"], mkt["s50_ret"])["metrics"]
 
@@ -602,7 +617,7 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
             "strategy": key,
             "name": spec["name"],
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "oos_range": [OOS_START, OOS_END],
+            "oos_range": [OOS_START, oos_end],
             "total": len(trades),
             "items": trades,
         }
@@ -616,7 +631,7 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
         )
 
     # Benchmark summary (STAR EW & STAR 50)
-    dates_oos = mkt["ret"].loc[OOS_START:OOS_END].index
+    dates_oos = mkt["ret"].loc[OOS_START:oos_end].index
     ew_oos = mkt["ew_ret"].reindex(dates_oos).fillna(0.0)
     s50_oos = mkt["s50_ret"].reindex(dates_oos).fillna(0.0)
 
@@ -626,7 +641,7 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
         mdd = float((nav / nav.cummax() - 1.0).min())
         ann = float(ra.loc["annualized_return", "risk"])
         annual = {}
-        for yr, s_dt, e_dt in ANNUAL_WINDOWS:
+        for yr, s_dt, e_dt in annual_windows:
             sl = r.loc[s_dt:e_dt]
             if len(sl) > 0:
                 sn = (1.0 + sl).cumprod()
@@ -646,14 +661,15 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
     summary_payload = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "universe": "star_market (621 SH688* incl. delisted, skip IPO 5d)",
-        "oos_range": [OOS_START, OOS_END],
+        "oos_range": [OOS_START, oos_end],
         "fee_model": {"open_cost": OPEN_COST, "close_cost": CLOSE_COST, "limit_threshold": LIMIT_THRESHOLD},
         "default_strategy": "star_dual5d_liq30_t20",
+        "default_window": window_key,
         "windows": {
-            "2023-2026": {
-                "label": "2023–2026（8折半年度滚动·严格无泄露）",
+            window_key: {
+                "label": f"{OOS_START[:4]}–{oos_end[:4]}（8折半年度滚动·严格无泄露）",
                 "start_date": OOS_START,
-                "end_date": OOS_END,
+                "end_date": oos_end,
                 "benchmarks": {
                     "star_ew": {"name": "科创板全市场等权（复权）", **_bench_stats(ew_oos)},
                     "star50": {"name": "科创50指数 (SH000688)", **_bench_stats(s50_oos)},
@@ -679,10 +695,11 @@ def export_all(out_dir: Path, mirror_dir: Path | None = None) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--end-date", default=None, help="Optional OOS end date YYYY-MM-DD (default: latest common date)")
     parser.add_argument("--mirror-main", action="store_true", help="Also sync exported JSONs to /Users/lee/code/qlib/outputs/star_picks")
     args = parser.parse_args()
     mirror = Path("/Users/lee/code/qlib/outputs/star_picks") if args.mirror_main else None
-    export_all(args.out_dir, mirror_dir=mirror)
+    export_all(args.out_dir, mirror_dir=mirror, end_date=args.end_date)
 
 
 if __name__ == "__main__":

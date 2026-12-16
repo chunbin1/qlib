@@ -159,10 +159,10 @@ def load_lightgbm_model(path: Path):
         return pickle.load(f)
 
 
-def run_models(
+def run_models_range(
     qlib_dir: Path,
-    eval_date: str,
-    prev_date: str,
+    start_date: str,
+    end_date: str,
     models_root: Path,
     model_mode: str,
     model_meta: dict | None = None,
@@ -174,9 +174,9 @@ def run_models(
     meta = model_meta if model_meta is not None else load_model_meta(models_root)
     fit_start_time = str(meta.get("fit_start_time") or "2015-01-01")
     fit_end_time = str(meta.get("fit_end_time") or "2021-12-31")
-    handler_end_time = max(eval_date, fit_end_time)
+    handler_end_time = max(end_date, fit_end_time)
 
-    qlib.init(provider_uri=str(qlib_dir), region=REG_CN)
+    qlib.init(provider_uri=str(qlib_dir), region=REG_CN, kernels=1)
     preds: dict[str, pd.Series] = {}
 
     if model_mode in ("both", "transformer"):
@@ -222,7 +222,7 @@ def run_models(
                             "label": ["Ref($close, -2) / Ref($close, -1) - 1"],
                         },
                     },
-                    "segments": {"test": (prev_date, eval_date)},
+                    "segments": {"test": (start_date, end_date)},
                     "step_len": 20,
                 },
             }
@@ -232,7 +232,7 @@ def run_models(
     if model_mode in ("both", "lightgbm"):
         lgb_path = resolve_model_path(models_root, "csi300_lightgbm")
         lgb_model = load_lightgbm_model(lgb_path)
-        lookback_start = (dt.date.fromisoformat(eval_date) - dt.timedelta(days=180)).isoformat()
+        lookback_start = (dt.date.fromisoformat(start_date) - dt.timedelta(days=180)).isoformat()
         lgb_ds = init_instance_by_config(
             {
                 "class": "DatasetH",
@@ -243,19 +243,242 @@ def run_models(
                         "module_path": "qlib.contrib.data.handler",
                         "kwargs": {
                             "start_time": lookback_start,
-                            "end_time": eval_date,
+                            "end_time": end_date,
                             "fit_start_time": lookback_start,
-                            "fit_end_time": eval_date,
+                            "fit_end_time": end_date,
                             "instruments": "csi300",
                         },
                     },
-                    "segments": {"test": (prev_date, eval_date)},
+                    "segments": {"test": (start_date, end_date)},
                 },
             }
         )
         preds["lightgbm"] = lgb_model.predict(lgb_ds, segment="test")
 
     return preds
+
+
+def run_models(
+    qlib_dir: Path,
+    eval_date: str,
+    prev_date: str,
+    models_root: Path,
+    model_mode: str,
+    model_meta: dict | None = None,
+) -> dict[str, pd.Series]:
+    return run_models_range(
+        qlib_dir=qlib_dir,
+        start_date=prev_date,
+        end_date=eval_date,
+        models_root=models_root,
+        model_mode=model_mode,
+        model_meta=model_meta,
+    )
+
+
+DEFAULT_CSI300_ROLLING_DIRS: tuple[Path, ...] = (
+    Path("~/.qlib/models/rolling_2020_2026").expanduser(),
+    Path("~/.qlib/models/rolling_2023_2026").expanduser(),
+)
+EXTENSION_META_FILENAME = "oos_extension_meta.json"
+
+
+def _write_pickle_atomic(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        df.to_pickle(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_atomic(payload: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_pred_df(obj: pd.DataFrame | pd.Series, dtype: np.dtype | str | None = None) -> pd.DataFrame:
+    if isinstance(obj, pd.Series):
+        df = obj.to_frame("score")
+    else:
+        df = obj.copy()
+        df.columns = ["score"]
+    df.index = pd.MultiIndex.from_arrays(
+        [
+            pd.to_datetime(df.index.get_level_values(0)),
+            df.index.get_level_values(1).astype(str).str.strip().str.upper(),
+        ],
+        names=["datetime", "instrument"],
+    )
+    if dtype is not None:
+        df["score"] = df["score"].astype(dtype)
+    return df.sort_index()
+
+
+def extend_csi300_rolling_preds(
+    qlib_dir: Path,
+    *,
+    models_root: Path,
+    rolling_dirs: list[Path] | tuple[Path, ...] | None = None,
+    end_date: str | None = None,
+    recompute_dates: set[str] | None = None,
+    model_meta: dict | None = None,
+) -> dict[str, list[str]]:
+    """Incrementally append live-fold OOS predictions to CSI300 rolling `pred_{lightgbm,transformer}.pkl`.
+
+    Strictly preserves all historical audited OOS rows (`<= oos_base_end_date`) bit-for-bit,
+    writes atomically, and is idempotent when called repeatedly.
+    """
+    cal_path = qlib_dir / "calendars" / "day.txt"
+    if not cal_path.is_file():
+        return {}
+    cal_strs = [d.strip() for d in cal_path.read_text(encoding="utf-8").splitlines() if d.strip()]
+    if end_date is not None:
+        cal_strs = [d for d in cal_strs if d <= end_date]
+    if not cal_strs:
+        return {}
+    cal_ts = pd.DatetimeIndex(pd.to_datetime(cal_strs))
+
+    dirs = [Path(d).expanduser() for d in (rolling_dirs if rolling_dirs is not None else DEFAULT_CSI300_ROLLING_DIRS)]
+    recomp_ts = {pd.Timestamp(d).normalize() for d in (recompute_dates or set())}
+
+    # Inspect which (dir, model) pairs need new dates
+    plan: list[tuple[Path, str, Path, pd.DataFrame, pd.Timestamp, list[pd.Timestamp], dict]] = []
+    needed_models: set[str] = set()
+    all_target_ts: set[pd.Timestamp] = set()
+
+    for rdir in dirs:
+        if not rdir.is_dir():
+            continue
+        meta_path = rdir / EXTENSION_META_FILENAME
+        ext_meta: dict = {}
+        if meta_path.is_file():
+            try:
+                ext_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                ext_meta = {}
+
+        for model_name in ("lightgbm", "transformer"):
+            pkl_path = rdir / f"pred_{model_name}.pkl"
+            if not pkl_path.is_file():
+                continue
+            existing = _normalize_pred_df(pd.read_pickle(pkl_path))
+            if existing.empty:
+                continue
+            existing_dates = existing.index.get_level_values(0)
+            last_ts = existing_dates.max().normalize()
+            base_end_str = ext_meta.get("oos_base_end_date")
+            base_end_ts = pd.Timestamp(base_end_str).normalize() if base_end_str else last_ts
+
+            targets = [
+                ts
+                for ts in cal_ts
+                if (ts > last_ts) or (ts in recomp_ts and ts > base_end_ts)
+            ]
+            if not targets:
+                continue
+            plan.append((rdir, model_name, pkl_path, existing, base_end_ts, targets, ext_meta))
+            needed_models.add(model_name)
+            all_target_ts.update(targets)
+
+    if not plan:
+        return {}
+
+    sorted_all = sorted(all_target_ts)
+    start_str = sorted_all[0].strftime("%Y-%m-%d")
+    end_str = sorted_all[-1].strftime("%Y-%m-%d")
+    if needed_models == {"lightgbm", "transformer"}:
+        mode = "both"
+    elif "transformer" in needed_models:
+        mode = "transformer"
+    else:
+        mode = "lightgbm"
+
+    meta = model_meta if model_meta is not None else load_model_meta(models_root)
+    valid_end_raw = meta.get("valid_end")
+    if valid_end_raw:
+        try:
+            valid_end_ts = pd.Timestamp(str(valid_end_raw)).normalize()
+        except Exception:
+            valid_end_ts = None
+        if valid_end_ts is not None:
+            overlap_dates = [ts.strftime("%Y-%m-%d") for ts in sorted_all if ts.normalize() <= valid_end_ts]
+            if overlap_dates:
+                print(
+                    f"[Rolling][警告] CSI300 OOS 预测续接日期包含 <= 模型验证截止日 ({valid_end_ts.strftime('%Y-%m-%d')}) 的样本内区间：{overlap_dates}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    raw_preds = run_models_range(
+        qlib_dir=qlib_dir,
+        start_date=start_str,
+        end_date=end_str,
+        models_root=models_root,
+        model_mode=mode,
+        model_meta=meta,
+    )
+
+    updated_by_dir: dict[str, list[str]] = {}
+    dir_meta_updates: dict[Path, dict] = {}
+
+    for rdir, model_name, pkl_path, existing, base_end_ts, targets, ext_meta in plan:
+        if model_name not in raw_preds:
+            continue
+        orig_dtype = existing["score"].dtype
+        new_df = _normalize_pred_df(raw_preds[model_name], dtype=orig_dtype)
+        target_set = pd.DatetimeIndex(targets)
+        new_slice = new_df.loc[new_df.index.get_level_values(0).isin(target_set)]
+        if new_slice.empty:
+            continue
+        if int(new_slice["score"].isna().sum()) > 0:
+            raise ValueError(f"NaN predictions generated for CSI300 {model_name} in {start_str}..{end_str}")
+
+        # Keep all existing rows not in target_set (and strictly preserve <= base_end_ts)
+        old_dates = existing.index.get_level_values(0)
+        keep_mask = (~old_dates.isin(target_set)) | (old_dates <= base_end_ts)
+        new_slice = new_slice.loc[new_slice.index.get_level_values(0) > base_end_ts]
+        merged = pd.concat([existing.loc[keep_mask], new_slice], axis=0)
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        merged["score"] = merged["score"].astype(orig_dtype)
+
+        _write_pickle_atomic(merged, pkl_path)
+
+        ext_dates = sorted({ts.strftime("%Y-%m-%d") for ts in new_slice.index.get_level_values(0).unique()})
+        rkey = str(rdir)
+        updated_by_dir[rkey] = sorted(set(updated_by_dir.get(rkey, [])) | set(ext_dates))
+
+        cur_meta = dir_meta_updates.get(rdir, dict(ext_meta))
+        base_str = base_end_ts.strftime("%Y-%m-%d")
+        existing_base = cur_meta.get("oos_base_end_date")
+        if existing_base:
+            cur_meta["oos_base_end_date"] = min(str(existing_base), base_str)
+        else:
+            cur_meta.setdefault("oos_base_end_date", base_str)
+        prev_ext = cur_meta.get("oos_extension_dates") or []
+        cur_meta["oos_extension_dates"] = sorted({str(d) for d in prev_ext} | set(ext_dates))
+        cur_meta["oos_extension_source"] = "csi300_production"
+        cur_meta["model_version"] = meta.get("version")
+        cur_meta["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        dir_meta_updates[rdir] = cur_meta
+
+    for rdir, meta_payload in dir_meta_updates.items():
+        _write_json_atomic(meta_payload, rdir / EXTENSION_META_FILENAME)
+
+    return updated_by_dir
 
 
 def compute_market_stats(csv_dir: Path, qcodes: list[str], eval_date: str, latest_quotes: dict[str, dict]) -> dict[str, dict]:
@@ -620,7 +843,10 @@ def main() -> None:
     parser.add_argument("--csv-dir", default="~/.qlib/stock_data/baostock_csi300")
     parser.add_argument("--qlib-dir", default="~/.qlib/qlib_data/cn_data_csi300")
     parser.add_argument("--models-dir", default=str(picker_dir / "models"))
+    parser.add_argument("--rolling-dir", default=None, help="可选：自定义滚动预测目录（未传时使用默认 rolling_2020_2026 / rolling_2023_2026）")
     parser.add_argument("--out-dir", default="outputs/daily_picks")
+    parser.add_argument("--skip-extend-rolling", action="store_true", help="跳过自动增量续接 rolling_2020_2026 / rolling_2023_2026 预测")
+    parser.add_argument("--extend-rolling-only", action="store_true", help="仅增量续接本地滚动预测文件并退出")
     args = parser.parse_args()
 
     csv_dir = Path(args.csv_dir).expanduser()
@@ -640,7 +866,7 @@ def main() -> None:
         "latest_quotes": {},
     }
 
-    if not args.skip_fetch:
+    if not args.skip_fetch and not args.extend_rolling_only:
         print(f"[1/3] 正在更新沪深300数据至 {args.date} ...", file=sys.stderr)
         fetch_info = update_csi300_data(
             target_date=args.date,
@@ -667,6 +893,43 @@ def main() -> None:
     prev_date = cal_dates[-2]
 
     model_meta = load_model_meta(models_dir)
+    custom_rolling_dir = Path(args.rolling_dir).expanduser() if args.rolling_dir else None
+    rolling_dirs_arg = [custom_rolling_dir] if custom_rolling_dir is not None else None
+    v3_rolling_dir = custom_rolling_dir if custom_rolling_dir is not None else Path("~/.qlib/models/rolling_2020_2026").expanduser()
+    v3_models_dir = Path(os.environ.get("CSI300_V3_MODELS_DIR", "~/.qlib/csi300_v2_models")).expanduser()
+    v3_cache_dir = Path(os.environ.get("CSI300_V3_CACHE_DIR", "~/.qlib/csi300_v2_cache")).expanduser()
+    v3_script = repo_root / "csi300_v2" / "export_v3_live.py"
+
+    if args.extend_rolling_only:
+        ext_res = extend_csi300_rolling_preds(
+            qlib_dir=qlib_dir,
+            models_root=models_dir,
+            rolling_dirs=rolling_dirs_arg,
+            end_date=eval_date,
+            model_meta=model_meta,
+        )
+        print(f"[Rolling] CSI300 V1 增量续接完成: {ext_res}", file=sys.stderr)
+        if (v3_models_dir / "v3_live_meta.json").is_file() and v3_script.is_file():
+            sys.path.insert(0, str(repo_root / "csi300_v2"))
+            import export_v3_live as ev3
+
+            v3_res = ev3.run_export(
+                qlib_data_dir=qlib_dir,
+                cache_dir=v3_cache_dir,
+                models_dir=v3_models_dir,
+                rolling_dir=v3_rolling_dir,
+                small_cap_panels_dir=Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser(),
+                picks_dir=out_dir,
+                end_date=eval_date,
+                enrich_picks=False,
+            )
+            print(
+                f"[V3] 已同步 V3+V1 Open50/50 实时信号至 {v3_res['date_max']} "
+                f"（耗时 {v3_res['elapsed_sec']}s）",
+                file=sys.stderr,
+            )
+        return
+
     print(f"[2/3] 正在运行 Qlib 模型推理（{args.model}，信号日={eval_date}，模型={model_meta.get('version')}）...", file=sys.stderr)
     preds = run_models(
         qlib_dir=qlib_dir,
@@ -694,12 +957,24 @@ def main() -> None:
     os.replace(tmp_csv, csv_path)
 
     # Refresh V3+V1 Open50/50 live signals & enrich picks CSV when V3 live-fold models are installed
-    v3_models_dir = Path(os.environ.get("CSI300_V3_MODELS_DIR", "~/.qlib/csi300_v2_models")).expanduser()
-    v3_cache_dir = Path(os.environ.get("CSI300_V3_CACHE_DIR", "~/.qlib/csi300_v2_cache")).expanduser()
-    v3_script = repo_root / "csi300_v2" / "export_v3_live.py"
     _out_str = str(out_dir.resolve())
     _is_tmp_out = _out_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
     _require_v3 = args.blend == "v3_v1_open50"
+
+    if not args.skip_extend_rolling and not _is_tmp_out:
+        try:
+            ext_res = extend_csi300_rolling_preds(
+                qlib_dir=qlib_dir,
+                models_root=models_dir,
+                rolling_dirs=rolling_dirs_arg,
+                end_date=eval_date,
+                recompute_dates={eval_date} if not args.skip_fetch else None,
+                model_meta=model_meta,
+            )
+            if ext_res:
+                print(f"[Rolling] 已自动增量续接 CSI300 V1 滚动预测: {ext_res}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[警告] CSI300 V1 滚动预测增量续接失败（不影响今日推荐）：{exc}", file=sys.stderr)
 
     if _require_v3 or (not _is_tmp_out and (v3_models_dir / "v3_live_meta.json").is_file() and v3_script.is_file()):
         if _require_v3 and not ((v3_models_dir / "v3_live_meta.json").is_file() and v3_script.is_file()):
@@ -715,7 +990,7 @@ def main() -> None:
                 qlib_data_dir=qlib_dir,
                 cache_dir=v3_cache_dir,
                 models_dir=v3_models_dir,
-                rolling_dir=Path("~/.qlib/models/rolling_2020_2026").expanduser(),
+                rolling_dir=v3_rolling_dir,
                 small_cap_panels_dir=Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser(),
                 picks_dir=out_dir,
                 end_date=eval_date,

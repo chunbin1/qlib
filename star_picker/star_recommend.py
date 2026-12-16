@@ -48,10 +48,12 @@ from update_star_data import update_star_data  # noqa: E402
 
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_full").expanduser()
 HOME_MODELS_DIR = Path("~/.qlib/models/star_picker").expanduser()
+DEFAULT_STAR_ROLLING_DIR = Path("~/.qlib/models/rolling_star_v2").expanduser()
 LOCAL_MODELS_DIR = Path(__file__).resolve().parent / "models"
 DEFAULT_OUT_DIR = REPO_ROOT / "outputs" / "star_picks"
 NAMES_JSON = QLIB_DATA_DIR / "star_stock_names.json"
 SH000688_CSV = REPO_ROOT / "outputs" / "star_market" / "sh000688.csv"
+EXTENSION_META_FILENAME = "oos_extension_meta.json"
 
 TRANSFORMER_FEATURES: list[str] = [
     "RESI5", "WVMA5", "RSQR5", "KLEN", "RSQR10",
@@ -124,7 +126,12 @@ def _load_torch_pickle_cpu(path: Path) -> Any:
         return _CpuUnpickler(f).load()
 
 
-def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.Series | None:
+def predict_tr_5d_range(
+    models_dir: Path,
+    meta: dict[str, Any],
+    start_date: str,
+    end_date: str,
+) -> pd.Series | None:
     tr_path = models_dir / "tr_5d.pkl"
     if not tr_path.is_file():
         return None
@@ -140,8 +147,8 @@ def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.
 
     # Build TSDatasetH with exact training fit range for RobustZScoreNorm alignment
     cal = pd.DatetimeIndex(D.calendar(freq="day"))
-    t_idx = cal.get_indexer([pd.Timestamp(target_date)], method="pad")[0]
-    test_start = cal[max(0, t_idx - 25)].strftime("%Y-%m-%d")
+    s_idx = cal.get_indexer([pd.Timestamp(start_date)], method="pad")[0]
+    test_start = cal[max(0, s_idx - 25)].strftime("%Y-%m-%d")
     dataset = init_instance_by_config(
         {
             "class": "TSDatasetH",
@@ -152,7 +159,7 @@ def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.
                     "module_path": "qlib.contrib.data.handler",
                     "kwargs": {
                         "start_time": meta["fit_start_time"],
-                        "end_time": max(target_date, meta["fit_end_time"]),
+                        "end_time": max(end_date, meta["fit_end_time"]),
                         "fit_start_time": meta["fit_start_time"],
                         "fit_end_time": meta["fit_end_time"],
                         "instruments": "star_market",
@@ -168,7 +175,7 @@ def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.
                 "segments": {
                     "train": [meta["fit_start_time"], meta["fit_end_time"]],
                     "valid": [meta["valid_start"], meta["valid_end"]],
-                    "test": [test_start, target_date],
+                    "test": [test_start, end_date],
                 },
                 "step_len": 20,
             },
@@ -177,9 +184,244 @@ def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.
     pred = model.predict(dataset)
     if isinstance(pred, pd.DataFrame):
         pred = pred.squeeze()
-    pred.index.names = ["datetime", "instrument"]
-    day_slice = pred.loc[pd.Timestamp(target_date)]
-    return day_slice
+    pred.index = pd.MultiIndex.from_arrays(
+        [
+            pd.to_datetime(pred.index.get_level_values(0)),
+            pred.index.get_level_values(1).astype(str).str.strip().str.upper(),
+        ],
+        names=["datetime", "instrument"],
+    )
+    pred = pred.sort_index()
+    dates = pred.index.get_level_values(0)
+    mask = (dates >= pd.Timestamp(start_date)) & (dates <= pd.Timestamp(end_date))
+    return pred.loc[mask]
+
+
+def score_tr_5d(models_dir: Path, meta: dict[str, Any], target_date: str) -> pd.Series | None:
+    pred = predict_tr_5d_range(models_dir, meta, target_date, target_date)
+    if pred is None or pred.empty:
+        return None
+    return pred.loc[pd.Timestamp(target_date)]
+
+
+def _write_pickle_atomic(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        df.to_pickle(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_atomic(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_pred_df(obj: pd.DataFrame | pd.Series, dtype: np.dtype | str | None = None) -> pd.DataFrame:
+    if isinstance(obj, pd.Series):
+        df = obj.to_frame("score")
+    else:
+        df = obj.copy()
+        df.columns = ["score"]
+    df.index = pd.MultiIndex.from_arrays(
+        [
+            pd.to_datetime(df.index.get_level_values(0)),
+            df.index.get_level_values(1).astype(str).str.strip().str.upper(),
+        ],
+        names=["datetime", "instrument"],
+    )
+    if dtype is not None:
+        df["score"] = df["score"].astype(dtype)
+    return df.sort_index()
+
+
+def extend_star_rolling_preds(
+    *,
+    qlib_dir: Path | None = None,
+    models_dir: Path | None = None,
+    rolling_dir: Path | None = None,
+    end_date: str | None = None,
+    recompute_dates: set[str] | None = None,
+    init_qlib: bool = True,
+) -> list[str]:
+    """Incrementally append live-fold OOS predictions to STAR rolling `pred_*.pkl`.
+
+    Extends:
+      - `pred_lgb_dual20_pure_5d.pkl`
+      - `pred_lgb_star_plus_5d.pkl`
+      - `pred_tr_5d.pkl`
+
+    Strictly preserves all historical audited OOS rows (`<= oos_base_end_date`) bit-for-bit,
+    writes atomically, and is idempotent when called repeatedly.
+    """
+    data_dir = Path(qlib_dir or QLIB_DATA_DIR).expanduser()
+    rdir = Path(rolling_dir or DEFAULT_STAR_ROLLING_DIR).expanduser()
+    if not rdir.is_dir():
+        return []
+
+    resolved_models_dir = resolve_models_dir(models_dir)
+    meta = json.loads((resolved_models_dir / "model_meta.json").read_text(encoding="utf-8"))
+
+    if init_qlib:
+        qlib.init(provider_uri=str(data_dir), region=REG_CN, kernels=1)
+
+    cal = pd.DatetimeIndex(D.calendar(freq="day"))
+    if end_date is not None:
+        cal = cal[cal <= pd.Timestamp(end_date)]
+    if len(cal) == 0:
+        return []
+
+    meta_path = rdir / EXTENSION_META_FILENAME
+    ext_meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            ext_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            ext_meta = {}
+
+    model_specs = (
+        ("lgb_dual20_pure_5d", rdir / "pred_lgb_dual20_pure_5d.pkl"),
+        ("lgb_star_plus_5d", rdir / "pred_lgb_star_plus_5d.pkl"),
+        ("tr_5d", rdir / "pred_tr_5d.pkl"),
+    )
+    recomp_ts = {pd.Timestamp(d).normalize() for d in (recompute_dates or set())}
+
+    plan: list[tuple[str, Path, pd.DataFrame, pd.Timestamp, list[pd.Timestamp]]] = []
+    all_target_ts: set[pd.Timestamp] = set()
+    needed_models: set[str] = set()
+
+    for key, pkl_path in model_specs:
+        if not pkl_path.is_file():
+            continue
+        existing = _normalize_pred_df(pd.read_pickle(pkl_path))
+        if existing.empty:
+            continue
+        last_ts = existing.index.get_level_values(0).max().normalize()
+        base_end_str = ext_meta.get("oos_base_end_date")
+        base_end_ts = pd.Timestamp(base_end_str).normalize() if base_end_str else last_ts
+        targets = [
+            ts
+            for ts in cal
+            if (ts > last_ts) or (ts in recomp_ts and ts > base_end_ts)
+        ]
+        if not targets:
+            continue
+        plan.append((key, pkl_path, existing, base_end_ts, targets))
+        all_target_ts.update(targets)
+        needed_models.add(key)
+
+    if not plan:
+        return []
+
+    sorted_all = sorted(all_target_ts)
+    start_ts = sorted_all[0]
+    end_ts = sorted_all[-1]
+    start_str = start_ts.strftime("%Y-%m-%d")
+    end_str = end_ts.strftime("%Y-%m-%d")
+    all_target_idx = pd.DatetimeIndex(sorted_all)
+
+    valid_end_raw = meta.get("valid_end")
+    if valid_end_raw:
+        try:
+            valid_end_ts = pd.Timestamp(str(valid_end_raw)).normalize()
+        except Exception:
+            valid_end_ts = None
+        if valid_end_ts is not None:
+            overlap_dates = [ts.strftime("%Y-%m-%d") for ts in sorted_all if ts.normalize() <= valid_end_ts]
+            if overlap_dates:
+                print(
+                    f"[STAR Rolling][警告] STAR OOS 预测续接日期包含 <= 模型验证截止日 ({valid_end_ts.strftime('%Y-%m-%d')}) 的样本内区间：{overlap_dates}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    generated: dict[str, pd.DataFrame] = {}
+
+    if "lgb_dual20_pure_5d" in needed_models or "lgb_star_plus_5d" in needed_models:
+        s_pos = cal.get_indexer([start_ts], method="pad")[0]
+        hist_start = cal[max(0, s_pos - 140)].strftime("%Y-%m-%d")
+        star_df, _ = lgb_exp.load_panel("star_market", hist_start, end_str, include_custom=True)
+        sub_feats = star_df.loc[star_df.index.get_level_values(0).isin(all_target_idx)]
+
+        if "lgb_dual20_pure_5d" in needed_models:
+            pure_cols = json.loads((resolved_models_dir / "lgb_dual20_pure_5d_features.json").read_text(encoding="utf-8"))
+            bst_pure = lgb.Booster(model_file=str(resolved_models_dir / "lgb_dual20_pure_5d.txt"))
+            s_pure = pd.Series(bst_pure.predict(sub_feats[pure_cols]), index=sub_feats.index, name="score")
+            generated["lgb_dual20_pure_5d"] = _normalize_pred_df(s_pure, dtype=np.float32)
+
+        if "lgb_star_plus_5d" in needed_models:
+            plus_cols = json.loads((resolved_models_dir / "lgb_star_plus_5d_features.json").read_text(encoding="utf-8"))
+            bst_plus = lgb.Booster(model_file=str(resolved_models_dir / "lgb_star_plus_5d.txt"))
+            s_plus = pd.Series(bst_plus.predict(sub_feats[plus_cols]), index=sub_feats.index, name="score")
+            generated["lgb_star_plus_5d"] = _normalize_pred_df(s_plus, dtype=np.float32)
+
+    if "tr_5d" in needed_models:
+        tr_pred = predict_tr_5d_range(resolved_models_dir, meta, start_str, end_str)
+        if tr_pred is not None and not tr_pred.empty:
+            generated["tr_5d"] = _normalize_pred_df(tr_pred, dtype=np.float32)
+
+    all_ext_dates: set[str] = set()
+    base_end_recorded: str | None = ext_meta.get("oos_base_end_date")
+
+    for key, pkl_path, existing, base_end_ts, targets in plan:
+        if key not in generated:
+            continue
+        orig_dtype = existing["score"].dtype
+        target_set = pd.DatetimeIndex(targets)
+        new_slice = generated[key]
+        new_slice = new_slice.loc[
+            new_slice.index.get_level_values(0).isin(target_set)
+            & (new_slice.index.get_level_values(0) > base_end_ts)
+        ]
+        if new_slice.empty:
+            continue
+        if int(new_slice["score"].isna().sum()) > 0:
+            raise ValueError(f"NaN predictions generated for STAR {key} in {start_str}..{end_str}")
+
+        old_dates = existing.index.get_level_values(0)
+        keep_mask = (~old_dates.isin(target_set)) | (old_dates <= base_end_ts)
+        merged = pd.concat([existing.loc[keep_mask], new_slice], axis=0)
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        merged["score"] = merged["score"].astype(orig_dtype)
+
+        _write_pickle_atomic(merged, pkl_path)
+        all_ext_dates.update(ts.strftime("%Y-%m-%d") for ts in new_slice.index.get_level_values(0).unique())
+        base_str = base_end_ts.strftime("%Y-%m-%d")
+        if base_end_recorded is None:
+            base_end_recorded = base_str
+        else:
+            base_end_recorded = min(str(base_end_recorded), base_str)
+
+    if all_ext_dates:
+        prev_ext = ext_meta.get("oos_extension_dates") or []
+        if base_end_recorded is not None:
+            existing_base = ext_meta.get("oos_base_end_date")
+            if existing_base:
+                ext_meta["oos_base_end_date"] = min(str(existing_base), base_end_recorded)
+            else:
+                ext_meta.setdefault("oos_base_end_date", base_end_recorded)
+        ext_meta["oos_extension_dates"] = sorted({str(d) for d in prev_ext} | all_ext_dates)
+        ext_meta["oos_extension_source"] = "star_picker"
+        ext_meta["model_version"] = meta.get("version")
+        ext_meta["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _write_json_atomic(ext_meta, meta_path)
+
+    return sorted(all_ext_dates)
 
 
 def generate_picks(
@@ -190,8 +432,10 @@ def generate_picks(
     *,
     qlib_dir: Path | None = None,
     models_dir: Path | None = None,
+    rolling_dir: Path | None = None,
     no_tencent_patch: bool = False,
     discover_new: bool = False,
+    skip_extend_rolling: bool = False,
 ) -> Path:
     data_dir = Path(qlib_dir or QLIB_DATA_DIR).expanduser()
     update_info: dict[str, Any] = {"skipped": bool(skip_fetch)}
@@ -231,7 +475,7 @@ def generate_picks(
             )
             update_info = {"fallback_local": True, "error": str(exc)}
 
-    qlib.init(provider_uri=str(data_dir), region=REG_CN)
+    qlib.init(provider_uri=str(data_dir), region=REG_CN, kernels=1)
     resolved_models_dir = resolve_models_dir(models_dir)
     meta = json.loads((resolved_models_dir / "model_meta.json").read_text(encoding="utf-8"))
     names_path = data_dir / "star_stock_names.json"
@@ -427,6 +671,31 @@ def generate_picks(
     md_path = out_dir / f"picks_{target_date}.md"
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
+    _out_str = str(out_dir.resolve())
+    _is_tmp_out = _out_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
+    if not skip_extend_rolling and not _is_tmp_out:
+        try:
+            ext_dates = extend_star_rolling_preds(
+                qlib_dir=data_dir,
+                models_dir=resolved_models_dir,
+                rolling_dir=rolling_dir,
+                end_date=target_date,
+                recompute_dates={target_date} if not skip_fetch else None,
+                init_qlib=False,
+            )
+            if ext_dates:
+                update_info["preds_extended_dates"] = ext_dates
+                print(
+                    f"[STAR Picks] Extended rolling_star_v2 OOS preds: {len(ext_dates)} dates ({ext_dates[0]}..{ext_dates[-1]})",
+                    flush=True,
+                )
+        except Exception as pred_exc:
+            print(
+                f"[STAR Picks][警告] 扩展科创板滚动预测失败（不影响今日选股）：{pred_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     if mirror_main:
         main_out = Path("/Users/lee/code/qlib/outputs/star_picks")
         if main_out.parent.is_dir():
@@ -444,11 +713,23 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--qlib-dir", type=Path, default=QLIB_DATA_DIR, help="Qlib cn_data_full directory")
     parser.add_argument("--models-dir", type=Path, default=None, help="Optional STAR models directory")
+    parser.add_argument("--rolling-dir", type=Path, default=DEFAULT_STAR_ROLLING_DIR, help="Rolling STAR OOS predictions directory")
     parser.add_argument("--skip-fetch", action="store_true", help="Skip cn_data_hub update and run on local Qlib data")
     parser.add_argument("--no-tencent-patch", action="store_true", help="Disable post-close snapshot patch (final bars only)")
     parser.add_argument("--discover-new", action="store_true", help="Force cn_data_hub universe discovery for newly listed STAR IPOs")
     parser.add_argument("--mirror-main", action="store_true")
+    parser.add_argument("--skip-extend-rolling", action="store_true", help="Skip extending rolling_star_v2 predictions")
+    parser.add_argument("--extend-rolling-only", action="store_true", help="Only extend rolling_star_v2 predictions and exit")
     args = parser.parse_args()
+    if args.extend_rolling_only:
+        ext_dates = extend_star_rolling_preds(
+            qlib_dir=args.qlib_dir,
+            models_dir=args.models_dir,
+            rolling_dir=args.rolling_dir,
+            end_date=args.date,
+        )
+        print(f"[STAR Rolling] 增量续接完成: {len(ext_dates)} dates {ext_dates}", flush=True)
+        return
     generate_picks(
         args.out_dir,
         target_date=args.date,
@@ -456,8 +737,10 @@ def main() -> None:
         mirror_main=args.mirror_main,
         qlib_dir=args.qlib_dir,
         models_dir=args.models_dir,
+        rolling_dir=args.rolling_dir,
         no_tencent_patch=args.no_tencent_patch,
         discover_new=args.discover_new,
+        skip_extend_rolling=args.skip_extend_rolling,
     )
 
 
