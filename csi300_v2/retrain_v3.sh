@@ -98,9 +98,8 @@ if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh 
     done
   fi
 
-  ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out $REMOTE_TMP/code/csi300_v2 ~/code/qlib/csi300_v2"
+  ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out $REMOTE_TMP/code/csi300_v2"
   scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR"/*.py "win-gpu:$REMOTE_TMP/code/csi300_v2/"
-  scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR"/*.py "win-gpu:~/code/qlib/csi300_v2/"
   scp -q "${SSH_OPTS[@]}" \
     "$DATA_DIR/csi300_v2_dataset.parquet" \
     "$DATA_DIR/csi300_v2_meta.json" \
