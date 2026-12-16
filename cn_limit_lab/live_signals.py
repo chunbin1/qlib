@@ -670,11 +670,10 @@ def build_trades_from_daily_targets(
     prev_sc_exp = 0.0
     prev_def_exp = 0.0
 
-    for i in range(len(cal_dates) - 1):
-        sig_dt = cal_dates[i]
-        exec_dt = cal_dates[i + 1]
+    def _extract_day_state(
+        sig_dt: str,
+    ) -> tuple[dict[str, float], dict[str, dict[str, Any]], float, float, str]:
         rows_raw = picks_by_date.get(sig_dt, [])
-
         curr_weights: dict[str, float] = {}
         curr_info: dict[str, dict[str, Any]] = {}
         active_order: list[str] = []
@@ -702,6 +701,64 @@ def build_trades_from_daily_targets(
         sc_e = min(1.0, round(float(sc_exp_by_date.get(sig_dt, 0.0)), 6))
         df_e = min(1.0, round(float(def_exp_by_date.get(sig_dt, 0.0)), 6))
         reg_code, _ = classify_regime_code(sc_e, df_e, is_macro_etf=is_macro_etf)
+        return curr_weights, curr_info, sc_e, df_e, reg_code
+
+    def _build_reason(
+        *,
+        action: str,
+        is_etf: bool,
+        pw: float,
+        cw: float,
+        rk: int | None,
+        sc_e: float,
+        df_e: float,
+        p_sc_exp: float,
+        p_def_exp: float,
+    ) -> str:
+        if is_macro_etf:
+            if action == "BUY":
+                return f"CoreMacro5 三因子动量调入 (Rank #{rk})" if (pw <= 1e-6 and rk) else (
+                    "CoreMacro5 三因子动量调入" if pw <= 1e-6 else f"CoreMacro5 动量加仓 (Rank #{rk})" if rk else "CoreMacro5 动量加仓"
+                )
+            if df_e <= 1e-6:
+                return "绝对动量转弱空仓避险"
+            if cw <= 1e-6 and df_e < p_def_exp - 0.05:
+                return "绝对动量过滤调出降仓"
+            if cw <= 1e-6:
+                return f"CoreMacro5 动量轮换调出 (Rank #{rk})" if rk else "CoreMacro5 动量轮换调出"
+            return "CoreMacro5 再平衡减仓"
+        if is_etf:
+            if action == "BUY":
+                if sc_e <= 1e-6 and p_sc_exp > 1e-6:
+                    return "急刹触发切换防守ETF"
+                if pw <= 1e-6:
+                    return "防守ETF调入"
+                return "防守ETF袖口加仓"
+            if df_e <= 1e-6 and sc_e > p_sc_exp:
+                return "股票多头恢复清仓防守ETF"
+            if cw <= 1e-6:
+                return "防守ETF轮换调出"
+            return "防守ETF再平衡减仓"
+        if action == "BUY":
+            if pw <= 1e-6:
+                return f"{stock_buy_prefix} (Rank #{rk})" if rk else stock_buy_prefix
+            if sc_e > p_sc_exp + 0.05:
+                return "多头仓位恢复加仓"
+            return "周度再平衡加仓"
+        if sc_e <= 1e-6 and p_sc_exp > 1e-6:
+            return "急刹触发切换防守ETF" if df_e > 1e-6 else "急刹触发空仓避险"
+        if cw <= 1e-6:
+            if rk is not None and rk > buf:
+                return f"跌出缓冲池调出 (Rank #{rk} > {buf})"
+            return f"跌出缓冲池调出 (Buffer {buf})"
+        if sc_e < p_sc_exp - 0.05:
+            return "仓位控险减仓"
+        return "周度再平衡止盈减仓"
+
+    for i in range(len(cal_dates) - 1):
+        sig_dt = cal_dates[i]
+        exec_dt = cal_dates[i + 1]
+        curr_weights, curr_info, sc_e, df_e, reg_code = _extract_day_state(sig_dt)
 
         all_codes = sorted(set(prev_weights.keys()) | set(curr_weights.keys()))
         for code in all_codes:
@@ -724,55 +781,17 @@ def build_trades_from_daily_targets(
                 raw_px = float(fallback_px) if fallback_px is not None and math.isfinite(float(fallback_px)) and float(fallback_px) > 0.0 else None
             px_out = round(float(raw_px), 3 if is_etf else 2) if raw_px is not None else None
 
-            if is_macro_etf:
-                if action == "BUY":
-                    reason = f"CoreMacro5 三因子动量调入 (Rank #{rk})" if (pw <= 1e-6 and rk) else (
-                        "CoreMacro5 三因子动量调入" if pw <= 1e-6 else f"CoreMacro5 动量加仓 (Rank #{rk})" if rk else "CoreMacro5 动量加仓"
-                    )
-                else:
-                    if df_e <= 1e-6:
-                        reason = "绝对动量转弱空仓避险"
-                    elif cw <= 1e-6 and df_e < prev_def_exp - 0.05:
-                        reason = "绝对动量过滤调出降仓"
-                    elif cw <= 1e-6:
-                        reason = f"CoreMacro5 动量轮换调出 (Rank #{rk})" if rk else "CoreMacro5 动量轮换调出"
-                    else:
-                        reason = "CoreMacro5 再平衡减仓"
-            elif is_etf:
-                if action == "BUY":
-                    if sc_e <= 1e-6 and prev_sc_exp > 1e-6:
-                        reason = "急刹触发切换防守ETF"
-                    elif pw <= 1e-6:
-                        reason = "防守ETF调入"
-                    else:
-                        reason = "防守ETF袖口加仓"
-                else:
-                    if df_e <= 1e-6 and sc_e > prev_sc_exp:
-                        reason = "股票多头恢复清仓防守ETF"
-                    elif cw <= 1e-6:
-                        reason = "防守ETF轮换调出"
-                    else:
-                        reason = "防守ETF再平衡减仓"
-            else:
-                if action == "BUY":
-                    if pw <= 1e-6:
-                        reason = f"{stock_buy_prefix} (Rank #{rk})" if rk else stock_buy_prefix
-                    elif sc_e > prev_sc_exp + 0.05:
-                        reason = "多头仓位恢复加仓"
-                    else:
-                        reason = "周度再平衡加仓"
-                else:
-                    if sc_e <= 1e-6 and prev_sc_exp > 1e-6:
-                        reason = "急刹触发切换防守ETF" if df_e > 1e-6 else "急刹触发空仓避险"
-                    elif cw <= 1e-6:
-                        if rk is not None and rk > buf:
-                            reason = f"跌出缓冲池调出 (Rank #{rk} > {buf})"
-                        else:
-                            reason = f"跌出缓冲池调出 (Buffer {buf})"
-                    elif sc_e < prev_sc_exp - 0.05:
-                        reason = "仓位控险减仓"
-                    else:
-                        reason = "周度再平衡止盈减仓"
+            reason = _build_reason(
+                action=action,
+                is_etf=is_etf,
+                pw=pw,
+                cw=cw,
+                rk=rk,
+                sc_e=sc_e,
+                df_e=df_e,
+                p_sc_exp=prev_sc_exp,
+                p_def_exp=prev_def_exp,
+            )
 
             trades.append(
                 {
@@ -801,10 +820,83 @@ def build_trades_from_daily_targets(
             str(x["code"]),
         )
     )
+
+    backtest_end_date = cal_dates[-1] if cal_dates else None
+    latest_trade_date = trades[0]["date"] if trades else None
+    pending_signal_date = cal_dates[-1] if cal_dates else None
+    pending_trades: list[dict[str, Any]] = []
+
+    if cal_dates:
+        last_sig_dt = cal_dates[-1]
+        last_weights, last_info, last_sc_e, last_df_e, last_reg_code = _extract_day_state(last_sig_dt)
+        all_pending_codes = sorted(set(prev_weights.keys()) | set(last_weights.keys()))
+        for code in all_pending_codes:
+            pw = prev_weights.get(code, 0.0)
+            cw = last_weights.get(code, 0.0)
+            delta = cw - pw
+            if abs(delta) <= min_weight_delta:
+                continue
+
+            action = "BUY" if delta > 0 else "SELL"
+            info_c = last_info.get(code)
+            info_p = prev_meta.get(code)
+            meta_ref = info_c or info_p or {}
+            is_etf = str(meta_ref.get("asset_type") or "") == "etf"
+            rk = info_c.get("rank") if info_c is not None else None
+
+            close_px = (info_c or {}).get("close")
+            if close_px is None or not math.isfinite(float(close_px)) or float(close_px) <= 0.0:
+                close_px = (info_p or {}).get("close")
+            if close_px is None or not math.isfinite(float(close_px)) or float(close_px) <= 0.0:
+                close_px = price_lookup(last_sig_dt, code)
+            px_out = (
+                round(float(close_px), 3 if is_etf else 2)
+                if close_px is not None and math.isfinite(float(close_px)) and float(close_px) > 0.0
+                else None
+            )
+
+            reason = _build_reason(
+                action=action,
+                is_etf=is_etf,
+                pw=pw,
+                cw=cw,
+                rk=rk,
+                sc_e=last_sc_e,
+                df_e=last_df_e,
+                p_sc_exp=prev_sc_exp,
+                p_def_exp=prev_def_exp,
+            )
+
+            pending_trades.append(
+                {
+                    "signal_date": last_sig_dt,
+                    "code": code,
+                    "name": names_map.get(code, code),
+                    "action": action,
+                    "price": px_out,
+                    "weight_pct": round(cw * 100.0, 2),
+                    "weight_change_pct": round(delta * 100.0, 2),
+                    "regime": last_reg_code,
+                    "reason": reason,
+                }
+            )
+
+        pending_trades.sort(
+            key=lambda x: (
+                0 if x["action"] == "SELL" else 1,
+                -abs(float(x["weight_change_pct"])),
+                str(x["code"]),
+            )
+        )
+
     return {
         "strategy": strategy_key,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "total": len(trades),
+        "backtest_end_date": backtest_end_date,
+        "latest_trade_date": latest_trade_date,
+        "pending_signal_date": pending_signal_date,
+        "pending_trades": pending_trades,
         "trades": trades,
     }
 
@@ -815,7 +907,7 @@ def _resolve_trades_payload_for_write(
     *,
     skip_backtest: bool,
 ) -> dict[str, Any] | None:
-    """Write full ledger normally; on `--skip-backtest`, preserve existing `trades.json` and only prepend strictly newer dates."""
+    """Write full ledger normally; on `--skip-backtest`, preserve existing `trades.json` and update newer trades or metadata."""
     trades_path = out_dir / "trades.json"
     if not skip_backtest or not trades_path.is_file():
         return fresh_payload
@@ -828,23 +920,79 @@ def _resolve_trades_payload_for_write(
         return fresh_payload
     max_old_dt = max((str(it.get("date") or "") for it in old_trades if isinstance(it, dict)), default="")
     newer = [it for it in fresh_payload.get("trades", []) if str(it.get("date") or "") > max_old_dt]
-    if not newer:
-        return None
-    merged = newer + old_trades
-    merged.sort(
-        key=lambda x: (
-            -int(str(x.get("date") or "0").replace("-", "")[:8] or "0"),
-            0 if str(x.get("action") or "").upper() == "SELL" else 1,
-            -abs(float(x.get("weight_change_pct") or 0.0)),
-            str(x.get("code") or ""),
-        )
+
+    meta_keys = ("backtest_end_date", "pending_signal_date", "pending_trades")
+    has_fresh_meta = any(k in fresh_payload for k in meta_keys)
+    old_watermark = max(
+        str(existing.get("backtest_end_date") or ""),
+        str(existing.get("pending_signal_date") or ""),
+        max_old_dt,
     )
-    return {
+    fresh_watermark_candidates = [
+        str(fresh_payload[k])
+        for k in ("backtest_end_date", "pending_signal_date")
+        if k in fresh_payload and fresh_payload[k]
+    ]
+    is_historical_rerun = bool(old_watermark) and any(dt < old_watermark for dt in fresh_watermark_candidates)
+
+    if has_fresh_meta and not is_historical_rerun:
+        out_bt_end = fresh_payload["backtest_end_date"] if "backtest_end_date" in fresh_payload else existing.get("backtest_end_date")
+        out_pending_dt = (
+            fresh_payload["pending_signal_date"] if "pending_signal_date" in fresh_payload else existing.get("pending_signal_date")
+        )
+        out_pending_trades = (
+            fresh_payload["pending_trades"] if "pending_trades" in fresh_payload else existing.get("pending_trades", [])
+        )
+        meta_changed = (
+            ("backtest_end_date" in fresh_payload and ("backtest_end_date" not in existing or existing.get("backtest_end_date") != out_bt_end))
+            or (
+                "pending_signal_date" in fresh_payload
+                and ("pending_signal_date" not in existing or existing.get("pending_signal_date") != out_pending_dt)
+            )
+            or (
+                "pending_trades" in fresh_payload
+                and ("pending_trades" not in existing or existing.get("pending_trades") != out_pending_trades)
+            )
+            or "latest_trade_date" not in existing
+        )
+    else:
+        out_bt_end = existing.get("backtest_end_date")
+        out_pending_dt = existing.get("pending_signal_date")
+        out_pending_trades = existing.get("pending_trades")
+        meta_changed = False
+
+    if not newer and not meta_changed:
+        return None
+
+    if newer:
+        merged = newer + old_trades
+        merged.sort(
+            key=lambda x: (
+                -int(str(x.get("date") or "0").replace("-", "")[:8] or "0"),
+                0 if str(x.get("action") or "").upper() == "SELL" else 1,
+                -abs(float(x.get("weight_change_pct") or 0.0)),
+                str(x.get("code") or ""),
+            )
+        )
+    else:
+        merged = old_trades
+
+    latest_trade_date = (
+        max((str(it.get("date") or "") for it in merged if isinstance(it, dict) and it.get("date")), default="")
+        or None
+    )
+    out_payload: dict[str, Any] = {
         "strategy": fresh_payload["strategy"],
         "generated_at": fresh_payload["generated_at"],
         "total": len(merged),
-        "trades": merged,
     }
+    if has_fresh_meta or any(k in existing for k in (*meta_keys, "latest_trade_date")):
+        out_payload["backtest_end_date"] = out_bt_end
+        out_payload["latest_trade_date"] = latest_trade_date
+        out_payload["pending_signal_date"] = out_pending_dt
+        out_payload["pending_trades"] = out_pending_trades if out_pending_trades is not None else []
+    out_payload["trades"] = merged
+    return out_payload
 
 
 # ---------------------------------------------------------------------------
@@ -1056,13 +1204,14 @@ def export_micro_m1_or_r1(
     if strategy_key == "micro_m1_focal_k6_etf":
         oof_df = pd.read_parquet(DEFAULT_M1_OOF_PQ, columns=["date", "code", "focal_minesweep_blend"])
         oof_df["date"] = pd.to_datetime(oof_df["date"]).dt.tz_localize(None)
-        max_oof_dt = oof_df["date"].max()
+        oof_valid_df = oof_df[np.isfinite(oof_df["focal_minesweep_blend"].to_numpy(dtype=np.float64, na_value=np.nan))]
+        max_oof_dt = oof_valid_df["date"].max() if len(oof_valid_df) else pd.Timestamp("2020-01-01")
         live_dates = [d for d in store.cal if d > max_oof_dt]
         if live_dates:
             live_pred_df = score_live_m1_dates_from_hub(live_dates, hub_root=hub_root, model_dir=DEFAULT_M1_MODEL_DIR)
-            pred_all = pd.concat([oof_df, live_pred_df], ignore_index=True)
+            pred_all = pd.concat([oof_valid_df, live_pred_df], ignore_index=True)
         else:
-            pred_all = oof_df
+            pred_all = oof_valid_df
         if (DEFAULT_M1_MODEL_DIR / "live_meta.json").is_file():
             model_meta = json.loads((DEFAULT_M1_MODEL_DIR / "live_meta.json").read_text(encoding="utf-8"))
 
@@ -1508,6 +1657,46 @@ def _score_live_star_boosters_from_hub(
     return p_plus, p_pure
 
 
+def _fill_star_oof_missing_dates(
+    cal: pd.DatetimeIndex,
+    star_cols: list[str],
+    oof_plus: pd.DataFrame,
+    oof_pure: pd.DataFrame,
+    oof_d20: pd.DataFrame,
+    mom60_sh_all: pd.DataFrame,
+    score_live_fn: Callable[[list[pd.Timestamp], list[str]], tuple[pd.DataFrame, pd.DataFrame]],
+    *,
+    eval_start: str = "2023-01-03",
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Independently detect and backfill all-NaN dates for each STAR OOF branch without altering existing OOF values."""
+    eval_cal = cal[cal >= pd.Timestamp(eval_start)]
+    if len(eval_cal) == 0 or not star_cols:
+        return oof_plus, oof_pure, oof_d20
+
+    missing_plus = list(eval_cal[~oof_plus.loc[eval_cal, star_cols].notna().any(axis=1)])
+    missing_pure = list(eval_cal[~oof_pure.loc[eval_cal, star_cols].notna().any(axis=1)])
+    missing_d20 = list(eval_cal[~oof_d20.loc[eval_cal, star_cols].notna().any(axis=1)])
+
+    live_booster_dates = sorted(set(missing_plus) | set(missing_pure))
+    if live_booster_dates:
+        live_plus, live_pure = score_live_fn(live_booster_dates, star_cols)
+        if missing_plus:
+            idx_plus = pd.DatetimeIndex(missing_plus).intersection(live_plus.index)
+            if len(idx_plus):
+                oof_plus.loc[idx_plus, star_cols] = live_plus.loc[idx_plus, star_cols].astype("float32")
+        if missing_pure:
+            idx_pure = pd.DatetimeIndex(missing_pure).intersection(live_pure.index)
+            if len(idx_pure):
+                oof_pure.loc[idx_pure, star_cols] = live_pure.loc[idx_pure, star_cols].astype("float32")
+
+    if missing_d20:
+        idx_d20 = pd.DatetimeIndex(missing_d20).intersection(mom60_sh_all.index)
+        if len(idx_d20):
+            oof_d20.loc[idx_d20, star_cols] = mom60_sh_all.loc[idx_d20, star_cols].astype("float32")
+
+    return oof_plus, oof_pure, oof_d20
+
+
 def export_star_c3_k6_catalyst_etf(
     *,
     hub_root: Path = DEFAULT_HUB_ROOT,
@@ -1577,17 +1766,18 @@ def export_star_c3_k6_catalyst_etf(
     oof_d20 = _load_oof_pkl("pred_lgb_dual20_plus_20d.pkl")
     oof_pure = _load_oof_pkl("pred_lgb_dual20_pure_5d.pkl")
 
-    # Stitch live `star_picker` boosters (`lgb_star_plus_5d.txt` + `lgb_dual20_pure_5d.txt`) on dates `> 2026-11-26`
-    oof_valid_dates = cal[oof_plus[star_cols].notna().any(axis=1)]
-    last_oof_dt = oof_valid_dates[-1] if len(oof_valid_dates) else pd.Timestamp("2026-11-26")
-    live_star_dates = [d for d in cal if d > last_oof_dt]
-    if live_star_dates:
-        live_plus, live_pure = _score_live_star_boosters_from_hub(live_star_dates, star_cols, hub_root=hub_root)
-        oof_plus.loc[live_plus.index, star_cols] = live_plus
-        oof_pure.loc[live_pure.index, star_cols] = live_pure
-        # For the auxiliary 20d slot on live post-OOF dates, use causal 60d risk-adjusted momentum (`roc_60 / vol20`)
-        mom60_sh = (fw["roc_60"] / (fw["vol20"] * math.sqrt(252.0) + 0.05)).loc[live_plus.index, star_cols].astype("float32")
-        oof_d20.loc[live_plus.index, star_cols] = mom60_sh
+    # Independently backfill missing dates per branch (`oof_plus`/`oof_pure` via live boosters; `oof_d20` via causal `mom60_sh`)
+    mom60_sh_all = (fw["roc_60"] / (fw["vol20"] * math.sqrt(252.0) + 0.05)).astype("float32")
+    oof_plus, oof_pure, oof_d20 = _fill_star_oof_missing_dates(
+        cal,
+        star_cols,
+        oof_plus,
+        oof_pure,
+        oof_d20,
+        mom60_sh_all,
+        lambda dts, cols: _score_live_star_boosters_from_hub(dts, cols, hub_root=hub_root),
+        eval_start="2023-01-03",
+    )
 
     p1 = cs_rank_pct(oof_plus, star_liq30)
     p2 = cs_rank_pct(oof_d20, star_liq30)
