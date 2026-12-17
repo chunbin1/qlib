@@ -64,12 +64,14 @@ CENTURION_FILE_MAP: dict[str, str] = {
     "centurion_ultra_daily.parquet": "gold/us_centurion/centurion_ultra_daily.parquet",
     "vanguard_intraday_signals.parquet": "gold/us_centurion/vanguard_intraday_signals.parquet",
     "vanguard_model_meta.json": "gold/us_centurion/vanguard_model_meta.json",
+    "vanguard_preds_wf.parquet": "gold/us_centurion/vanguard_preds_wf.parquet",
     "preds_intraday_wf.parquet": "gold/us_centurion/preds_intraday_wf.parquet",
     "preds_short_wf.parquet": "gold/us_centurion/preds_short_wf.parquet",
     "pit_audit_report.json": "gold/us_centurion/pit_audit_report.json",
     "centurion_model_meta.json": "gold/us_centurion/centurion_model_meta.json",
     "live_post_close_status.json": "gold/us_centurion/live_post_close_status.json",
     "live_morning_signals.json": "gold/us_centurion/live_morning_signals.json",
+    "live_vanguard_morning_signals.json": "gold/us_centurion/live_vanguard_morning_signals.json",
 }
 
 SCAN_LAYERS: tuple[str, ...] = ("silver", "gold")
@@ -140,11 +142,16 @@ def _inspect_parquet(path: Path) -> tuple[int | None, str | None, str | None, in
 
 
 def _copy_if_changed(src: Path, dst: Path) -> bool:
-    """Atomically copy ``src`` to ``dst`` only when size or SHA-256 differs. Returns True if copied."""
+    """Atomically copy ``src`` to ``dst`` only when size or SHA-256 differs and ``dst`` is not newer. Returns True if copied."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    src_size = int(src.stat().st_size)
-    if dst.is_file() and int(dst.stat().st_size) == src_size:
-        if compute_sha256(src) == compute_sha256(dst):
+    if dst.is_file():
+        if src.resolve() == dst.resolve():
+            return False
+        src_st = src.stat()
+        dst_st = dst.stat()
+        if dst_st.st_mtime_ns > src_st.st_mtime_ns:
+            return False
+        if int(dst_st.st_size) == int(src_st.st_size) and compute_sha256(src) == compute_sha256(dst):
             return False
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
     try:

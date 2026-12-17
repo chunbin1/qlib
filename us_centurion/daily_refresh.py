@@ -24,9 +24,57 @@ import torch
 from catboost import CatBoostRegressor
 
 US_CENTURION_DIR = Path(__file__).resolve().parent
-CACHE_DIR = Path(os.environ.get("CENTURION_CACHE_DIR", "~/.qlib/us_centurion_cache")).expanduser()
-MODELS_DIR = Path(os.environ.get("CENTURION_MODELS_DIR", "~/.qlib/us_centurion_models")).expanduser()
-APEX_CACHE = Path("~/.qlib/us_apex_cache").expanduser()
+DEFAULT_LEGACY_CACHE_DIR = Path("~/.qlib/us_centurion_cache").expanduser()
+DEFAULT_US_HUB_V1_DIR = Path("~/.qlib/us_hub_v1").expanduser()
+_REQUIRED_VIEW_FILES: tuple[str, ...] = (
+    "centurion_intraday_signals.parquet",
+    "centurion_ultra_daily.parquet",
+)
+
+
+def resolve_centurion_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    """统一解析 Centurion 读写缓存目录（兼容 CBQ_US_CENTURION_CACHE_DIR / CENTURION_CACHE_DIR / US Hub v1 视图）。"""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    env_c = (
+        os.environ.get("CBQ_US_CENTURION_CACHE_DIR", "").strip()
+        or os.environ.get("CENTURION_CACHE_DIR", "").strip()
+    )
+    if env_c:
+        return Path(env_c).expanduser()
+
+    hub_env = (
+        os.environ.get("CBQ_US_HUB_ROOT", "").strip()
+        or os.environ.get("US_DATA_HUB_V1_ROOT", "").strip()
+    )
+    if hub_env:
+        view_dir = Path(hub_env).expanduser() / "views" / "us_centurion_cache"
+        if all((view_dir / fn).is_file() for fn in _REQUIRED_VIEW_FILES):
+            return view_dir
+    else:
+        view_dir = DEFAULT_US_HUB_V1_DIR / "views" / "us_centurion_cache"
+        if all((view_dir / fn).is_file() for fn in _REQUIRED_VIEW_FILES):
+            legacy_ultra = DEFAULT_LEGACY_CACHE_DIR / "centurion_ultra_daily.parquet"
+            if not legacy_ultra.is_file():
+                return view_dir
+            try:
+                if (view_dir / "centurion_ultra_daily.parquet").stat().st_mtime_ns >= legacy_ultra.stat().st_mtime_ns:
+                    return view_dir
+            except OSError:
+                pass
+    return DEFAULT_LEGACY_CACHE_DIR
+
+
+CACHE_DIR = resolve_centurion_cache_dir()
+MODELS_DIR = Path(
+    os.environ.get("CBQ_US_CENTURION_MODELS_DIR", "").strip()
+    or os.environ.get("CENTURION_MODELS_DIR", "").strip()
+    or "~/.qlib/us_centurion_models"
+).expanduser()
+APEX_CACHE = Path(
+    os.environ.get("CBQ_US_APEX_CACHE_DIR", "").strip()
+    or "~/.qlib/us_apex_cache"
+).expanduser()
 LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
 ET = ZoneInfo("America/New_York")
 CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
@@ -77,18 +125,33 @@ def _load_module(name: str, path: Path):
     return mod
 
 
+def _resolve_atomic_target(path: Path) -> Path:
+    """若目标为符号链接（如 us_hub_v1/views/us_centurion_cache/<file>），解析至真实目标文件，避免 replace 覆盖软链本身。"""
+    return path.resolve() if path.is_symlink() else path
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    target = _resolve_atomic_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    df.to_parquet(tmp, index=False)
-    tmp.replace(path)
+    target = _resolve_atomic_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        df.to_parquet(tmp, index=False)
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _norm_ymd(raw: str | None) -> str | None:
@@ -233,7 +296,7 @@ def run_post_close(
         appended_rows = len(out_new)
 
     mod_03 = _load_module("export_03", US_CENTURION_DIR / "03_export_and_audit.py")
-    mod_03.main()
+    mod_03.main(cache_dir=CACHE_DIR, apex_cache=APEX_CACHE)
     latest_d = pd.to_datetime(pd.read_parquet(ps_p, columns=["date"])["date"]).max().strftime("%Y-%m-%d")
     if latest_d < expected_d:
         msg = (
@@ -303,6 +366,15 @@ def run_morning_0935(
 
     ev_p = CACHE_DIR / "intraday_event_panel.parquet"
     pi_p = CACHE_DIR / ("vanguard_preds_wf.parquet" if include_vanguard_long else "preds_intraday_wf.parquet")
+    if include_vanguard_long and not pi_p.is_file():
+        # 兼容尚未执行过新版 us_hub_v1 sync 的历史环境：仅当当前 CACHE_DIR 位于默认 us_hub_v1 内时回退读旧缓存
+        try:
+            in_default_hub = CACHE_DIR.resolve().is_relative_to(DEFAULT_US_HUB_V1_DIR.resolve())
+        except Exception:
+            in_default_hub = False
+        legacy_vp = DEFAULT_LEGACY_CACHE_DIR / "vanguard_preds_wf.parquet"
+        if in_default_hub and legacy_vp.is_file():
+            pi_p = legacy_vp
     if not ev_p.is_file() or not pi_p.is_file():
         raise FileNotFoundError(f"缺少日内缓存 ({ev_p} / {pi_p})")
 
@@ -607,7 +679,8 @@ def main() -> None:
     args = parser.parse_args()
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with LOCK_FILE.open("w") as lf:
+    lock_file = CACHE_DIR / ".daily_refresh.lock"
+    with lock_file.open("w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if args.mode == "post_close":
             try:

@@ -13,24 +13,90 @@ import time
 from pathlib import Path
 
 
+DEFAULT_LEGACY_CACHE_DIR = Path("~/.qlib/us_centurion_cache").expanduser()
+DEFAULT_US_HUB_V1_DIR = Path("~/.qlib/us_hub_v1").expanduser()
+_REQUIRED_VIEW_FILES: tuple[str, ...] = (
+    "centurion_intraday_signals.parquet",
+    "centurion_ultra_daily.parquet",
+)
+
+
+def resolve_centurion_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    """统一解析 Centurion 读写缓存目录（与 cb-quant `resolve_us_centurion_cache_dir` 契约完全对齐）。"""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    env_c = (
+        os.environ.get("CBQ_US_CENTURION_CACHE_DIR", "").strip()
+        or os.environ.get("CENTURION_CACHE_DIR", "").strip()
+    )
+    if env_c:
+        return Path(env_c).expanduser()
+
+    hub_env = (
+        os.environ.get("CBQ_US_HUB_ROOT", "").strip()
+        or os.environ.get("US_DATA_HUB_V1_ROOT", "").strip()
+    )
+    if hub_env:
+        view_dir = Path(hub_env).expanduser() / "views" / "us_centurion_cache"
+        if all((view_dir / fn).is_file() for fn in _REQUIRED_VIEW_FILES):
+            return view_dir
+    else:
+        view_dir = DEFAULT_US_HUB_V1_DIR / "views" / "us_centurion_cache"
+        if all((view_dir / fn).is_file() for fn in _REQUIRED_VIEW_FILES):
+            legacy_ultra = DEFAULT_LEGACY_CACHE_DIR / "centurion_ultra_daily.parquet"
+            if not legacy_ultra.is_file():
+                return view_dir
+            try:
+                if (view_dir / "centurion_ultra_daily.parquet").stat().st_mtime_ns >= legacy_ultra.stat().st_mtime_ns:
+                    return view_dir
+            except OSError:
+                pass
+    return DEFAULT_LEGACY_CACHE_DIR
+
+
+def resolve_apex_cache_dir(apex_cache: Path | str | None = None) -> Path:
+    """解析上游 US Apex 缓存目录（支持 `CBQ_US_APEX_CACHE_DIR` 覆盖）。"""
+    if apex_cache is not None:
+        return Path(apex_cache).expanduser()
+    env_a = os.environ.get("CBQ_US_APEX_CACHE_DIR", "").strip()
+    if env_a:
+        return Path(env_a).expanduser()
+    return Path("~/.qlib/us_apex_cache").expanduser()
+
+
+def _resolve_atomic_target(path: Path) -> Path:
+    """若目标为符号链接（如 us_hub_v1/views/us_centurion_cache/<file>），解析至真实目标文件，避免 replace 覆盖软链本身。"""
+    return path.resolve() if path.is_symlink() else path
+
+
 def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    df.to_parquet(tmp, index=False, compression="zstd")
-    tmp.replace(path)
+    target = _resolve_atomic_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        df.to_parquet(tmp, index=False, compression="zstd")
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    target = _resolve_atomic_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 import numpy as np
 import pandas as pd
 
-CACHE_DIR = Path("~/.qlib/us_centurion_cache").expanduser()
-APEX_CACHE = Path("~/.qlib/us_apex_cache").expanduser()
+CACHE_DIR = resolve_centurion_cache_dir()
+APEX_CACHE = resolve_apex_cache_dir()
 
 
 def _cs_z(df: pd.DataFrame, col: str) -> pd.Series:
@@ -39,12 +105,17 @@ def _cs_z(df: pd.DataFrame, col: str) -> pd.Series:
     return ((df[col] - m) / (s + 1e-9)).fillna(0.0).astype(np.float32)
 
 
-def main() -> None:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+def main(
+    cache_dir: Path | str | None = None,
+    apex_cache: Path | str | None = None,
+) -> None:
+    c_dir = Path(cache_dir).expanduser() if cache_dir is not None else CACHE_DIR
+    a_dir = Path(apex_cache).expanduser() if apex_cache is not None else APEX_CACHE
+    c_dir.mkdir(parents=True, exist_ok=True)
     print("Exporting compact intraday event signals...")
     ev_cols = ["d", "sym", "mom_5d", "open_1d", "prev_c"]
-    ev_full = pd.read_parquet(CACHE_DIR / "intraday_event_panel.parquet", columns=ev_cols)
-    pi = pd.read_parquet(CACHE_DIR / "preds_intraday_wf.parquet")
+    ev_full = pd.read_parquet(c_dir / "intraday_event_panel.parquet", columns=ev_cols)
+    pi = pd.read_parquet(c_dir / "preds_intraday_wf.parquet")
     # Merge mom_5d (strictly lagged D-1 from intraday_event_panel)
     pi = pi.merge(ev_full[["d", "sym", "mom_5d"]].drop_duplicates(["d", "sym"]), on=["d", "sym"], how="left")
     # Strictly filter to <=09:40 causal event universe (exclude morn_cnt>0-only rows from daily mean/std!)
@@ -82,12 +153,12 @@ def main() -> None:
         * (1.0 + (-out_intra["pre_qmin"]).clip(0.0, 1.0))
         * (1.0 + 0.4 * out_intra["ml_z"].clip(-1.0, 3.0))
     ).astype(np.float32)
-    out_intra_p = CACHE_DIR / "centurion_intraday_signals.parquet"
+    out_intra_p = c_dir / "centurion_intraday_signals.parquet"
     _atomic_to_parquet(out_intra, out_intra_p)
     print(f"Saved {out_intra_p.name}: shape={out_intra.shape}, size={out_intra_p.stat().st_size / 1024 / 1024:.2f} MB")
 
     print("Exporting compact Apex-Ultra daily Top-40 table...")
-    ps = pd.read_parquet(CACHE_DIR / "preds_short_wf.parquet")
+    ps = pd.read_parquet(c_dir / "preds_short_wf.parquet")
     ps["s_ultra"] = (
         0.35 * _cs_z(ps, "zero_ml_rule")
         + 0.25 * _cs_z(ps, "pred_master_h40_5s")
@@ -98,7 +169,7 @@ def main() -> None:
     ps["d"] = pd.to_datetime(ps["date"]).dt.strftime("%Y%m%d")
 
     # Attach exact Open[t+1] (entry price on execution day) from wide_open.parquet
-    w_open = pd.read_parquet(APEX_CACHE / "wide_open.parquet")
+    w_open = pd.read_parquet(a_dir / "wide_open.parquet")
     open_next = w_open.shift(-1)
     open_next_stack = open_next.stack().rename("open_next").reset_index()
     open_next_stack.columns = ["date", "symbol", "open_next"]
@@ -113,12 +184,12 @@ def main() -> None:
     ].merge(open_next_stack[["d", "symbol", "open_next"]], on=["d", "symbol"], how="left")
     top40["open_next"] = top40["open_next"].fillna(0.0).astype(np.float32)
     top40 = top40.sort_values(["d", "rank"]).reset_index(drop=True)
-    out_ultra_p = CACHE_DIR / "centurion_ultra_daily.parquet"
+    out_ultra_p = c_dir / "centurion_ultra_daily.parquet"
     _atomic_to_parquet(top40, out_ultra_p)
     print(f"Saved {out_ultra_p.name}: shape={top40.shape}, size={out_ultra_p.stat().st_size / 1024 / 1024:.2f} MB")
 
     # Run offline PIT lag audit and persist pit_audit_report.json for cb-quant gate verification
-    panel_p = APEX_CACHE / "us_apex_panel.parquet"
+    panel_p = a_dir / "us_apex_panel.parquet"
     if panel_p.is_file():
         panel_chk = pd.read_parquet(panel_p, columns=["date", "symbol", "mom_5d"])
         panel_chk["d"] = pd.to_datetime(panel_chk["date"]).dt.strftime("%Y%m%d")
@@ -134,7 +205,7 @@ def main() -> None:
             "causal_0940_filter_applied": True,
             "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
-        _atomic_write_text(CACHE_DIR / "pit_audit_report.json", json.dumps(report, indent=2))
+        _atomic_write_text(c_dir / "pit_audit_report.json", json.dumps(report, indent=2))
         print(f"Saved pit_audit_report.json: {report}")
 
 
