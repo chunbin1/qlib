@@ -388,3 +388,44 @@ def test_us_hub_sync_daily_preserves_local_manifest_and_views_on_gdrive_auth_err
     dry_out = json.loads(capsys.readouterr().out)
     assert rc == 0 and dry_out["ok"] is True
 
+
+def test_build_us_hub_promotes_regular_view_file_over_stale_legacy(tmp_path: Path) -> None:
+    """P1-1 回归：views/us_centurion_cache 下尚未建软链的新普通文件在 build_us_hub 时应晋升入 gold/ 并转软链，不被旧 legacy 覆盖删除。"""
+    import os
+
+    apex = tmp_path / "us_apex_cache"
+    cent = tmp_path / "us_centurion_cache"
+    hub = tmp_path / "us_hub_v1"
+    apex.mkdir()
+    cent.mkdir()
+
+    # 1. 先建基础 hub
+    _write_pq(
+        cent / "centurion_ultra_daily.parquet",
+        pd.DataFrame({"date": ["2026-12-16"], "symbol": ["AAPL"], "score": [0.5]}),
+    )
+    _write_pq(
+        apex / "wide_close.parquet",
+        pd.DataFrame({"date": ["2026-12-16"], "AAPL": [226.5]}),
+    )
+    build_us_hub(hub, apex_cache=apex, centurion_cache=cent, use_lock=False)
+
+    # 2. 模拟 legacy 有旧文件，而早盘 09:35 向 views/ 直接写了较新的普通文件 live_vanguard_morning_signals.json
+    legacy_sig = cent / "live_vanguard_morning_signals.json"
+    legacy_sig.write_text(json.dumps({"d": "20261215", "candidates": []}), encoding="utf-8")
+    os.utime(legacy_sig, (1_700_000_000, 1_700_000_000))
+
+    view_sig = hub / "views" / "us_centurion_cache" / "live_vanguard_morning_signals.json"
+    assert not view_sig.exists()
+    view_sig.write_text(json.dumps({"d": "20261216", "candidates": [{"symbol": "JBL"}]}), encoding="utf-8")
+    os.utime(view_sig, (1_800_000_000, 1_800_000_000))
+
+    # 3. 16:50 build_us_hub 运行后：gold 拿到 20261216 新内容，views 转成指向 gold 的软链
+    build_us_hub(hub, apex_cache=apex, centurion_cache=cent, use_lock=False)
+    gold_sig = hub / "gold" / "us_centurion" / "live_vanguard_morning_signals.json"
+    assert gold_sig.is_file()
+    assert json.loads(gold_sig.read_text(encoding="utf-8"))["d"] == "20261216"
+    assert view_sig.is_symlink()
+    assert view_sig.resolve() == gold_sig.resolve()
+    assert json.loads(view_sig.read_text(encoding="utf-8"))["d"] == "20261216"
+

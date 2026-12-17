@@ -1064,14 +1064,22 @@ def main() -> None:
 
         t_all = time.time()
         exp_target = _expected_closed_trading_day(args.expected_date)
-        if waited_for_lock and not args.retrain and _cache_ready_for(exp_target):
-            cur_latest = _latest_cache_signal_date()
-            print(
-                f"[DONE] US Apex daily_refresh reused fresh cache after waiting for lock "
-                f"(latest_signal_date={cur_latest}, expected={exp_target})",
-                flush=True,
-            )
-            return
+        peer_errored = isinstance(prev_meta, dict) and prev_meta.get("state") == "error"
+        if waited_for_lock and not args.retrain and not peer_errored and _cache_ready_for(exp_target):
+            reusable = True
+            if not args.allow_stale:
+                try:
+                    _verify_signal_freshness(expected_date=exp_target)
+                except StaleSignalError:
+                    reusable = False
+            if reusable:
+                cur_latest = _latest_cache_signal_date()
+                print(
+                    f"[DONE] US Apex daily_refresh reused fresh cache after waiting for lock "
+                    f"(latest_signal_date={cur_latest}, expected={exp_target})",
+                    flush=True,
+                )
+                return
 
         if waited_for_lock and not args.retrain and not args.allow_stale:
             should_defer, defer_why = _should_defer_after_peer_failure(

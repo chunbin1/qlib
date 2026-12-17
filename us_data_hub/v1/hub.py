@@ -180,6 +180,8 @@ def _refresh_compat_views(hub_root: Path) -> None:
         for fname, rel_target in mapping.items():
             target = hub_root / rel_target
             link = vdir / fname
+            if link.exists() and not link.is_symlink() and link.is_file():
+                _copy_if_changed(link, target)
             if not target.is_file():
                 continue
             rel_link = os.path.relpath(target, vdir)
@@ -316,6 +318,21 @@ def build_us_hub(
         skipped: list[str] = []
         missing_src: list[str] = []
 
+        # Promote any regular (non-symlink) files freshly written into views/ into gold/
+        # before legacy copy, so newer files in views/ are never orphaned or clobbered by stale legacy.
+        for view_name, mapping in (
+            ("us_apex_cache", APEX_FILE_MAP),
+            ("us_centurion_cache", CENTURION_FILE_MAP),
+        ):
+            vdir = root / "views" / view_name
+            if not vdir.is_dir():
+                continue
+            for fname, rel_dst in mapping.items():
+                vfp = vdir / fname
+                if vfp.exists() and not vfp.is_symlink() and vfp.is_file():
+                    if _copy_if_changed(vfp, root / rel_dst):
+                        copied.append(rel_dst)
+
         for src_dir, mapping in (
             (apex_dir, APEX_FILE_MAP),
             (cent_dir, CENTURION_FILE_MAP),
@@ -323,7 +340,8 @@ def build_us_hub(
             for fname, rel_dst in mapping.items():
                 src_fp = src_dir / fname
                 if not src_fp.is_file():
-                    missing_src.append(rel_dst)
+                    if not (root / rel_dst).is_file():
+                        missing_src.append(rel_dst)
                     continue
                 if _copy_if_changed(src_fp, root / rel_dst):
                     copied.append(rel_dst)

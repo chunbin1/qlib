@@ -218,10 +218,11 @@ def run_post_close(
             env = dict(os.environ)
             env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
             env["OMP_NUM_THREADS"] = "1"
+            apex_timeout = max(60, int(os.environ.get("CBQ_US_APEX_REFRESH_TIMEOUT_SEC", "1200")))
             subprocess.run(
                 [sys.executable, str(apex_refresh), "--expected-date", expected_d],
                 env=env,
-                timeout=600,
+                timeout=apex_timeout,
                 check=True,
             )
 
