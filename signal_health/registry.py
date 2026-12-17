@@ -37,7 +37,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     # ================= A 股主力（Core & Watch） =================
     StrategyHealthSpec(
         id="cn_csi300_v3v1",
-        name="A股 · 沪深300 V3+V1 Open50",
+        name="A股 · 沪深300 旗舰选股 (V3+V1)",
         market="cn",
         kind="ml_cross_section",
         monitor_level="core",
@@ -53,7 +53,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="cn_micro_m1",
-        name="A股 · 小微盘 M1 Focal",
+        name="A股 · 小微盘排雷主力 (M1)",
         market="cn",
         kind="ml_cross_section",
         monitor_level="core",
@@ -80,7 +80,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="cn_star_c3",
-        name="A股 · 科创板 C3 催化",
+        name="A股 · 科创板催化主力 (C3)",
         market="cn",
         kind="ml_cross_section",
         monitor_level="core",
@@ -97,7 +97,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="cn_macro_t2",
-        name="A股 · 跨资产 T2 CoreMacro5",
+        name="A股 · 全球跨资产 ETF 轮动 (T2)",
         market="cn",
         kind="rule_nav",
         monitor_level="core",
@@ -113,7 +113,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="cn_micro_r1",
-        name="A股 · 小微盘 R1 纯规则",
+        name="A股 · 小微盘纯规则对照 (R1)",
         market="cn",
         kind="rule_nav",
         monitor_level="watch",
@@ -130,7 +130,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     # ================= 美股主力（Core & Watch） =================
     StrategyHealthSpec(
         id="us_apex_long",
-        name="美股 · US Apex 多空选股引擎",
+        name="美股 · US Apex 多空选股",
         market="us",
         kind="ml_cross_section",
         monitor_level="core",
@@ -148,7 +148,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="us_centurion_short_wf",
-        name="美股 · Centurion 选股主引擎 (s_ultra)",
+        name="美股 · Centurion 日线选股",
         market="us",
         kind="ml_cross_section",
         monitor_level="core",
@@ -164,7 +164,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="us_centurion_intraday",
-        name="美股 · Centurion 早盘日内做空腿",
+        name="美股 · Centurion 早盘做空腿",
         market="us",
         kind="event_intraday",
         monitor_level="watch",
@@ -179,7 +179,7 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
     ),
     StrategyHealthSpec(
         id="us_vanguard_intraday",
-        name="美股 · Vanguard 日内事件腿",
+        name="美股 · Vanguard 日内短腿",
         market="us",
         kind="event_intraday",
         monitor_level="watch",
