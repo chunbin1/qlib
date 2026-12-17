@@ -27,8 +27,12 @@ from cn_data_hub.v2.cloud import (
     DEFAULT_GDRIVE_FOLDER,
     DEFAULT_HUB_ROOT,
     DEFAULT_PULL_LAYERS,
+    GDRIVE_AUTH_REMEDIATION,
+    GDriveAuthError,
+    GDriveError,
     build_manifest,
     collect_hub_status,
+    probe_gdrive_auth,
     pull_into_colab,
     push_to_gdrive,
     verify_manifest,
@@ -141,7 +145,13 @@ def _fmt_pull(res: dict[str, Any]) -> str:
 
 
 def _fmt_sync_daily(res: dict[str, Any]) -> str:
-    tag = "OK" if res.get("ok") else "FAILED"
+    status = str(res.get("status") or ("ok" if res.get("ok") else "error"))
+    if res.get("ok"):
+        tag = "OK"
+    elif res.get("local_ok"):
+        tag = f"PARTIAL ({status})"
+    else:
+        tag = "FAILED"
     steps = res.get("steps", {})
     verify_s = steps.get("verify", {})
     cloud_s = steps.get("cloud")
@@ -151,6 +161,10 @@ def _fmt_sync_daily(res: dict[str, Any]) -> str:
     ]
     if cloud_s is None:
         lines.append("  Cloud push: skipped (--no-cloud)")
+    elif cloud_s.get("ok", True) is False:
+        lines.append(f"  Cloud push: FAILED ({cloud_s.get('error_code') or 'error'}) - {cloud_s.get('error')}")
+        if cloud_s.get("remediation"):
+            lines.append(f"  Remediation: {cloud_s['remediation']}")
     else:
         lines.append(
             f"  Cloud push: uploaded={len(cloud_s.get('uploaded', []))}, "
@@ -275,31 +289,85 @@ def run_sync_daily(
     if not verify_res.get("ok"):
         return {
             "ok": False,
+            "local_ok": False,
+            "cloud_ok": None,
+            "status": "error",
             "target_date": eff_date,
             "hub_root": str(root),
             "error": "Manifest verification failed; aborted cloud push",
             "steps": steps,
         }
 
+    cloud_ok: bool | None = None
+    cloud_error: str | None = None
+    cloud_error_code: str | None = None
+    remediation: str | None = None
+    err_msg: str | None = None
+    status = "ok"
+
     if not no_cloud:
         push_fn = cloud_push_fn or push_to_gdrive
-        cloud_res = push_fn(
-            root,
-            folder_name=folder_name,
-            layers=DEFAULT_PULL_LAYERS,
-            hot_only=True,
-            dry_run=dry_run,
-            log_fn=log_fn,
-        )
+        try:
+            cloud_res = push_fn(
+                root,
+                folder_name=folder_name,
+                layers=DEFAULT_PULL_LAYERS,
+                hot_only=True,
+                dry_run=dry_run,
+                log_fn=log_fn,
+            )
+        except GDriveAuthError as exc:
+            cloud_res = {
+                "ok": False,
+                "status": "cloud_auth_required",
+                "error_code": "gdrive_auth_required",
+                "auth_error": True,
+                "error": str(exc),
+                "remediation": GDRIVE_AUTH_REMEDIATION,
+                "uploaded": [],
+                "updated": [],
+                "skipped_cold": [],
+                "skipped_unchanged": [],
+                "gdrive_calls": 1,
+                "gdrive_retries": 0,
+            }
+        except GDriveError as exc:
+            cloud_res = {
+                "ok": False,
+                "status": "cloud_error",
+                "error_code": "gdrive_error",
+                "auth_error": False,
+                "error": str(exc),
+                "uploaded": [],
+                "updated": [],
+                "skipped_cold": [],
+                "skipped_unchanged": [],
+                "gdrive_calls": 1,
+                "gdrive_retries": 0,
+            }
         steps["cloud"] = cloud_res
-        ok = bool(cloud_res.get("ok"))
+        cloud_ok = bool(cloud_res.get("ok"))
+        ok = cloud_ok
+        if not cloud_ok:
+            status = "cloud_auth_required" if cloud_res.get("auth_error") else "partial"
+            cloud_error = str(cloud_res.get("error") or "Google Drive cloud push failed").strip()
+            cloud_error_code = str(cloud_res.get("error_code") or "gdrive_error").strip()
+            remediation = str(cloud_res.get("remediation") or "").strip() or None
+            err_msg = f"{cloud_error} | {remediation}" if remediation else cloud_error
     else:
         ok = True
 
     return {
         "ok": ok,
+        "local_ok": True,
+        "cloud_ok": cloud_ok,
+        "status": status,
         "target_date": eff_date,
         "hub_root": str(root),
+        "cloud_error": cloud_error,
+        "cloud_error_code": cloud_error_code,
+        "remediation": remediation,
+        "error": err_msg,
         "steps": steps,
     }
 
@@ -424,6 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_vrem.add_argument("--years", default=None)
     p_vrem.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
 
+    p_auth = cloud_sub.add_parser(
+        "auth-status", help="Probe standalone gdrive CLI authentication status"
+    )
+    p_auth.add_argument("--json", action="store_true", dest="cmd_json", help="JSON output")
+
     # silver (delegates to cn_data_hub.v2.silver)
     p_silver = sub.add_parser("silver", help="Silver bitemporal data lake commands")
     silver_sub = p_silver.add_subparsers(dest="silver_cmd", required=True)
@@ -499,19 +572,47 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "cloud":
         if args.cloud_cmd == "push":
-            res = push_to_gdrive(
-                hub_root,
-                manifest_path=args.manifest,
-                folder_name=args.folder_name,
-                layers=_parse_csv(args.layers),
-                groups=_parse_csv(args.groups),
-                hot_only=args.hot_only,
-                force=args.force,
-                dry_run=args.dry_run,
-                log_fn=log_fn,
-            )
-            _emit(res, as_json=as_json, human_fn=_fmt_push)
+            try:
+                res = push_to_gdrive(
+                    hub_root,
+                    manifest_path=args.manifest,
+                    folder_name=args.folder_name,
+                    layers=_parse_csv(args.layers),
+                    groups=_parse_csv(args.groups),
+                    hot_only=args.hot_only,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                    log_fn=log_fn,
+                )
+            except GDriveAuthError as exc:
+                res = {
+                    "ok": False,
+                    "status": "cloud_auth_required",
+                    "error_code": "gdrive_auth_required",
+                    "auth_error": True,
+                    "cloud_error": str(exc),
+                    "remediation": GDRIVE_AUTH_REMEDIATION,
+                    "error": f"{exc} | {GDRIVE_AUTH_REMEDIATION}",
+                }
+            except GDriveError as exc:
+                res = {
+                    "ok": False,
+                    "status": "error",
+                    "error_code": "gdrive_error",
+                    "auth_error": False,
+                    "cloud_error": str(exc),
+                    "error": str(exc),
+                }
+            if res.get("ok"):
+                _emit(res, as_json=as_json, human_fn=_fmt_push)
+            else:
+                _emit(res, as_json=as_json)
             return 0 if res.get("ok") else 1
+
+        if args.cloud_cmd == "auth-status":
+            res = probe_gdrive_auth()
+            _emit(res, as_json=as_json)
+            return 0 if res.get("authenticated") else 1
 
         if args.cloud_cmd == "pull":
             res = pull_into_colab(

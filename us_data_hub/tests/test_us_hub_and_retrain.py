@@ -31,7 +31,6 @@ from us_centurion.run_centurion_live_on_colab import resolve_centurion_data_dir
 from us_data_hub.v1 import cli as us_cli
 from us_data_hub.v1.hub import (
     build_us_hub,
-    collect_us_hub_status,
     push_us_hub_to_gdrive,
     sync_daily_us_hub,
     verify_us_manifest,
@@ -340,3 +339,52 @@ def test_retrain_shell_scripts_no_silent_swallow_and_atomic_verify() -> None:
     assert "03_export_and_audit.py\" || true" not in cent_sh
     assert "cat_0940.cbm" in cent_sh and "gate_0940_5s.pt" in cent_sh and "lgb_h5.txt" in cent_sh
     assert "cp -a " not in cent_sh
+
+
+def test_us_hub_sync_daily_preserves_local_manifest_and_views_on_gdrive_auth_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    apex, cent = _make_sample_us_caches(tmp_path)
+    _write_pq(
+        apex / "pred_monotone_trees.parquet",
+        pd.DataFrame({"date": ["2026-12-15", "2026-12-16"], "symbol": ["AAPL", "AAPL"], "score": [0.1, 0.2]}),
+    )
+    _write_pq(
+        apex / "wide_close.parquet",
+        pd.DataFrame({"date": ["2026-12-15", "2026-12-16"], "AAPL": [224.0, 226.5], "MSFT": [435.0, 438.0]}),
+    )
+    hub = tmp_path / "us_hub_v1"
+
+    gdrive_attempts = 0
+
+    def _unauth_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal gdrive_attempts
+        gdrive_attempts += 1
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="no credentials found: run 'gdrive auth login' to log in, or set GCLI_ACCESS_TOKEN",
+        )
+
+    client = GDriveClient(min_interval_sec=0.0, jitter_max_sec=0.0, runner=_unauth_runner, sleep_fn=lambda _: None)
+    res = sync_daily_us_hub(hub, apex_cache=apex, centurion_cache=cent, push_cloud=True, client=client)
+
+    # Local build + manifest verify + compatibility views MUST succeed & preserve latest_trade_date, with 0 retries
+    assert gdrive_attempts == 1
+    assert client.retry_count == 0
+    assert res["ok"] is False
+    assert res["local_ok"] is True
+    assert res["cloud_ok"] is False
+    assert res["status"] == "cloud_auth_required"
+    assert res["latest_trade_date"] == "2026-12-16"
+    assert res["views_ready"] == {"us_apex_cache": True, "us_centurion_cache": True}
+    assert res["steps"]["verify"]["ok"] is True
+    assert "no credentials found" in (res["cloud_error"] or "")
+    assert "gdrive auth login" in (res["remediation"] or "")
+
+    # CLI cloud-push --json also emits structured JSON instead of an uncaught traceback
+    rc = us_cli.main(["--hub-root", str(hub), "cloud-push", "--dry-run", "--json"])
+    dry_out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and dry_out["ok"] is True
+
