@@ -5,13 +5,16 @@ import argparse
 import fcntl
 import importlib.util
 import json
+import math
 import os
+import statistics
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -23,15 +26,26 @@ CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expandus
 CBQ_PYTHON = CBQ_ROOT / ".venv" / "bin" / "python"
 RETRAIN_MAX_DAYS = 180
 LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
-LOCK_WAIT_TIMEOUT_SEC = 300
+LOCK_WAIT_TIMEOUT_SEC = max(30, int(os.environ.get("CBQ_US_APEX_LOCK_WAIT_SEC", "1200")))
+PEER_TRANSIENT_FAILURE_COOLDOWN_SEC = max(0, int(os.environ.get("CBQ_US_APEX_PEER_FAIL_COOLDOWN_SEC", "45")))
 ET = ZoneInfo("America/New_York")
+CORE_MACRO_ETFS: tuple[str, ...] = ("SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM")
 LEVERAGED_ETFS: tuple[str, ...] = ("UGL", "QLD", "SSO", "TQQQ", "UPRO", "TNA")
-MACRO_ETFS: tuple[str, ...] = ("SPY", "QQQ", "SPMO", "BIL", "TLT", "GLD", "IWM", *LEVERAGED_ETFS)
+MACRO_ETFS: tuple[str, ...] = (*CORE_MACRO_ETFS, *LEVERAGED_ETFS)
 DAILY_SYNC_CLIENT_ID_DEFAULT = 28
+DAILY_SYNC_PAUSE_SEC_DEFAULT = max(0.0, float(os.environ.get("IB_QLIB_US_REFRESH_PAUSE_SEC", "0.03")))
+MAX_STALE_ACTIVE_SYMS_DEFAULT = max(0, int(os.environ.get("CBQ_US_APEX_MAX_STALE_SYMS", "10")))
+MAX_STALE_ACTIVE_RATIO_DEFAULT = max(0.0, float(os.environ.get("CBQ_US_APEX_MAX_STALE_RATIO", "0.02")))
+MAX_SIGNAL_COVERAGE_DROP_RATIO = max(0.0, float(os.environ.get("CBQ_US_APEX_MAX_COVERAGE_DROP_RATIO", "0.03")))
+IB_CONNECTIVITY_AND_COLLISION_CODES: frozenset[int] = frozenset({326, 502, 504, 1100, 1101, 1300})
 
 
 class StaleSignalError(RuntimeError):
-    """盘后刷新完成后最新信号日仍滞后于目标已收盘交易日。"""
+    """盘后刷新完成后最新信号日仍滞后于目标已收盘交易日，或因 IB 326/断连导致大面积个股未更新。"""
+
+    def __init__(self, message: str, *, transient_ib: bool = False) -> None:
+        super().__init__(message)
+        self.transient_ib = transient_ib
 
 
 def _is_us_trading_day(d: date) -> bool:
@@ -79,10 +93,12 @@ def _verify_signal_freshness(
     cache_dir: Path | None = None,
     expected_date: str | None = None,
     now_et: datetime | None = None,
+    max_coverage_drop_ratio: float | None = None,
 ) -> tuple[str, str]:
-    """校验刷新后缓存最新信号日不滞后于目标已收盘交易日，滞后时抛出 StaleSignalError。"""
+    """校验刷新后缓存最新信号日不滞后于目标已收盘交易日且截面覆盖率未异常塌陷，异常时抛出 StaleSignalError。"""
+    root = cache_dir or CACHE_DIR
     exp_d = _expected_closed_trading_day(expected_date, now_et=now_et)
-    latest_d = _latest_cache_signal_date(cache_dir)
+    latest_d = _latest_cache_signal_date(root)
     if latest_d is None or latest_d < exp_d:
         msg = (
             f"[ERROR] US Apex daily_refresh 信号滞后：latest_signal_date={latest_d or 'NONE'} "
@@ -90,6 +106,45 @@ def _verify_signal_freshness(
         )
         print(msg, file=sys.stderr, flush=True)
         raise StaleSignalError(msg)
+
+    for aux_name in ("us_apex_panel.parquet", "pred_master_gate.parquet"):
+        aux_p = root / aux_name
+        if aux_p.is_file():
+            aux_dates = pd.read_parquet(aux_p, columns=["date"])["date"]
+            aux_mx = None if aux_dates.empty else pd.to_datetime(aux_dates).max()
+            aux_str = None if (aux_mx is None or pd.isna(aux_mx)) else aux_mx.strftime("%Y-%m-%d")
+            if aux_str is None or aux_str < exp_d:
+                msg = (
+                    f"[ERROR] US Apex daily_refresh 产物不同步：{aux_name} latest={aux_str or 'NONE'} "
+                    f"< expected_trading_day={exp_d}，拒绝静默成功"
+                )
+                print(msg, file=sys.stderr, flush=True)
+                raise StaleSignalError(msg)
+
+    trees_p = root / "pred_monotone_trees.parquet"
+    drop_lim = MAX_SIGNAL_COVERAGE_DROP_RATIO if max_coverage_drop_ratio is None else float(max_coverage_drop_ratio)
+    if trees_p.is_file() and drop_lim < 1.0:
+        try:
+            t_df = pd.read_parquet(trees_p, columns=["date", "symbol"])
+        except Exception:
+            t_df = None
+        if t_df is not None and not t_df.empty and "symbol" in t_df.columns:
+            d_str = pd.to_datetime(t_df["date"]).dt.strftime("%Y-%m-%d")
+            by_day = t_df.assign(_d=d_str).groupby("_d")["symbol"].nunique().sort_index()
+            if latest_d in by_day.index:
+                latest_cnt = int(by_day.loc[latest_d])
+                prior_vals = [int(v) for d, v in by_day.items() if str(d) < latest_d][-5:]
+                if prior_vals:
+                    ref_cnt = float(statistics.median(prior_vals))
+                    min_required = math.ceil(ref_cnt * (1.0 - drop_lim))
+                    if ref_cnt >= 20.0 and latest_cnt < min_required:
+                        msg = (
+                            f"[ERROR] US Apex daily_refresh 截面覆盖率异常塌陷：latest_signal_date={latest_d} "
+                            f"仅含 {latest_cnt} 只标的 < 近期基准 {ref_cnt:.0f} 只的 {(1.0 - drop_lim) * 100:.1f}% "
+                            f"（至少需 {min_required} 只；疑似 IB 326/断连导致大面积个股日线未更新即带病推理），拒绝静默成功"
+                        )
+                        print(msg, file=sys.stderr, flush=True)
+                        raise StaleSignalError(msg, transient_ib=True)
     return latest_d, exp_d
 
 
@@ -208,13 +263,83 @@ def _collect_active_daily_symbols(cbq_data_dir: Path, lookup_fn=None) -> list[st
     return (["SPY"] if "SPY" in resolved else []) + ordered
 
 
+def _fast_last_ymd(path: Path, fallback_reader=None) -> str:
+    """O(1) 读取日线 CSV 末尾交易日（YYYYMMDD），避免在新鲜度扫描阶段全量解析 500+ 个 20 年 CSV。"""
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= 0:
+                return ""
+            fh.seek(max(0, size - 256), os.SEEK_SET)
+            tail_lines = fh.read().decode("utf-8", errors="ignore").splitlines()
+        for raw_ln in reversed(tail_lines):
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("date"):
+                continue
+            head = ln.split(",", 1)[0].strip()[:8]
+            if len(head) == 8 and head.isdigit():
+                return head
+            break
+    except OSError:
+        pass
+    if fallback_reader is not None:
+        try:
+            bars = fallback_reader(path)
+            return bars[-1].date[:8] if bars else ""
+        except Exception:
+            return ""
+    return ""
+
+
+def _incremental_ib_duration(last_ymd: str, expected_ymd: str, target_years: int) -> str:
+    """按本地最后日期与目标日期的日历缺口自适应选择 IB duration：常规缺口保持 14 D，长缺口按需放大避免触发 20Y 全量重拉。"""
+    if not last_ymd or len(last_ymd) != 8 or not last_ymd.isdigit():
+        return f"{target_years} Y"
+    try:
+        d_last = datetime.strptime(last_ymd, "%Y%m%d").date()
+        d_exp = datetime.strptime(expected_ymd, "%Y%m%d").date()
+    except ValueError:
+        return "14 D"
+    gap_days = max(1, (d_exp - d_last).days)
+    if gap_days <= 12:
+        return "14 D"
+    if gap_days <= 50:
+        return f"{gap_days + 7} D"
+    if gap_days <= 330:
+        return f"{min(12, max(2, math.ceil((gap_days + 10) / 30)))} M"
+    return f"{target_years} Y"
+
+
+def _classify_ib_abort_error(exc: BaseException) -> tuple[bool, int | None]:
+    """识别 IB Gateway 不可达、断线或 client_id=28 冲突（326）：此类错误代表其余标的请求结果为“未知”，必须立即中止。"""
+    raw_code = getattr(exc, "code", None)
+    code = int(raw_code) if isinstance(raw_code, int) else None
+    msg = str(exc)
+    low = msg.lower()
+    if code is None and ("326" in msg or "客户号码已被使用" in msg or "client id is already in use" in low):
+        code = 326
+    if code in IB_CONNECTIVITY_AND_COLLISION_CODES:
+        return True, code
+    if (
+        "客户号码已被使用" in msg
+        or "client id is already in use" in low
+        or "连不上" in msg
+        or "not connected" in low
+    ):
+        return True, code
+    return False, code
+
+
 def _sync_daily_bars_cbq_impl(
     expected_date: str,
     *,
     cbq_root: Path | None = None,
     history_factory=None,
-) -> dict[str, int | str | bool]:
-    """在 cb-quant 环境中执行：1) 10y->20y 本地零请求缝合；2) 对仍滞后的活跃标的用 IB 14D 增量补齐（SPY 探路先行）。"""
+) -> dict[str, Any]:
+    """在 cb-quant 环境中执行：1) 10y->20y 本地零请求缝合；2) 对仍滞后的活跃标的复用单一 IB 长连接增量补齐（SPY 探路先行）。"""
     root = (cbq_root or CBQ_ROOT).expanduser()
     cbq_src = root / "src"
     if cbq_src.is_dir() and str(cbq_src) not in sys.path:
@@ -236,20 +361,27 @@ def _sync_daily_bars_cbq_impl(
     stale_syms: list[str] = []
 
     def _last_ymd(path: Path) -> str:
-        if not path.is_file():
-            return ""
-        bars = ib_data.read_csv(path)
-        return bars[-1].date[:8] if bars else ""
+        return _fast_last_ymd(path, fallback_reader=ib_data.read_csv)
 
-    # Step 1: 本地零请求缝合（10y -> 20y）
+    def _is_sym_stale(sym: str) -> bool:
+        p20 = ib_dir / f"{sym}_1d_20y.csv"
+        p10 = ib_dir / f"{sym}_1d_10y.csv"
+        if sym == "SPY":
+            spy_targets = [p for p in (p20, p10) if p.is_file()]
+            return (not spy_targets) or any(_last_ymd(p) < expected_ymd for p in spy_targets)
+        target = p20 if p20.is_file() else p10
+        return _last_ymd(target) < expected_ymd
+
+    # Step 1: 本地零请求缝合（10y -> 20y，仅当 20y 滞后且 10y 已达标时才全量解析 CSV）
     for sym in active_syms:
         p20 = ib_dir / f"{sym}_1d_20y.csv"
         p10 = ib_dir / f"{sym}_1d_10y.csv"
         if p20.is_file() and p10.is_file():
-            b20 = ib_data.read_csv(p20)
-            if b20 and b20[-1].date[:8] < expected_ymd:
+            y20 = _last_ymd(p20)
+            if y20 and y20 < expected_ymd and _last_ymd(p10) >= expected_ymd:
+                b20 = ib_data.read_csv(p20)
                 b10 = ib_data.read_csv(p10)
-                if b10 and b10[-1].date[:8] >= expected_ymd:
+                if b20 and b10 and b20[-1].date[:8] < expected_ymd and b10[-1].date[:8] >= expected_ymd:
                     same = next((b for b in b10 if b.date == b20[-1].date), None)
                     if same is not None and abs(same.close - b20[-1].close) <= 1e-6 * max(1.0, b20[-1].close):
                         tail = [b for b in b10 if b.date > b20[-1].date]
@@ -257,16 +389,10 @@ def _sync_daily_bars_cbq_impl(
                             ib_data.write_csv(p20, b20 + tail)
                             stitched += 1
 
-        if sym == "SPY":
-            spy_targets = [p for p in (p20, p10) if p.is_file()]
-            if not spy_targets or any(_last_ymd(p) < expected_ymd for p in spy_targets):
-                stale_syms.append(sym)
-        else:
-            target = p20 if p20.is_file() else p10
-            if _last_ymd(target) < expected_ymd:
-                stale_syms.append(sym)
+        if _is_sym_stale(sym):
+            stale_syms.append(sym)
 
-    summary: dict[str, int | str | bool] = {
+    summary: dict[str, Any] = {
         "expected_ymd": expected_ymd,
         "active_total": len(active_syms),
         "stitched_20y": stitched,
@@ -274,95 +400,249 @@ def _sync_daily_bars_cbq_impl(
         "ib_updated": 0,
         "ib_failed": 0,
         "deferred_by_spy": False,
+        "ib_abort_code": None,
+        "ib_abort_error": None,
+        "stale_after_ib": 0,
+        "stale_sample": [],
+        "stale_macro_etfs": [],
     }
     if not stale_syms:
         return summary
 
-    def _merge_or_refetch(hist, sym: str, path: Path, years: int, new_14d) -> None:
+    def _finalize_stale_counts() -> dict[str, Any]:
+        rem = [s for s in active_syms if _is_sym_stale(s)]
+        summary["stale_after_ib"] = len(rem)
+        summary["stale_sample"] = rem[:15]
+        summary["stale_macro_etfs"] = [s for s in rem if s in CORE_MACRO_ETFS]
+        return summary
+
+    def _merge_or_refetch(hist, sym: str, path: Path, years: int, new_bars, *, fetched_full_years: bool = False) -> None:
+        if fetched_full_years:
+            ib_data.write_csv(path, list(new_bars))
+            return
         cached = ib_data.read_csv(path) if path.is_file() else []
         bars = None
-        if cached and new_14d:
-            same = next((b for b in new_14d if b.date == cached[-1].date), None)
+        if cached and new_bars:
+            same = next((b for b in new_bars if b.date == cached[-1].date), None)
             if same is not None and abs(same.close - cached[-1].close) <= 1e-6 * max(1.0, cached[-1].close):
-                bars = [b for b in cached if b.date < new_14d[0].date] + list(new_14d)
+                bars = [b for b in cached if b.date < new_bars[0].date] + list(new_bars)
         if bars is None:
             bars = hist._fetch(sym, f"{years} Y")
         ib_data.write_csv(path, bars)
 
     client_id = int(os.environ.get("IB_QLIB_US_REFRESH_CLIENT_ID", str(DAILY_SYNC_CLIENT_ID_DEFAULT)))
-    hist = history_factory() if history_factory is not None else ib_data.IBHistory(client_id=client_id, pause=0.15)
+    pause_sec = max(0.0, float(os.environ.get("IB_QLIB_US_REFRESH_PAUSE_SEC", str(DAILY_SYNC_PAUSE_SEC_DEFAULT))))
+    hist = (
+        history_factory()
+        if history_factory is not None
+        else ib_data.IBHistory(client_id=client_id, pause=pause_sec)
+    )
     try:
-        # Step 2: SPY 探路先行；若 SPY 未就绪或连不上 Gateway，立即提前退出不盲刷其余标的
+        # Step 2: SPY 探路先行；若 SPY 未就绪或连不上 Gateway / 撞 326，立即提前退出不盲刷其余标的
         if "SPY" in stale_syms:
+            p20_spy = ib_dir / "SPY_1d_20y.csv"
+            p10_spy = ib_dir / "SPY_1d_10y.csv"
+            spy_existing = [p for p in (p20_spy, p10_spy) if p.is_file()]
+            spy_min_last = min((_last_ymd(p) for p in spy_existing), default="")
+            spy_dur = _incremental_ib_duration(spy_min_last, expected_ymd, 20 if p20_spy.is_file() else 10)
             try:
-                spy_new = hist._fetch("SPY", "14 D")
+                spy_new = hist._fetch("SPY", spy_dur)
             except Exception as exc:
-                print(f"[Refresh] SPY IB 14D fetch failed ({exc}), deferring full daily bar sync", flush=True)
+                is_abort, abort_code = _classify_ib_abort_error(exc)
+                summary["ib_failed"] = int(summary["ib_failed"]) + 1
                 summary["deferred_by_spy"] = True
-                return summary
+                if is_abort:
+                    summary["ib_abort_code"] = abort_code
+                    summary["ib_abort_error"] = str(exc)
+                print(f"[Refresh] SPY IB {spy_dur} fetch failed ({exc}), deferring full daily bar sync", flush=True)
+                return _finalize_stale_counts()
             spy_max = max((b.date[:8] for b in spy_new), default="")
             if spy_max < expected_ymd:
                 print(
-                    f"[Refresh] SPY IB 14D latest={spy_max or 'NONE'} < expected={expected_ymd}, "
+                    f"[Refresh] SPY IB {spy_dur} latest={spy_max or 'NONE'} < expected={expected_ymd}, "
                     "deferring full daily bar sync to retry",
                     flush=True,
                 )
                 summary["deferred_by_spy"] = True
-                return summary
-            p20_spy = ib_dir / "SPY_1d_20y.csv"
-            p10_spy = ib_dir / "SPY_1d_10y.csv"
+                return _finalize_stale_counts()
             updated_spy = False
             for path_s, yrs in ((p20_spy, 20), (p10_spy, 10)):
                 if path_s.is_file():
-                    _merge_or_refetch(hist, "SPY", path_s, yrs, spy_new)
+                    _merge_or_refetch(
+                        hist,
+                        "SPY",
+                        path_s,
+                        yrs,
+                        spy_new,
+                        fetched_full_years=(spy_dur == f"{yrs} Y"),
+                    )
                     updated_spy = True
             if not updated_spy:
-                _merge_or_refetch(hist, "SPY", p10_spy, 10, spy_new)
+                _merge_or_refetch(
+                    hist,
+                    "SPY",
+                    p10_spy,
+                    10,
+                    spy_new,
+                    fetched_full_years=spy_dur.endswith(" Y"),
+                )
             summary["ib_updated"] = int(summary["ib_updated"]) + 1
             stale_syms = [s for s in stale_syms if s != "SPY"]
 
-        # Step 3: 补齐其余滞后标的
+        # Step 3: 串行补齐其余滞后标的（复用单条 IBHistory 连接；遇 326 / 断连立即中止并标记未知错误）
         for sym in stale_syms:
             p20 = ib_dir / f"{sym}_1d_20y.csv"
             p10 = ib_dir / f"{sym}_1d_10y.csv"
             target_path, target_years = (p20, 20) if p20.is_file() else (p10, 10)
+            last_y = _last_ymd(target_path)
+            dur = _incremental_ib_duration(last_y, expected_ymd, target_years)
             try:
-                new_14d = hist._fetch(sym, "14 D")
-                _merge_or_refetch(hist, sym, target_path, target_years, new_14d)
+                new_bars = hist._fetch(sym, dur)
+                _merge_or_refetch(
+                    hist,
+                    sym,
+                    target_path,
+                    target_years,
+                    new_bars,
+                    fetched_full_years=(dur == f"{target_years} Y"),
+                )
                 summary["ib_updated"] = int(summary["ib_updated"]) + 1
             except Exception as exc:
                 summary["ib_failed"] = int(summary["ib_failed"]) + 1
                 msg = str(exc)
                 print(f"[Refresh] Daily bar sync skipped {sym}: {msg}", flush=True)
-                if "连不上" in msg or getattr(exc, "code", None) in (502, 504, 1100):
-                    print("[Refresh] IB Gateway unreachable during daily bar sync, stopping early", flush=True)
+                is_abort, abort_code = _classify_ib_abort_error(exc)
+                if is_abort:
+                    summary["ib_abort_code"] = abort_code
+                    summary["ib_abort_error"] = msg
+                    print(
+                        f"[Refresh] IB connectivity/client_id collision (code={abort_code}) during daily bar sync, stopping early",
+                        flush=True,
+                    )
                     break
     finally:
         hist.close()
-    return summary
+    return _finalize_stale_counts()
 
 
-def _sync_recent_daily_bars(expected_date: str) -> None:
-    if not CBQ_PYTHON.is_file():
-        print(f"[Refresh] Skip daily bars sync: {CBQ_PYTHON} not found", flush=True)
-        return
-    script_self = str(Path(__file__).resolve())
-    code = (
-        "import importlib.util, json; "
-        f"spec = importlib.util.spec_from_file_location('apex_dr_sync', {script_self!r}); "
-        "mod = importlib.util.module_from_spec(spec); "
-        "spec.loader.exec_module(mod); "
-        f"res = mod._sync_daily_bars_cbq_impl({expected_date!r}); "
-        "print('[Refresh] daily_bars_sync:', json.dumps(res, ensure_ascii=False))"
-    )
-    print(f"[Refresh] Syncing IB daily bars for expected_date={expected_date}...", flush=True)
-    proc = subprocess.run([str(CBQ_PYTHON), "-c", code], cwd=str(CBQ_ROOT), env=_env(), check=False)
-    if proc.returncode != 0:
+def _validate_daily_bars_sync_summary(
+    summary: dict[str, Any],
+    *,
+    max_stale_syms: int | None = None,
+    max_stale_ratio: float | None = None,
+) -> None:
+    """校验日线同步结果，遵循 lessons.md 铁律「请求失败的结果是未知，绝不当成空或静默继续」。
+
+    - 遇 IB 326 / Gateway 断连（ib_abort_error）或 SPY 未就绪（deferred_by_spy）：零容忍报错退出，绝不覆写缓存；
+    - 核心宏观对冲 ETF（SPY/QQQ/SPMO/BIL/TLT/GLD/IWM）任一滞后：零容忍报错；
+    - 个股允许极少量停牌/当日并购退市容错（<= min(max_stale_syms, floor(active_total * max_stale_ratio))），超出即阻断。
+    """
+    exp_ymd = str(summary.get("expected_ymd") or "")
+    abort_err = summary.get("ib_abort_error")
+    abort_code = summary.get("ib_abort_code")
+    stale_after = int(summary.get("stale_after_ib") or 0)
+    stale_sample = list(summary.get("stale_sample") or [])
+
+    if abort_err:
+        msg = (
+            f"[ERROR] IB 日线同步因连接异常或 client_id 冲突中止（code={abort_code}, "
+            f"stale_after_ib={stale_after}, sample={stale_sample[:8]}）：{abort_err}；"
+            "请求失败按未知处理，拒绝使用残缺截面继续推理"
+        )
+        print(msg, file=sys.stderr, flush=True)
+        raise StaleSignalError(msg, transient_ib=True)
+
+    if bool(summary.get("deferred_by_spy")):
+        msg = (
+            f"[ERROR] SPY 日线尚未更新至目标交易日 {exp_ymd}（stale_after_ib={stale_after}），"
+            "延后等待上游日线定稿后再重试，拒绝静默用旧日线重算"
+        )
+        print(msg, file=sys.stderr, flush=True)
+        raise StaleSignalError(msg, transient_ib=True)
+
+    stale_etfs = list(summary.get("stale_macro_etfs") or [])
+    if stale_etfs:
+        msg = (
+            f"[ERROR] 核心宏观/对冲 ETF 日线仍滞后于 {exp_ymd}：{stale_etfs} "
+            f"（stale_after_ib={stale_after}），拒绝带病推理"
+        )
+        print(msg, file=sys.stderr, flush=True)
+        raise StaleSignalError(msg, transient_ib=True)
+
+    active_total = max(1, int(summary.get("active_total") or 0))
+    cap_abs = MAX_STALE_ACTIVE_SYMS_DEFAULT if max_stale_syms is None else max(0, int(max_stale_syms))
+    cap_ratio = MAX_STALE_ACTIVE_RATIO_DEFAULT if max_stale_ratio is None else max(0.0, float(max_stale_ratio))
+    allowed_stale = min(cap_abs, math.floor(active_total * cap_ratio))
+
+    if stale_after > allowed_stale:
+        msg = (
+            f"[ERROR] IB 日线同步后仍有过多活跃标的滞后于 {exp_ymd}："
+            f"stale_after_ib={stale_after}/{active_total} > allowed={allowed_stale} "
+            f"（ib_updated={summary.get('ib_updated')}, ib_failed={summary.get('ib_failed')}, "
+            f"sample={stale_sample[:10]}），拒绝在大面积缺数截面上带病推理"
+        )
+        print(msg, file=sys.stderr, flush=True)
+        raise StaleSignalError(msg, transient_ib=True)
+
+    if stale_after > 0:
         print(
-            f"[Refresh] Daily bars sync exited with code {proc.returncode}; continuing to freshness verification",
-            file=sys.stderr,
+            f"[WARN] IB daily_bars_sync 存在少量停牌/退市容错标的未达 {exp_ymd} "
+            f"({stale_after}/{active_total} <= {allowed_stale}): {stale_sample}",
             flush=True,
         )
+
+
+def _sync_recent_daily_bars(expected_date: str, *, allow_stale: bool = False) -> dict[str, Any] | None:
+    if not CBQ_PYTHON.is_file():
+        if not allow_stale:
+            msg = f"[ERROR] 缺少 cb-quant Python 解释器 {CBQ_PYTHON}，无法执行日线同步校验"
+            print(msg, file=sys.stderr, flush=True)
+            raise StaleSignalError(msg)
+        print(f"[Refresh] Skip daily bars sync: {CBQ_PYTHON} not found", flush=True)
+        return None
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    summary_file = CACHE_DIR / f".daily_bars_sync.{os.getpid()}.json"
+    summary_file.unlink(missing_ok=True)
+    script_self = str(Path(__file__).resolve())
+    code = (
+        "import importlib.util, json\n"
+        "from pathlib import Path\n"
+        f"spec = importlib.util.spec_from_file_location('apex_dr_sync', {script_self!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        f"res = mod._sync_daily_bars_cbq_impl({expected_date!r})\n"
+        "print('[Refresh] daily_bars_sync:', json.dumps(res, ensure_ascii=False), flush=True)\n"
+        f"Path({str(summary_file)!r}).write_text(json.dumps(res, ensure_ascii=False), encoding='utf-8')\n"
+    )
+    print(f"[Refresh] Syncing IB daily bars for expected_date={expected_date}...", flush=True)
+    t_sync = time.time()
+    try:
+        proc = subprocess.run([str(CBQ_PYTHON), "-c", code], cwd=str(CBQ_ROOT), env=_env(), check=False)
+        summary: dict[str, Any] | None = None
+        if summary_file.is_file():
+            try:
+                loaded = json.loads(summary_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    summary = loaded
+            except Exception:
+                summary = None
+    finally:
+        summary_file.unlink(missing_ok=True)
+
+    print(f"[Refresh] daily_bars_sync elapsed {time.time() - t_sync:.1f}s (rc={proc.returncode})", flush=True)
+    if proc.returncode != 0 or summary is None:
+        msg = (
+            f"[ERROR] daily_bars_sync 子进程异常（rc={proc.returncode}, has_summary={summary is not None}），"
+            "日线状态未知，拒绝静默继续"
+        )
+        print(msg, file=sys.stderr, flush=True)
+        if not allow_stale:
+            raise StaleSignalError(msg, transient_ib=True)
+        return summary
+
+    if not allow_stale:
+        _validate_daily_bars_sync_summary(summary)
+    return summary
 
 
 def _models_need_retrain(force: bool) -> bool:
@@ -427,10 +707,11 @@ def _merge_predictions(
 
 
 def _atomic_to_parquet(df: pd.DataFrame, path: Path, *, index: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     df.to_parquet(tmp, index=index)
-    tmp.replace(path)
+    tmp.replace(target)
 
 
 def _candidate_etf_csv_paths(sym: str, cbq_data_dir: Path) -> list[Path]:
@@ -716,6 +997,54 @@ def _acquire_lock_with_wait(lock_fh, *, timeout_sec: int = LOCK_WAIT_TIMEOUT_SEC
             time.sleep(1.0)
 
 
+def _read_lock_meta(lock_fh) -> dict[str, Any] | None:
+    try:
+        lock_fh.seek(0)
+        raw = lock_fh.read().strip()
+        if not raw or not raw.startswith("{"):
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _write_lock_meta(lock_fh, payload: dict[str, Any]) -> None:
+    try:
+        lock_fh.seek(0)
+        lock_fh.truncate()
+        lock_fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        lock_fh.flush()
+    except OSError:
+        pass
+
+
+def _should_defer_after_peer_failure(
+    prev_meta: dict[str, Any] | None,
+    *,
+    expected_date: str,
+    now_ts: float | None = None,
+    cooldown_sec: int = PEER_TRANSIENT_FAILURE_COOLDOWN_SEC,
+) -> tuple[bool, str]:
+    """若刚释放锁的上游同目标刷新因 IB 瞬态故障（326/断连/SPY未定稿）在极短时间内失败，下游不立即抢跑重刷，交给定时退避机制重试。"""
+    if not prev_meta or cooldown_sec <= 0:
+        return False, ""
+    if prev_meta.get("state") != "error" or not prev_meta.get("transient_ib_error"):
+        return False, ""
+    if str(prev_meta.get("expected_date") or "") != expected_date:
+        return False, ""
+    try:
+        fail_ts = float(prev_meta.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return False, ""
+    cur_ts = time.time() if now_ts is None else float(now_ts)
+    age = cur_ts - fail_ts
+    if 0.0 <= age <= float(cooldown_sec):
+        reason = str(prev_meta.get("reason") or "transient IB error")
+        return True, f"peer pid={prev_meta.get('pid')} failed {age:.1f}s ago ({reason})"
+    return False, ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="US Apex Daily Incremental Refresh & Inference")
     parser.add_argument("--retrain", action="store_true", help="Force full 18-fold walk-forward retrain")
@@ -727,62 +1056,124 @@ def main() -> None:
     args = parser.parse_args()
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_fh = LOCK_FILE.open("a+", encoding="utf-8")
+    lock_fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o644)
+    lock_fh = os.fdopen(lock_fd, "r+", encoding="utf-8")
     try:
         waited_for_lock = _acquire_lock_with_wait(lock_fh)
-        lock_fh.seek(0)
-        lock_fh.truncate()
-        lock_fh.write(f"{os.getpid()}\n")
-        lock_fh.flush()
+        prev_meta = _read_lock_meta(lock_fh) if waited_for_lock else None
 
         t_all = time.time()
         exp_target = _expected_closed_trading_day(args.expected_date)
-        if waited_for_lock and not args.retrain and _cache_ready_for(exp_target):
-            cur_latest = _latest_cache_signal_date()
-            print(
-                f"[DONE] US Apex daily_refresh reused fresh cache after waiting for lock "
-                f"(latest_signal_date={cur_latest}, expected={exp_target})",
-                flush=True,
+        peer_errored = isinstance(prev_meta, dict) and prev_meta.get("state") == "error"
+        if waited_for_lock and not args.retrain and not peer_errored and _cache_ready_for(exp_target):
+            reusable = True
+            if not args.allow_stale:
+                try:
+                    _verify_signal_freshness(expected_date=exp_target)
+                except StaleSignalError:
+                    reusable = False
+            if reusable:
+                cur_latest = _latest_cache_signal_date()
+                print(
+                    f"[DONE] US Apex daily_refresh reused fresh cache after waiting for lock "
+                    f"(latest_signal_date={cur_latest}, expected={exp_target})",
+                    flush=True,
+                )
+                return
+
+        if waited_for_lock and not args.retrain and not args.allow_stale:
+            should_defer, defer_why = _should_defer_after_peer_failure(
+                prev_meta, expected_date=exp_target
             )
-            return
+            if should_defer:
+                print(
+                    f"[ERROR] US Apex daily_refresh 检测到上游锁持有者刚发生 IB 瞬态失败（{defer_why}），"
+                    "拒绝下游立即接盘盲刷，交由调度器退避重试",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise SystemExit(2)
+
+        _write_lock_meta(
+            lock_fh,
+            {
+                "pid": os.getpid(),
+                "state": "running",
+                "expected_date": exp_target,
+                "ts": time.time(),
+            },
+        )
 
         py = Path(sys.executable)
 
-        if not args.skip_news_fetch:
-            _sync_recent_news(args.news_months)
+        try:
+            if not args.skip_news_fetch:
+                _sync_recent_news(args.news_months)
 
-        if not args.skip_daily_fetch:
-            _sync_recent_daily_bars(exp_target)
+            if not args.skip_daily_fetch:
+                _sync_recent_daily_bars(exp_target, allow_stale=bool(args.allow_stale))
 
-        _run_py(py, US_APEX_DIR / "01_build_universe_and_news_input.py")
-        _run_py(py, US_APEX_DIR / "02_run_finbert_gpu.py", ["--incremental"])
-        _run_py(py, US_APEX_DIR / "03_build_features_and_dump_qlib.py")
+            need_retrain = _models_need_retrain(args.retrain)
+            _run_py(py, US_APEX_DIR / "01_build_universe_and_news_input.py")
+            _run_py(py, US_APEX_DIR / "02_run_finbert_gpu.py", ["--incremental"])
+            step03_args = [] if need_retrain else ["--skip-audit"]
+            _run_py(py, US_APEX_DIR / "03_build_features_and_dump_qlib.py", step03_args)
 
-        if _models_need_retrain(args.retrain):
-            print("[Refresh] Running full model training and saving weights...", flush=True)
-            _run_py(py, US_APEX_DIR / "04_train_monotone_qlib.py")
-            _run_py(py, US_APEX_DIR / "05_train_master_gate_gpu.py")
-        else:
-            print("[Refresh] Using saved model weights for fast incremental inference...", flush=True)
-            _incremental_infer()
+            if need_retrain:
+                print("[Refresh] Running full model training and saving weights...", flush=True)
+                _run_py(py, US_APEX_DIR / "04_train_monotone_qlib.py")
+                _run_py(py, US_APEX_DIR / "05_train_master_gate_gpu.py")
+            else:
+                print("[Refresh] Using saved model weights for fast incremental inference...", flush=True)
+                _incremental_infer()
 
-        _run_py(
-            py,
-            US_APEX_DIR / "us_apex_recommend.py",
-            ["--json-out", str(CACHE_DIR / "latest_recommendation.json")],
-        )
-        if not args.allow_stale:
-            try:
-                latest_d, exp_d = _verify_signal_freshness(expected_date=args.expected_date)
-            except StaleSignalError:
-                raise SystemExit(2)
-            print(
-                f"[DONE] US Apex daily_refresh finished in {time.time() - t_all:.1f}s "
-                f"(latest_signal_date={latest_d}, expected={exp_d})",
-                flush=True,
+            _run_py(
+                py,
+                US_APEX_DIR / "us_apex_recommend.py",
+                ["--json-out", str(CACHE_DIR / "latest_recommendation.json")],
             )
-        else:
-            print(f"[DONE] US Apex daily_refresh finished in {time.time() - t_all:.1f}s", flush=True)
+            if not args.allow_stale:
+                latest_d, exp_d = _verify_signal_freshness(expected_date=args.expected_date)
+                _write_lock_meta(
+                    lock_fh,
+                    {
+                        "pid": os.getpid(),
+                        "state": "ok",
+                        "expected_date": exp_target,
+                        "latest_signal_date": latest_d,
+                        "ts": time.time(),
+                    },
+                )
+                print(
+                    f"[DONE] US Apex daily_refresh finished in {time.time() - t_all:.1f}s "
+                    f"(latest_signal_date={latest_d}, expected={exp_d})",
+                    flush=True,
+                )
+            else:
+                _write_lock_meta(
+                    lock_fh,
+                    {
+                        "pid": os.getpid(),
+                        "state": "ok",
+                        "expected_date": exp_target,
+                        "allow_stale": True,
+                        "ts": time.time(),
+                    },
+                )
+                print(f"[DONE] US Apex daily_refresh finished in {time.time() - t_all:.1f}s", flush=True)
+        except StaleSignalError as exc:
+            _write_lock_meta(
+                lock_fh,
+                {
+                    "pid": os.getpid(),
+                    "state": "error",
+                    "transient_ib_error": bool(getattr(exc, "transient_ib", False)),
+                    "expected_date": exp_target,
+                    "reason": str(exc)[:300],
+                    "ts": time.time(),
+                },
+            )
+            raise SystemExit(2)
     finally:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)

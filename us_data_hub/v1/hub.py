@@ -24,7 +24,13 @@ from typing import Any, Callable, Sequence
 import pyarrow.parquet as pq
 
 from cn_data_hub.io import StoreLock, load_json, save_json_atomic
-from cn_data_hub.v2.cloud import GDriveClient, compute_sha256
+from cn_data_hub.v2.cloud import (
+    GDRIVE_AUTH_REMEDIATION,
+    GDriveAuthError,
+    GDriveClient,
+    GDriveError,
+    compute_sha256,
+)
 
 SCHEMA_VERSION = "us_hub_v1.manifest.v1"
 DEFAULT_US_HUB_ROOT = Path(
@@ -64,12 +70,14 @@ CENTURION_FILE_MAP: dict[str, str] = {
     "centurion_ultra_daily.parquet": "gold/us_centurion/centurion_ultra_daily.parquet",
     "vanguard_intraday_signals.parquet": "gold/us_centurion/vanguard_intraday_signals.parquet",
     "vanguard_model_meta.json": "gold/us_centurion/vanguard_model_meta.json",
+    "vanguard_preds_wf.parquet": "gold/us_centurion/vanguard_preds_wf.parquet",
     "preds_intraday_wf.parquet": "gold/us_centurion/preds_intraday_wf.parquet",
     "preds_short_wf.parquet": "gold/us_centurion/preds_short_wf.parquet",
     "pit_audit_report.json": "gold/us_centurion/pit_audit_report.json",
     "centurion_model_meta.json": "gold/us_centurion/centurion_model_meta.json",
     "live_post_close_status.json": "gold/us_centurion/live_post_close_status.json",
     "live_morning_signals.json": "gold/us_centurion/live_morning_signals.json",
+    "live_vanguard_morning_signals.json": "gold/us_centurion/live_vanguard_morning_signals.json",
 }
 
 SCAN_LAYERS: tuple[str, ...] = ("silver", "gold")
@@ -140,11 +148,16 @@ def _inspect_parquet(path: Path) -> tuple[int | None, str | None, str | None, in
 
 
 def _copy_if_changed(src: Path, dst: Path) -> bool:
-    """Atomically copy ``src`` to ``dst`` only when size or SHA-256 differs. Returns True if copied."""
+    """Atomically copy ``src`` to ``dst`` only when size or SHA-256 differs and ``dst`` is not newer. Returns True if copied."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    src_size = int(src.stat().st_size)
-    if dst.is_file() and int(dst.stat().st_size) == src_size:
-        if compute_sha256(src) == compute_sha256(dst):
+    if dst.is_file():
+        if src.resolve() == dst.resolve():
+            return False
+        src_st = src.stat()
+        dst_st = dst.stat()
+        if dst_st.st_mtime_ns > src_st.st_mtime_ns:
+            return False
+        if int(dst_st.st_size) == int(src_st.st_size) and compute_sha256(src) == compute_sha256(dst):
             return False
     tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
     try:
@@ -167,6 +180,8 @@ def _refresh_compat_views(hub_root: Path) -> None:
         for fname, rel_target in mapping.items():
             target = hub_root / rel_target
             link = vdir / fname
+            if link.exists() and not link.is_symlink() and link.is_file():
+                _copy_if_changed(link, target)
             if not target.is_file():
                 continue
             rel_link = os.path.relpath(target, vdir)
@@ -303,6 +318,21 @@ def build_us_hub(
         skipped: list[str] = []
         missing_src: list[str] = []
 
+        # Promote any regular (non-symlink) files freshly written into views/ into gold/
+        # before legacy copy, so newer files in views/ are never orphaned or clobbered by stale legacy.
+        for view_name, mapping in (
+            ("us_apex_cache", APEX_FILE_MAP),
+            ("us_centurion_cache", CENTURION_FILE_MAP),
+        ):
+            vdir = root / "views" / view_name
+            if not vdir.is_dir():
+                continue
+            for fname, rel_dst in mapping.items():
+                vfp = vdir / fname
+                if vfp.exists() and not vfp.is_symlink() and vfp.is_file():
+                    if _copy_if_changed(vfp, root / rel_dst):
+                        copied.append(rel_dst)
+
         for src_dir, mapping in (
             (apex_dir, APEX_FILE_MAP),
             (cent_dir, CENTURION_FILE_MAP),
@@ -310,7 +340,8 @@ def build_us_hub(
             for fname, rel_dst in mapping.items():
                 src_fp = src_dir / fname
                 if not src_fp.is_file():
-                    missing_src.append(rel_dst)
+                    if not (root / rel_dst).is_file():
+                        missing_src.append(rel_dst)
                     continue
                 if _copy_if_changed(src_fp, root / rel_dst):
                     copied.append(rel_dst)
@@ -649,20 +680,100 @@ def sync_daily_us_hub(
         use_lock=True,
     )
     verify_res = verify_us_manifest(hub_root)
+    root_resolved = Path(hub_root).expanduser().resolve()
+    views_ready = {
+        "us_apex_cache": (
+            root_resolved / "views" / "us_apex_cache" / "pred_monotone_trees.parquet"
+        ).is_file(),
+        "us_centurion_cache": (
+            root_resolved / "views" / "us_centurion_cache" / "centurion_ultra_daily.parquet"
+        ).is_file(),
+    }
+    local_ok = bool(build_res.get("ok") and verify_res.get("ok"))
     cloud_res: dict[str, Any] | None = None
-    if push_cloud and verify_res.get("ok"):
-        cloud_res = push_us_hub_to_gdrive(
-            hub_root,
-            client=client,
-            dry_run=dry_run,
-            log_fn=log_fn,
+    if push_cloud and local_ok:
+        eff_client = client or GDriveClient(log_fn=log_fn)
+        try:
+            cloud_res = push_us_hub_to_gdrive(
+                hub_root,
+                client=eff_client,
+                dry_run=dry_run,
+                log_fn=log_fn,
+            )
+        except GDriveAuthError as exc:
+            cloud_res = {
+                "ok": False,
+                "status": "cloud_auth_required",
+                "error_code": "gdrive_auth_required",
+                "auth_error": True,
+                "error": str(exc),
+                "remediation": GDRIVE_AUTH_REMEDIATION,
+                "uploaded": [],
+                "updated": [],
+                "skipped": [],
+                "gdrive_calls": eff_client.call_count,
+                "gdrive_retries": eff_client.retry_count,
+            }
+        except GDriveError as exc:
+            cloud_res = {
+                "ok": False,
+                "status": "cloud_error",
+                "error_code": "gdrive_error",
+                "auth_error": False,
+                "error": str(exc),
+                "uploaded": [],
+                "updated": [],
+                "skipped": [],
+                "gdrive_calls": eff_client.call_count,
+                "gdrive_retries": eff_client.retry_count,
+            }
+
+    cloud_ok: bool | None = None if cloud_res is None else bool(cloud_res.get("ok"))
+    ok = bool(local_ok and (cloud_ok is not False))
+    if not local_ok:
+        status = "error"
+        err_msg: str | None = (
+            str(verify_res.get("error") or build_res.get("error") or "").strip()
+            or "US Hub v1 local build or manifest verification failed"
         )
-    ok = bool(build_res.get("ok") and verify_res.get("ok") and (cloud_res is None or cloud_res.get("ok")))
+    elif cloud_ok is False and isinstance(cloud_res, dict):
+        status = "cloud_auth_required" if cloud_res.get("auth_error") else "partial"
+        raw_cerr = str(cloud_res.get("error") or "Google Drive cloud push failed").strip()
+        rem = str(cloud_res.get("remediation") or "").strip()
+        err_msg = f"{raw_cerr} | {rem}" if rem else raw_cerr
+    else:
+        status = "ok"
+        err_msg = None
+
+    cloud_error = (
+        str(cloud_res.get("error")).strip()
+        if isinstance(cloud_res, dict) and cloud_ok is False and cloud_res.get("error")
+        else None
+    )
+    cloud_error_code = (
+        str(cloud_res.get("error_code")).strip()
+        if isinstance(cloud_res, dict) and cloud_ok is False and cloud_res.get("error_code")
+        else None
+    )
+    remediation = (
+        str(cloud_res.get("remediation")).strip()
+        if isinstance(cloud_res, dict) and cloud_res.get("remediation")
+        else None
+    )
+
     return {
         "ok": ok,
-        "hub_root": str(Path(hub_root).expanduser().resolve()),
+        "local_ok": local_ok,
+        "cloud_ok": cloud_ok,
+        "status": status,
+        "hub_root": str(root_resolved),
         "latest_trade_date": build_res.get("latest_trade_date"),
         "manifest_sha256": build_res.get("manifest_sha256"),
+        "views_ready": views_ready,
+        "cloud_error": cloud_error,
+        "cloud_error_code": cloud_error_code,
+        "remediation": remediation,
+        "error": err_msg,
         "steps": {
             "build": build_res,
             "verify": verify_res,

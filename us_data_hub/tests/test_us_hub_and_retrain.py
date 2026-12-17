@@ -31,7 +31,6 @@ from us_centurion.run_centurion_live_on_colab import resolve_centurion_data_dir
 from us_data_hub.v1 import cli as us_cli
 from us_data_hub.v1.hub import (
     build_us_hub,
-    collect_us_hub_status,
     push_us_hub_to_gdrive,
     sync_daily_us_hub,
     verify_us_manifest,
@@ -340,3 +339,93 @@ def test_retrain_shell_scripts_no_silent_swallow_and_atomic_verify() -> None:
     assert "03_export_and_audit.py\" || true" not in cent_sh
     assert "cat_0940.cbm" in cent_sh and "gate_0940_5s.pt" in cent_sh and "lgb_h5.txt" in cent_sh
     assert "cp -a " not in cent_sh
+
+
+def test_us_hub_sync_daily_preserves_local_manifest_and_views_on_gdrive_auth_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    apex, cent = _make_sample_us_caches(tmp_path)
+    _write_pq(
+        apex / "pred_monotone_trees.parquet",
+        pd.DataFrame({"date": ["2026-12-15", "2026-12-16"], "symbol": ["AAPL", "AAPL"], "score": [0.1, 0.2]}),
+    )
+    _write_pq(
+        apex / "wide_close.parquet",
+        pd.DataFrame({"date": ["2026-12-15", "2026-12-16"], "AAPL": [224.0, 226.5], "MSFT": [435.0, 438.0]}),
+    )
+    hub = tmp_path / "us_hub_v1"
+
+    gdrive_attempts = 0
+
+    def _unauth_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal gdrive_attempts
+        gdrive_attempts += 1
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr="no credentials found: run 'gdrive auth login' to log in, or set GCLI_ACCESS_TOKEN",
+        )
+
+    client = GDriveClient(min_interval_sec=0.0, jitter_max_sec=0.0, runner=_unauth_runner, sleep_fn=lambda _: None)
+    res = sync_daily_us_hub(hub, apex_cache=apex, centurion_cache=cent, push_cloud=True, client=client)
+
+    # Local build + manifest verify + compatibility views MUST succeed & preserve latest_trade_date, with 0 retries
+    assert gdrive_attempts == 1
+    assert client.retry_count == 0
+    assert res["ok"] is False
+    assert res["local_ok"] is True
+    assert res["cloud_ok"] is False
+    assert res["status"] == "cloud_auth_required"
+    assert res["latest_trade_date"] == "2026-12-16"
+    assert res["views_ready"] == {"us_apex_cache": True, "us_centurion_cache": True}
+    assert res["steps"]["verify"]["ok"] is True
+    assert "no credentials found" in (res["cloud_error"] or "")
+    assert "gdrive auth login" in (res["remediation"] or "")
+
+    # CLI cloud-push --json also emits structured JSON instead of an uncaught traceback
+    rc = us_cli.main(["--hub-root", str(hub), "cloud-push", "--dry-run", "--json"])
+    dry_out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and dry_out["ok"] is True
+
+
+def test_build_us_hub_promotes_regular_view_file_over_stale_legacy(tmp_path: Path) -> None:
+    """P1-1 回归：views/us_centurion_cache 下尚未建软链的新普通文件在 build_us_hub 时应晋升入 gold/ 并转软链，不被旧 legacy 覆盖删除。"""
+    import os
+
+    apex = tmp_path / "us_apex_cache"
+    cent = tmp_path / "us_centurion_cache"
+    hub = tmp_path / "us_hub_v1"
+    apex.mkdir()
+    cent.mkdir()
+
+    # 1. 先建基础 hub
+    _write_pq(
+        cent / "centurion_ultra_daily.parquet",
+        pd.DataFrame({"date": ["2026-12-16"], "symbol": ["AAPL"], "score": [0.5]}),
+    )
+    _write_pq(
+        apex / "wide_close.parquet",
+        pd.DataFrame({"date": ["2026-12-16"], "AAPL": [226.5]}),
+    )
+    build_us_hub(hub, apex_cache=apex, centurion_cache=cent, use_lock=False)
+
+    # 2. 模拟 legacy 有旧文件，而早盘 09:35 向 views/ 直接写了较新的普通文件 live_vanguard_morning_signals.json
+    legacy_sig = cent / "live_vanguard_morning_signals.json"
+    legacy_sig.write_text(json.dumps({"d": "20261215", "candidates": []}), encoding="utf-8")
+    os.utime(legacy_sig, (1_700_000_000, 1_700_000_000))
+
+    view_sig = hub / "views" / "us_centurion_cache" / "live_vanguard_morning_signals.json"
+    assert not view_sig.exists()
+    view_sig.write_text(json.dumps({"d": "20261216", "candidates": [{"symbol": "JBL"}]}), encoding="utf-8")
+    os.utime(view_sig, (1_800_000_000, 1_800_000_000))
+
+    # 3. 16:50 build_us_hub 运行后：gold 拿到 20261216 新内容，views 转成指向 gold 的软链
+    build_us_hub(hub, apex_cache=apex, centurion_cache=cent, use_lock=False)
+    gold_sig = hub / "gold" / "us_centurion" / "live_vanguard_morning_signals.json"
+    assert gold_sig.is_file()
+    assert json.loads(gold_sig.read_text(encoding="utf-8"))["d"] == "20261216"
+    assert view_sig.is_symlink()
+    assert view_sig.resolve() == gold_sig.resolve()
+    assert json.loads(view_sig.read_text(encoding="utf-8"))["d"] == "20261216"
+

@@ -552,7 +552,7 @@ def test_pull_from_gdrive_direct_concurrent_and_integrity(tmp_path: Path) -> Non
 
 def test_pull_into_colab_mode_b_delta_and_column_projection(tmp_path: Path) -> None:
     hub = _make_sample_hub(tmp_path)
-    manifest = build_manifest(hub)
+    build_manifest(hub)
 
     # Simulated remote Colab filesystem
     colab_fs = tmp_path / "sim_colab_root"
@@ -994,6 +994,102 @@ def test_sync_daily_default_target_date_multiday_and_noop_skip(tmp_path: Path) -
     )
     assert res_heal["ok"] is True
     assert feat_calls == ["2026-12-18"]
+
+
+def test_gdrive_auth_preflight_env_bridging_custom_bin_and_sync_daily_decoupling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify GCLI_ACCESS_TOKEN / GDRIVE_ACCESS_TOKEN / GDRIVE_BIN support & local/cloud decoupling."""
+    # 1) Token bridging & probe_gdrive_auth fast-path (never exposes token secret)
+    auth_env = v2_cloud.probe_gdrive_auth(env={"GDRIVE_ACCESS_TOKEN": "tok_secret_xyz", "PATH": ""})
+    assert auth_env["ok"] is True
+    assert auth_env["authenticated"] is True
+    assert auth_env["source"] == "env_token"
+    assert "tok_secret_xyz" not in json.dumps(auth_env)
+
+    # 2) Unauthenticated bare gdrive auth status --json detection
+    def _unauth_status_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd[1:3] == ["auth", "status"]
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"authenticated": False, "token_file": "/tmp/fake_token.json"}),
+            stderr="",
+        )
+
+    auth_unauth = v2_cloud.probe_gdrive_auth(
+        gdrive_bin="/custom/bin/gdrive",
+        env={"PATH": "/usr/bin"},
+        runner=_unauth_status_runner,
+    )
+    assert auth_unauth["ok"] is False
+    assert auth_unauth["authenticated"] is False
+    assert auth_unauth["source"] == "unauthenticated"
+    assert auth_unauth["gdrive_bin"] == "/custom/bin/gdrive"
+    assert auth_unauth["token_file"] == "/tmp/fake_token.json"
+
+    # 3) Custom GDRIVE_BIN & GDRIVE_ACCESS_TOKEN -> GCLI_ACCESS_TOKEN forwarding in GDriveClient
+    seen_cmd_env: list[tuple[list[str], str]] = []
+
+    def _env_checking_runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        run_env = kw.get("env") or {}
+        seen_cmd_env.append((list(cmd), str(run_env.get("GCLI_ACCESS_TOKEN", ""))))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"files": []}), stderr="")
+
+    custom_client = GDriveClient(
+        min_interval_sec=0.0,
+        env={"GDRIVE_BIN": "/opt/custom/gdrive", "GDRIVE_ACCESS_TOKEN": "bridged_tok_123"},
+        runner=_env_checking_runner,
+    )
+    assert custom_client.search_folder("qlib_hub_v2") == []
+    assert seen_cmd_env[0][0][0] == "/opt/custom/gdrive"
+    assert seen_cmd_env[0][1] == "bridged_tok_123"
+
+    # 4) run_sync_daily decouples local Silver/Features/Manifest success from GDriveAuthError
+    hub = _make_sample_hub(tmp_path)
+    auth_calls = 0
+
+    def _no_cred_push(_root: Path, **_kw: Any) -> dict[str, Any]:
+        nonlocal auth_calls
+        auth_calls += 1
+        raise GDriveAuthError(
+            "gdrive authentication error: no credentials found: run 'gdrive auth login' to log in, or set GCLI_ACCESS_TOKEN"
+        )
+
+    res_partial = v2_cli.run_sync_daily(
+        hub,
+        target_date="2026-12-16",
+        no_cloud=False,
+        silver_update_fn=lambda **kw: {"ok": True, "target_date": kw["target_date"]},
+        features_update_fn=lambda **kw: {"ok": True, "target_date": kw["target_date"]},
+        cloud_push_fn=_no_cred_push,
+    )
+    assert auth_calls == 1
+    assert res_partial["ok"] is False
+    assert res_partial["local_ok"] is True
+    assert res_partial["cloud_ok"] is False
+    assert res_partial["status"] == "cloud_auth_required"
+    assert res_partial["target_date"] == "2026-12-16"
+    assert res_partial["steps"]["verify"]["ok"] is True
+    assert "gdrive auth login" in (res_partial["remediation"] or "")
+    assert "no credentials found" in (res_partial["cloud_error"] or "")
+
+    # 5) `cloud push --json` emits structured JSON (never empty stdout traceback) on GDriveAuthError
+    monkeypatch.setattr(
+        v2_cli,
+        "push_to_gdrive",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            GDriveAuthError("gdrive authentication error: no credentials found")
+        ),
+    )
+    rc = v2_cli.main(["--hub-root", str(hub), "cloud", "push", "--json"])
+    assert rc == 1
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is False
+    assert cli_out["status"] == "cloud_auth_required"
+    assert cli_out["auth_error"] is True
+    assert "gdrive auth login" in cli_out["remediation"]
+
 
 
 

@@ -1,6 +1,7 @@
 """US Apex Step 2: Engineer 80+ multimodal features, dump Qlib binary DB, and run factor IC/spread audit."""
 from __future__ import annotations
 
+import argparse
 import os
 import time
 from collections import Counter, defaultdict, deque
@@ -9,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 QLIB_DIR = Path("~/.qlib/qlib_data/us_apex").expanduser()
 HORIZONS = [1, 5, 10, 20, 40]
 
@@ -130,6 +131,13 @@ def dump_qlib_bin(panel: pd.DataFrame, calendar: pd.DatetimeIndex, univ_mask: pd
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="US Apex Step 3: Build features & dump Qlib DB")
+    parser.add_argument(
+        "--skip-audit",
+        action="store_true",
+        help="Skip diagnostic 2018-latest multi-horizon IC table computation during daily incremental refresh",
+    )
+    args, _ = parser.parse_known_args()
     t0 = time.time()
     open_m = pd.read_parquet(CACHE_DIR / "wide_open.parquet")
     high_m = pd.read_parquet(CACHE_DIR / "wide_high.parquet")
@@ -452,6 +460,10 @@ def main() -> None:
     panel.to_parquet(tmp_panel, index=False)
     tmp_panel.replace(CACHE_DIR / "us_apex_panel.parquet")
     dump_qlib_bin(panel, calendar, univ_s, feat_cols)
+
+    if args.skip_audit:
+        print(f"[Audit] Skipped full historical IC audit (--skip-audit, total step elapsed {time.time() - t0:.1f}s)")
+        return
 
     # --- Factor Audit v2 (2018 ~ latest) ---
     sub18 = panel[panel["date"] >= "2018-01-01"].copy()

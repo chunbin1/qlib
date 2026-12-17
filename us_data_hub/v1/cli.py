@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+from cn_data_hub.v2.cloud import GDRIVE_AUTH_REMEDIATION, GDriveAuthError, GDriveError, probe_gdrive_auth
 from us_data_hub.v1.hub import (
     DEFAULT_US_GDRIVE_FOLDER,
     DEFAULT_US_HUB_ROOT,
@@ -62,6 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cp.add_argument("--dry-run", action="store_true")
     p_cp.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_as = sub.add_parser("auth-status", help="Probe standalone gdrive CLI authentication status")
+    p_as.add_argument("--json", action="store_true", dest="cmd_json")
+
     return ap
 
 
@@ -104,15 +108,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.command == "cloud-push":
-        res = push_us_hub_to_gdrive(
-            hub_root,
-            folder_name=args.folder_name,
-            force=args.force,
-            dry_run=args.dry_run,
-            log_fn=log_fn,
-        )
+        try:
+            res = push_us_hub_to_gdrive(
+                hub_root,
+                folder_name=args.folder_name,
+                force=args.force,
+                dry_run=args.dry_run,
+                log_fn=log_fn,
+            )
+        except GDriveAuthError as exc:
+            res = {
+                "ok": False,
+                "status": "cloud_auth_required",
+                "error_code": "gdrive_auth_required",
+                "auth_error": True,
+                "cloud_error": str(exc),
+                "remediation": GDRIVE_AUTH_REMEDIATION,
+                "error": f"{exc} | {GDRIVE_AUTH_REMEDIATION}",
+            }
+        except GDriveError as exc:
+            res = {
+                "ok": False,
+                "status": "error",
+                "error_code": "gdrive_error",
+                "auth_error": False,
+                "cloud_error": str(exc),
+                "error": str(exc),
+            }
         _emit(res, as_json=as_json)
         return 0 if res.get("ok") else 1
+
+    if args.command == "auth-status":
+        res = probe_gdrive_auth()
+        _emit(res, as_json=as_json)
+        return 0 if res.get("authenticated") else 1
 
     ap.print_help()
     return 2
