@@ -35,7 +35,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+import shutil
+from typing import Any, Callable, Mapping, Sequence
 
 import pyarrow.parquet as pq
 import requests
@@ -45,10 +46,8 @@ from cn_data_hub.v2.contract import (
     DEFAULT_GDRIVE_FOLDER_NAME,
     DEFAULT_HOT_YEAR,
     DEFAULT_HUB_ROOT as _CONTRACT_HUB_ROOT,
-    DEFAULT_MANIFEST_PATH as _CONTRACT_MANIFEST_PATH,
     FEATURE_GROUP_ALIASES,
     HUB_V2_VERSION,
-    HubManifest,
     PARQUET_COMPRESSION,
     PARQUET_COMPRESSION_LEVEL,
     ShardEntry,
@@ -108,9 +107,27 @@ _AUTH_ERROR_PATTERNS: tuple[str, ...] = (
     "needs authentication",
     "no credentials found",
     "run gdrive auth login",
+    "run 'gdrive auth login'",
+    "gcli_access_token",
     "invalid_grant",
+    "token expired",
+    "token has been expired or revoked",
     "error 401",
+    "http 401",
     "unauthenticated",
+)
+
+GDRIVE_AUTH_REMEDIATION = (
+    "请在独立终端运行 'gdrive auth login' 完成持久化登录，"
+    "或在 .env 配置 GCLI_ACCESS_TOKEN（及可选 GDRIVE_BIN），"
+    "或在数据底座同步设置中关闭 cloud_push_enabled。"
+)
+
+_FALLBACK_GDRIVE_PATHS: tuple[Path, ...] = (
+    Path("/opt/homebrew/bin/gdrive"),
+    Path("/usr/local/bin/gdrive"),
+    Path.home() / ".local" / "bin" / "gdrive",
+    Path.home() / ".gemini" / "antigravity" / "bin" / "gdrive",
 )
 
 
@@ -519,6 +536,150 @@ def is_auth_error(output: str) -> bool:
     return any(pat in low for pat in _AUTH_ERROR_PATTERNS)
 
 
+def build_gdrive_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess env for bare ``gdrive`` CLI, bridging ``GDRIVE_ACCESS_TOKEN`` -> ``GCLI_ACCESS_TOKEN``.
+
+    Security guardrail: token values are NEVER logged or included in error strings.
+    """
+    eff_env = dict(os.environ if base_env is None else base_env)
+    gcli_tok = eff_env.get("GCLI_ACCESS_TOKEN", "").strip()
+    gdrive_tok = eff_env.get("GDRIVE_ACCESS_TOKEN", "").strip()
+    if not gcli_tok and gdrive_tok:
+        eff_env["GCLI_ACCESS_TOKEN"] = gdrive_tok
+    return eff_env
+
+
+def resolve_gdrive_bin(
+    gdrive_bin: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    search_fallbacks: bool = True,
+) -> str:
+    """Resolve ``gdrive`` executable path from explicit arg, ``GDRIVE_BIN`` env, ``PATH``, or standard locations."""
+    if gdrive_bin is not None and str(gdrive_bin).strip():
+        return str(Path(str(gdrive_bin).strip()).expanduser())
+    eff_env = os.environ if env is None else env
+    env_bin = str(eff_env.get("GDRIVE_BIN", "") or "").strip()
+    if env_bin:
+        return str(Path(env_bin).expanduser())
+    if shutil.which("gdrive", path=eff_env.get("PATH")) is not None:
+        return "gdrive"
+    if search_fallbacks:
+        for cand in _FALLBACK_GDRIVE_PATHS:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return "gdrive"
+
+
+def probe_gdrive_auth(
+    *,
+    gdrive_bin: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Fast (<50ms), zero-mutation preflight check for standalone ``gdrive`` credentials.
+
+    Checks ``GCLI_ACCESS_TOKEN`` / ``GDRIVE_ACCESS_TOKEN`` first (since ``gdrive auth status``
+    only inspects on-disk ``token.json``), then verifies binary availability and ``gdrive auth status --json``.
+    """
+    eff_env = build_gdrive_subprocess_env(env)
+    custom_runner = runner is not None
+    cmd0 = resolve_gdrive_bin(gdrive_bin, env=eff_env, search_fallbacks=not custom_runner)
+
+    if eff_env.get("GCLI_ACCESS_TOKEN", "").strip():
+        return {
+            "ok": True,
+            "authenticated": True,
+            "source": "env_token",
+            "gdrive_bin": cmd0,
+            "token_file": None,
+            "error": None,
+        }
+
+    if not custom_runner:
+        bin_exists = (
+            shutil.which("gdrive", path=eff_env.get("PATH")) is not None
+            if cmd0 == "gdrive"
+            else (Path(cmd0).is_file() and os.access(cmd0, os.X_OK))
+        )
+        if not bin_exists:
+            return {
+                "ok": False,
+                "authenticated": False,
+                "source": "missing_binary",
+                "gdrive_bin": cmd0,
+                "token_file": None,
+                "error": f"gdrive CLI binary not found ({cmd0!r}); set GDRIVE_BIN in .env or add gdrive to PATH",
+            }
+
+    eff_runner = runner or subprocess.run
+    cmd = [cmd0, "auth", "status", "--json"]
+    try:
+        if custom_runner:
+            proc = eff_runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=int(max(1.0, timeout_sec)),
+                check=False,
+            )
+        else:
+            proc = eff_runner(
+                cmd,
+                env=eff_env,
+                capture_output=True,
+                text=True,
+                timeout=int(max(1.0, timeout_sec)),
+                check=False,
+            )
+    except FileNotFoundError as exc:
+        return {
+            "ok": False,
+            "authenticated": False,
+            "source": "missing_binary",
+            "gdrive_bin": cmd0,
+            "token_file": None,
+            "error": f"gdrive CLI binary not found ({cmd0!r}): {exc}",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "authenticated": False,
+            "source": "timeout",
+            "gdrive_bin": cmd0,
+            "token_file": None,
+            "error": f"gdrive auth status timed out after {timeout_sec:.1f}s",
+        }
+
+    parsed = _parse_gdrive_json(proc.stdout or "")
+    token_file = str(parsed.get("token_file") or "").strip() or None if isinstance(parsed, dict) else None
+    authenticated = bool(isinstance(parsed, dict) and parsed.get("authenticated") is True)
+    if authenticated:
+        return {
+            "ok": True,
+            "authenticated": True,
+            "source": "token_file",
+            "gdrive_bin": cmd0,
+            "token_file": token_file,
+            "error": None,
+        }
+    combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part).strip()
+    return {
+        "ok": False,
+        "authenticated": False,
+        "source": "unauthenticated",
+        "gdrive_bin": cmd0,
+        "token_file": token_file,
+        "error": (
+            f"no credentials found (token_file={token_file or 'unset'}): "
+            "run 'gdrive auth login' to log in, or set GCLI_ACCESS_TOKEN"
+            if isinstance(parsed, dict)
+            else (combined or f"gdrive auth status exited with code {proc.returncode}")
+        ),
+    }
+
+
 def _parse_gdrive_json(stdout: str) -> Any:
     text = stdout.strip()
     if not text:
@@ -587,6 +748,8 @@ class GDriveClient:
     def __init__(
         self,
         *,
+        gdrive_bin: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
         backoff_schedule: Sequence[float] = DEFAULT_RATE_LIMIT_BACKOFF_SEC,
         jitter_max_sec: float = 3.0,
         min_interval_sec: float = 0.2,
@@ -600,6 +763,9 @@ class GDriveClient:
         self.jitter_max_sec = float(jitter_max_sec)
         self.min_interval_sec = float(min_interval_sec)
         self.timeout_sec = int(timeout_sec)
+        self._explicit_gdrive_bin = gdrive_bin
+        self._explicit_env = dict(env) if env is not None else None
+        self._has_custom_runner = runner is not None
         self._runner = runner or subprocess.run
         self._sleep = sleep_fn
         self._rand = rand_fn
@@ -607,6 +773,25 @@ class GDriveClient:
         self._last_call_monotonic: float = 0.0
         self.retry_count: int = 0
         self.call_count: int = 0
+
+    def _resolve_cmd_and_env(self) -> tuple[str, dict[str, str]]:
+        eff_env = build_gdrive_subprocess_env(self._explicit_env)
+        if self._explicit_gdrive_bin is not None or eff_env.get("GDRIVE_BIN", "").strip():
+            cmd0 = resolve_gdrive_bin(self._explicit_gdrive_bin, env=eff_env, search_fallbacks=False)
+        elif self._has_custom_runner:
+            cmd0 = "gdrive"
+        else:
+            cmd0 = resolve_gdrive_bin(None, env=eff_env, search_fallbacks=True)
+        return cmd0, eff_env
+
+    def probe_auth(self, *, timeout_sec: float = 5.0) -> dict[str, Any]:
+        """Inspect standalone ``gdrive`` authentication status without mutating Drive."""
+        return probe_gdrive_auth(
+            gdrive_bin=self._explicit_gdrive_bin,
+            env=self._explicit_env,
+            runner=self._runner if self._has_custom_runner else None,
+            timeout_sec=timeout_sec,
+        )
 
     def _validate_args(self, args: Sequence[str]) -> None:
         if len(args) < 2:
@@ -623,7 +808,8 @@ class GDriveClient:
 
     def run(self, args: Sequence[str], *, expect_json: bool = True) -> tuple[Any, str]:
         self._validate_args(args)
-        cmd = ["gdrive", *args]
+        cmd0, eff_env = self._resolve_cmd_and_env()
+        cmd = [cmd0, *args]
         if expect_json and "--json" not in cmd:
             cmd.append("--json")
 
@@ -637,13 +823,47 @@ class GDriveClient:
 
             self.call_count += 1
             self._last_call_monotonic = time.monotonic()
-            proc = self._runner(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_sec,
-                check=False,
-            )
+            try:
+                if self._has_custom_runner:
+                    if self._explicit_env is not None:
+                        try:
+                            proc = self._runner(
+                                cmd,
+                                env=eff_env,
+                                capture_output=True,
+                                text=True,
+                                timeout=self.timeout_sec,
+                                check=False,
+                            )
+                        except TypeError:
+                            proc = self._runner(
+                                cmd,
+                                capture_output=True,
+                                text=True,
+                                timeout=self.timeout_sec,
+                                check=False,
+                            )
+                    else:
+                        proc = self._runner(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=self.timeout_sec,
+                            check=False,
+                        )
+                else:
+                    proc = self._runner(
+                        cmd,
+                        env=eff_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.timeout_sec,
+                        check=False,
+                    )
+            except FileNotFoundError as exc:
+                raise GDriveError(
+                    f"gdrive CLI binary not found ({cmd0!r}): install gdrive or set GDRIVE_BIN in .env ({exc})"
+                ) from exc
             combined = "\n".join(part for part in (proc.stderr, proc.stdout) if part).strip()
 
             if proc.returncode == 0 and not is_rate_limit_or_transient(proc.stderr or ""):

@@ -24,7 +24,13 @@ from typing import Any, Callable, Sequence
 import pyarrow.parquet as pq
 
 from cn_data_hub.io import StoreLock, load_json, save_json_atomic
-from cn_data_hub.v2.cloud import GDriveClient, compute_sha256
+from cn_data_hub.v2.cloud import (
+    GDRIVE_AUTH_REMEDIATION,
+    GDriveAuthError,
+    GDriveClient,
+    GDriveError,
+    compute_sha256,
+)
 
 SCHEMA_VERSION = "us_hub_v1.manifest.v1"
 DEFAULT_US_HUB_ROOT = Path(
@@ -649,20 +655,100 @@ def sync_daily_us_hub(
         use_lock=True,
     )
     verify_res = verify_us_manifest(hub_root)
+    root_resolved = Path(hub_root).expanduser().resolve()
+    views_ready = {
+        "us_apex_cache": (
+            root_resolved / "views" / "us_apex_cache" / "pred_monotone_trees.parquet"
+        ).is_file(),
+        "us_centurion_cache": (
+            root_resolved / "views" / "us_centurion_cache" / "centurion_ultra_daily.parquet"
+        ).is_file(),
+    }
+    local_ok = bool(build_res.get("ok") and verify_res.get("ok"))
     cloud_res: dict[str, Any] | None = None
-    if push_cloud and verify_res.get("ok"):
-        cloud_res = push_us_hub_to_gdrive(
-            hub_root,
-            client=client,
-            dry_run=dry_run,
-            log_fn=log_fn,
+    if push_cloud and local_ok:
+        eff_client = client or GDriveClient(log_fn=log_fn)
+        try:
+            cloud_res = push_us_hub_to_gdrive(
+                hub_root,
+                client=eff_client,
+                dry_run=dry_run,
+                log_fn=log_fn,
+            )
+        except GDriveAuthError as exc:
+            cloud_res = {
+                "ok": False,
+                "status": "cloud_auth_required",
+                "error_code": "gdrive_auth_required",
+                "auth_error": True,
+                "error": str(exc),
+                "remediation": GDRIVE_AUTH_REMEDIATION,
+                "uploaded": [],
+                "updated": [],
+                "skipped": [],
+                "gdrive_calls": eff_client.call_count,
+                "gdrive_retries": eff_client.retry_count,
+            }
+        except GDriveError as exc:
+            cloud_res = {
+                "ok": False,
+                "status": "cloud_error",
+                "error_code": "gdrive_error",
+                "auth_error": False,
+                "error": str(exc),
+                "uploaded": [],
+                "updated": [],
+                "skipped": [],
+                "gdrive_calls": eff_client.call_count,
+                "gdrive_retries": eff_client.retry_count,
+            }
+
+    cloud_ok: bool | None = None if cloud_res is None else bool(cloud_res.get("ok"))
+    ok = bool(local_ok and (cloud_ok is not False))
+    if not local_ok:
+        status = "error"
+        err_msg: str | None = (
+            str(verify_res.get("error") or build_res.get("error") or "").strip()
+            or "US Hub v1 local build or manifest verification failed"
         )
-    ok = bool(build_res.get("ok") and verify_res.get("ok") and (cloud_res is None or cloud_res.get("ok")))
+    elif cloud_ok is False and isinstance(cloud_res, dict):
+        status = "cloud_auth_required" if cloud_res.get("auth_error") else "partial"
+        raw_cerr = str(cloud_res.get("error") or "Google Drive cloud push failed").strip()
+        rem = str(cloud_res.get("remediation") or "").strip()
+        err_msg = f"{raw_cerr} | {rem}" if rem else raw_cerr
+    else:
+        status = "ok"
+        err_msg = None
+
+    cloud_error = (
+        str(cloud_res.get("error")).strip()
+        if isinstance(cloud_res, dict) and cloud_ok is False and cloud_res.get("error")
+        else None
+    )
+    cloud_error_code = (
+        str(cloud_res.get("error_code")).strip()
+        if isinstance(cloud_res, dict) and cloud_ok is False and cloud_res.get("error_code")
+        else None
+    )
+    remediation = (
+        str(cloud_res.get("remediation")).strip()
+        if isinstance(cloud_res, dict) and cloud_res.get("remediation")
+        else None
+    )
+
     return {
         "ok": ok,
-        "hub_root": str(Path(hub_root).expanduser().resolve()),
+        "local_ok": local_ok,
+        "cloud_ok": cloud_ok,
+        "status": status,
+        "hub_root": str(root_resolved),
         "latest_trade_date": build_res.get("latest_trade_date"),
         "manifest_sha256": build_res.get("manifest_sha256"),
+        "views_ready": views_ready,
+        "cloud_error": cloud_error,
+        "cloud_error_code": cloud_error_code,
+        "remediation": remediation,
+        "error": err_msg,
         "steps": {
             "build": build_res,
             "verify": verify_res,
