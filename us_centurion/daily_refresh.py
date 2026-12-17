@@ -218,6 +218,7 @@ def run_post_close(
             env = dict(os.environ)
             env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
             env["OMP_NUM_THREADS"] = "1"
+            env["QLIB_SKIP_SIGNAL_HEALTH"] = "1"
             apex_timeout = max(60, int(os.environ.get("CBQ_US_APEX_REFRESH_TIMEOUT_SEC", "1200")))
             subprocess.run(
                 [sys.executable, str(apex_refresh), "--expected-date", expected_d],
@@ -681,11 +682,13 @@ def main() -> None:
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     lock_file = CACHE_DIR / ".daily_refresh.lock"
+    post_close_ok = False
     with lock_file.open("w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if args.mode == "post_close":
             try:
                 res = run_post_close(as_of=args.as_of, skip_apex_refresh=bool(args.skip_apex_refresh))
+                post_close_ok = True
             except StaleSignalError:
                 raise SystemExit(2)
         else:
@@ -695,6 +698,13 @@ def main() -> None:
                 live_strict=bool(args.live_strict),
                 include_vanguard_long=bool(args.include_vanguard_long),
             )
+    if post_close_ok and os.environ.get("QLIB_SKIP_SIGNAL_HEALTH") != "1":
+        try:
+            from signal_health.runner import build_signal_health_report
+
+            build_signal_health_report()
+        except Exception:
+            pass
     print(json.dumps(res, ensure_ascii=False))
 
 

@@ -451,6 +451,7 @@ def score_live_m1_dates_from_hub(
     ends = np.concatenate((chg, [len(dates_ns)]))
 
     comp_z: list[np.ndarray] = []
+    comp_map: dict[str, np.ndarray] = {}
     for comp in meta["blend_components"]:
         comp_models = [
             m for m in meta["models"]
@@ -473,9 +474,33 @@ def score_live_m1_dates_from_hub(
             sd = float(np.std(blk))
             z_arr[s:e] = np.clip((blk - mu) / max(sd, 1e-10), -3.0, 3.0) if sd > 1e-10 else 0.0
         comp_z.append(z_arr)
+        comp_map[str(comp)] = raw_p.astype(np.float32)
 
     blend = (sum(comp_z) / float(len(comp_z))).astype(np.float32)
-    return pd.DataFrame({"date": df["date"].values, "code": df["code"].astype(str).values, "focal_minesweep_blend": blend})
+    out_df = pd.DataFrame({"date": df["date"].values, "code": df["code"].astype(str).values, "focal_minesweep_blend": blend})
+    # 顺手将全截面实盘打分追加至信号健康目录（仅非测试环境且真实 hub_root，零额外推理耗时）
+    if (
+        os.environ.get("CBQ_ENV", "").lower() != "test"
+        and Path(hub_root).resolve() == DEFAULT_HUB_ROOT.resolve()
+    ):
+        try:
+            from signal_health.live_scores import append_live_scores
+
+            health_df = out_df.copy()
+            for cname, carr in comp_map.items():
+                health_df[cname] = carr
+            for dt_val, grp in health_df.groupby("date"):
+                append_live_scores(
+                    "cn_micro_m1",
+                    dt_val,
+                    grp,
+                    symbol_col="code",
+                    score_col="focal_minesweep_blend",
+                    sub_cols=list(comp_map.keys()),
+                )
+        except Exception:
+            pass
+    return out_df
 
 
 # ---------------------------------------------------------------------------
@@ -1791,6 +1816,37 @@ def export_star_c3_k6_catalyst_etf(
         + 0.30 * cs_rank_pct(pf["pit_np_accel"], star_liq30).fillna(0.5)
     ).astype("float32")
     v4_cat_sig = (0.80 * v4_sig + 0.20 * cat_b).where(v4_sig.notna()).astype("float32")
+    # 顺手将最近 5 个交易日的科创板 C3 同源三模型集成 v4_sig 及 3 个子分支追加至信号健康目录
+    if (
+        os.environ.get("CBQ_ENV", "").lower() != "test"
+        and Path(hub_root).resolve() == DEFAULT_HUB_ROOT.resolve()
+        and Path(out_root).resolve() == DEFAULT_OUT_ROOT.resolve()
+    ):
+        try:
+            from signal_health.live_scores import append_live_scores
+
+            for dt_ts in cal[-5:]:
+                row_s = v4_sig.loc[dt_ts].dropna()
+                if len(row_s) >= 30:
+                    day_frame = pd.DataFrame(
+                        {
+                            "code": row_s.index.astype(str),
+                            "score": row_s.values,
+                            "star_plus_5d": oof_plus.loc[dt_ts].reindex(row_s.index).values if dt_ts in oof_plus.index else np.nan,
+                            "dual20_plus_20d": oof_d20.loc[dt_ts].reindex(row_s.index).values if dt_ts in oof_d20.index else np.nan,
+                            "dual20_pure_5d": oof_pure.loc[dt_ts].reindex(row_s.index).values if dt_ts in oof_pure.index else np.nan,
+                        }
+                    )
+                    append_live_scores(
+                        "cn_star_c3",
+                        dt_ts,
+                        day_frame,
+                        symbol_col="code",
+                        score_col="score",
+                        sub_cols=["star_plus_5d", "dual20_plus_20d", "dual20_pure_5d"],
+                    )
+        except Exception:
+            pass
     buy_elig = (star_liq30 & v4_cat_sig.notna()).fillna(False)
     hold_ok = ((c_store.amount_yuan > 0) & (~c_store.is_st) & (~c_store.exact_pit_fin_risk)).fillna(False)
 
@@ -2112,6 +2168,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-root", default=str(DEFAULT_OUT_ROOT))
     ap.add_argument("--history-days", type=int, default=20)
     ap.add_argument("--skip-backtest", action="store_true", help="Skip regenerating backtest_summary.json if present")
+    ap.add_argument("--skip-health", action="store_true", help="Skip refreshing ~/.qlib/signal_health.json")
     ap.add_argument("--json", action="store_true", help="Print structured JSON output")
     args = ap.parse_args(argv)
 
@@ -2123,6 +2180,19 @@ def main(argv: list[str] | None = None) -> int:
         history_days=args.history_days,
         skip_backtest=args.skip_backtest,
     )
+    if (
+        not args.skip_health
+        and args.strategy == "all"
+        and os.environ.get("CBQ_ENV", "").lower() != "test"
+        and Path(args.hub_root).resolve() == DEFAULT_HUB_ROOT.resolve()
+        and Path(args.out_root).resolve() == DEFAULT_OUT_ROOT.resolve()
+    ):
+        try:
+            from signal_health.runner import build_signal_health_report
+
+            build_signal_health_report()
+        except Exception:
+            pass
     if args.json:
         print(json.dumps(summary, ensure_ascii=False))
     else:

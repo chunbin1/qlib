@@ -1161,7 +1161,9 @@ def main() -> None:
                     },
                 )
                 print(f"[DONE] US Apex daily_refresh finished in {time.time() - t_all:.1f}s", flush=True)
+            health_refresh_ok = True
         except StaleSignalError as exc:
+            health_refresh_ok = False
             _write_lock_meta(
                 lock_fh,
                 {
@@ -1179,6 +1181,13 @@ def main() -> None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         finally:
             lock_fh.close()
+    if locals().get("health_refresh_ok") and os.environ.get("QLIB_SKIP_SIGNAL_HEALTH") != "1":
+        try:
+            from signal_health.runner import build_signal_health_report
+
+            build_signal_health_report()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
