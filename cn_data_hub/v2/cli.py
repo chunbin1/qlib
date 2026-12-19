@@ -18,9 +18,12 @@ import argparse
 import importlib
 import inspect
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Sequence
+
+from cn_data_hub.v2.contract import DEFAULT_BRONZE_5M_DIR
 
 from cn_data_hub.v2.cloud import (
     DEFAULT_COLAB_SCRATCH_DIR,
@@ -187,6 +190,9 @@ def run_sync_daily(
     silver_update_fn: Any = None,
     features_update_fn: Any = None,
     cloud_push_fn: Any = None,
+    sync_micro_5m: bool | None = None,
+    micro_5m_sync_fn: Any = None,
+    bronze_5m_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
 ) -> dict[str, Any]:
     """Run one-shot daily chain: silver update -> features update -> manifest verify -> hot cloud push."""
     root = Path(hub_root).expanduser()
@@ -272,12 +278,47 @@ def run_sync_daily(
                 "results": per_day_results,
             }
 
+    # Optional non-blocking 5m microstructure incremental sync (NEVER fails daily sync!)
+    eff_sync_5m = (
+        bool(sync_micro_5m)
+        if sync_micro_5m is not None
+        else os.environ.get("HUB_V2_SYNC_MICRO_5M", "").strip().lower() in ("1", "true", "yes")
+    )
+    micro_5m_res: dict[str, Any] | None = None
+    if eff_sync_5m:
+        try:
+            if micro_5m_sync_fn is not None:
+                raw_5m = micro_5m_sync_fn(
+                    hub_root=root,
+                    bronze_dir=Path(bronze_5m_dir).expanduser(),
+                    end_date=eff_date,
+                )
+            else:
+                raw_5m = _call_optional_module_fn(
+                    "cn_data_hub.v2.micro_5m",
+                    ("sync_micro_5m_from_xtdata",),
+                    {
+                        "hub_root": root,
+                        "bronze_dir": Path(bronze_5m_dir).expanduser(),
+                        "end_date": eff_date,
+                        "update_manifest": False,
+                    },
+                )
+            micro_5m_res = raw_5m if isinstance(raw_5m, dict) else {"ok": True, "result": str(raw_5m)}
+        except Exception as exc:
+            micro_5m_res = {
+                "ok": False,
+                "status": "non_blocking_error",
+                "error": str(exc),
+            }
+
     manifest = build_manifest(root, preserve_existing=True, write=True, gdrive_folder_name=folder_name)
     verify_res = verify_manifest(root)
 
     steps: dict[str, Any] = {
         "silver": silver_res if isinstance(silver_res, dict) else {"result": str(silver_res)},
         "features": feat_res if isinstance(feat_res, dict) else {"result": str(feat_res)},
+        "micro_5m": micro_5m_res,
         "manifest": {
             "manifest_sha256": manifest.get("manifest_sha256"),
             "summary": manifest.get("summary"),
@@ -516,6 +557,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_fu.add_argument("--lookback-days", type=int, default=140)
     p_fu.add_argument("--json", action="store_true", dest="cmd_json")
 
+    # micro-5m (Bronze -> Silver micro_5m_daily -> Gold fg_micro_5m)
+    p_m5 = sub.add_parser("micro-5m", help="5-minute microstructure lake commands (fg_micro_5m)")
+    m5_sub = p_m5.add_subparsers(dest="micro_5m_cmd", required=True)
+    p_m5b = m5_sub.add_parser("build", help="Full Bronze -> Silver/Gold fg_micro_5m historical build")
+    p_m5b.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_5M_DIR))
+    p_m5b.add_argument("--start-year", type=int, default=2018)
+    p_m5b.add_argument("--emit-start", default="2019-01-02")
+    p_m5b.add_argument("--hot-year", type=int, default=2026)
+    p_m5b.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after build")
+    p_m5b.add_argument("--json", action="store_true", dest="cmd_json")
+
+    p_m5s = m5_sub.add_parser("sync-xtdata", help="Read-only MiniQMT xtdata 5m backfill & daily incremental sync")
+    p_m5s.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_5M_DIR))
+    p_m5s.add_argument("--start-date", default=None, help="Inclusive start date YYYY-MM-DD (default: day after latest Silver 5m)")
+    p_m5s.add_argument("--end-date", default=None, help="Inclusive end date YYYY-MM-DD (default: latest Hub-v2 equity date)")
+    p_m5s.add_argument("--ssh-host", default="win-gpu")
+    p_m5s.add_argument("--win-python", default=None)
+    p_m5s.add_argument("--hot-year", type=int, default=2026)
+    p_m5s.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after sync")
+    p_m5s.add_argument("--json", action="store_true", dest="cmd_json")
+
     # sync-daily
     p_sd = sub.add_parser(
         "sync-daily",
@@ -523,6 +585,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sd.add_argument("--target-date", default=None, help="Target trade date YYYY-MM-DD (default: latest)")
     p_sd.add_argument("--lookback-days", type=int, default=140, help="Trailing lookback days for features update")
+    p_sd.add_argument("--with-micro-5m", action="store_true", help="Also run non-blocking 5m xtdata incremental sync")
+    p_sd.add_argument("--bronze-5m-dir", default=str(DEFAULT_BRONZE_5M_DIR))
     p_sd.add_argument("--no-cloud", action="store_true", help="Skip Google Drive hot push")
     p_sd.add_argument("--folder-name", default=DEFAULT_GDRIVE_FOLDER)
     p_sd.add_argument("--dry-run", action="store_true", help="Dry-run cloud push step")
@@ -691,6 +755,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit(payload, as_json=as_json)
         return 0
 
+    if args.command == "micro-5m":
+        from cn_data_hub.v2.micro_5m import build_all_micro_5m, sync_micro_5m_from_xtdata
+
+        if args.micro_5m_cmd == "build":
+            res = build_all_micro_5m(
+                bronze_dir=args.bronze_dir,
+                hub_root=hub_root,
+                start_year=args.start_year,
+                emit_start_date=args.emit_start,
+                hot_year=args.hot_year,
+                log_fn=log_fn,
+            )
+            if args.update_manifest and res.get("ok"):
+                m = build_manifest(hub_root, preserve_existing=True, write=True)
+                res["manifest_sha256"] = m.get("manifest_sha256")
+            _emit(res, as_json=as_json)
+            return 0 if res.get("ok") else 1
+        res = sync_micro_5m_from_xtdata(
+            hub_root=hub_root,
+            bronze_dir=args.bronze_dir,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            ssh_host=args.ssh_host,
+            win_python=args.win_python,
+            hot_year=args.hot_year,
+            update_manifest=args.update_manifest,
+        )
+        _emit(res, as_json=as_json)
+        return 0 if res.get("ok") else 1
+
     if args.command == "sync-daily":
         res = run_sync_daily(
             hub_root,
@@ -700,6 +794,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             folder_name=args.folder_name,
             dry_run=args.dry_run,
             log_fn=log_fn,
+            sync_micro_5m=True if args.with_micro_5m else None,
+            bronze_5m_dir=args.bronze_5m_dir,
         )
         _emit(res, as_json=as_json, human_fn=_fmt_sync_daily)
         return 0 if res.get("ok") else 1

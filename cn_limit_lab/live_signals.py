@@ -58,6 +58,7 @@ for _p in (T0_DIR, CATALYST_DIR, MICRO_DIR, REPO_ROOT):
 
 from cn_data_hub import io as hub_io
 from cn_data_hub.v2.legacy_views import project_star_picker_view
+from cn_data_hub.v2.micro_5m import MICRO_5M_CORE8_COLS
 from cn_data_hub.v2.query import HubStore
 
 DEFAULT_HUB_ROOT = Path("/Users/lee/.qlib/hub_v2")
@@ -119,6 +120,25 @@ STRATEGY_SPECS: dict[str, dict[str, Any]] = {
         "defensive_mode": "etf_gold_nasdaq_bond",
         "pool_label": "真总市值安全底400(上市≥3年·ADV≥2000万)",
         "description": "Colab Full106 Focal两阶段左尾排雷剔除最差45%，在Bot400(ADV≥2000万)纯小市值选K=6(缓冲18·周度20%再平衡收割)，叠加急刹+恐慌衰竭V反状态机与黄金/纳指/十年国债ETF防守袖口。",
+    },
+    "micro_m2_microsoft_k6_etf": {
+        "key": "micro_m2_microsoft_k6_etf",
+        "version": "hub_v2",
+        "name": "★ 5m排雷旗舰 · M2 MicroSoft · K6整手 · 急刹+跨资产ETF",
+        "short_label": "M2 MicroSoft·5m排雷K6",
+        "tagline": "5m排雷旗舰",
+        "recommended": True,
+        "trainable": True,
+        "default_capital": 250_000.0,
+        "min_comm": 5.0,
+        "topk": 6,
+        "buffer_rank": 18,
+        "rebalance_period": 5,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:35",
+        "defensive_mode": "etf_gold_nasdaq_bond",
+        "pool_label": "真总市值安全底400(上市≥3年·ADV≥2000万·5m微观排雷)",
+        "description": "85% Full106 Focal日线排雷 + 15% 零ML 8因子5m微观左尾排雷塔(尾盘偷袭/爆量HHI/僵死bar/偏度/VWAP透支)，在Bot400(ADV≥2000万)剔除最差45%后选K=6(缓冲18·周度20%再平衡收割)，叠加C4急刹V反+黄金/纳指/十年国债ETF防守；当日5m覆盖<80%自动回退100% FocalMS。",
     },
     "micro_r1_rule_k6_etf": {
         "key": "micro_r1_rule_k6_etf",
@@ -682,6 +702,8 @@ def build_trades_from_daily_targets(
     buf = int(spec.get("buffer_rank", 18))
     if strategy_key == "micro_m1_focal_k6_etf":
         stock_buy_prefix = "Bot400 Focal排雷安全池小市值调入"
+    elif strategy_key == "micro_m2_microsoft_k6_etf":
+        stock_buy_prefix = "Bot400 M2 MicroSoft(85%Focal+15%5m排雷)安全池小市值调入"
     elif strategy_key == "micro_r1_rule_k6_etf":
         stock_buy_prefix = "Bot400 低关注度纯规则安全池调入"
     elif strategy_key == "star_c3_k6_catalyst_etf":
@@ -1169,10 +1191,103 @@ def _write_strategy_outputs(
         "trades_path": str(out_dir / "trades.json"),
         "backtest_summary_path": str(out_dir / "backtest_summary.json"),
     }
+    if isinstance(model_meta, dict) and "micro_5m_fallback" in model_meta:
+        latest_payload["micro_5m_fallback"] = bool(model_meta["micro_5m_fallback"])
+        latest_payload["micro_5m_latest_coverage"] = model_meta.get("micro_5m_latest_coverage")
+        latest_payload["micro_5m_max_date"] = model_meta.get("micro_5m_max_date")
     hub_io.save_json_atomic(out_dir / "latest.json", latest_payload)
     if backtest_payload is not None:
         hub_io.save_json_atomic(out_dir / "backtest_summary.json", backtest_payload)
     return latest_payload
+
+
+def build_m2_zero_ml_5m_composite(
+    fg_5m_df: pd.DataFrame | None,
+    cal: pd.DatetimeIndex,
+    codes: list[str],
+    pm_base: np.ndarray,
+    *,
+    min_factors: int = 4,
+) -> np.ndarray:
+    """Strictly IS-locked (2020-2022) 8-factor zero-ML 5m mine-sweeping composite (all sign = -1).
+
+    Computes equal-weight cross-sectional percentile rank of ``-f_k`` inside ``pm_base`` (Bot400 20M)
+    per trading day, requiring at least ``min_factors`` finite factors per stock-day.
+    """
+    from micro_limit_engine import cs_rank_pct_np
+    from run_axis_b_hybrid import pivot_pred_col
+
+    n_cal, n_stocks = len(cal), len(codes)
+    if fg_5m_df is None or fg_5m_df.empty:
+        return np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
+
+    df = fg_5m_df
+    if not pd.api.types.is_datetime64_any_dtype(df["date"]):
+        df = df.copy()
+        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+    elif getattr(df["date"].dt, "tz", None) is not None:
+        df = df.copy()
+        df["date"] = df["date"].dt.tz_localize(None)
+
+    acc = np.zeros((n_cal, n_stocks), dtype=np.float64)
+    cnt = np.zeros((n_cal, n_stocks), dtype=np.float64)
+    for col in MICRO_5M_CORE8_COLS:
+        if col not in df.columns:
+            continue
+        mat = pivot_pred_col(df, col, cal, codes)
+        rk = cs_rank_pct_np(-mat, pm_base)
+        fin = np.isfinite(rk)
+        acc[fin] += rk[fin]
+        cnt[fin] += 1.0
+    out = np.where(cnt >= float(min_factors), acc / np.maximum(cnt, 1.0), np.nan).astype(np.float32)
+    return out
+
+
+def blend_m2_microsoft_signal(
+    fms: np.ndarray,
+    score_5m: np.ndarray | None,
+    pm_base: np.ndarray,
+    *,
+    w_daily: float = 0.85,
+    w_5m: float = 0.15,
+    min_coverage: float = 0.80,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Blend ``0.85 * Z(FocalMS) + 0.15 * Z(score_5m)`` per day with graceful ``<80%`` fallback.
+
+    Strictly cross-sectional per day (0.0 truncation diff guaranteed):
+    - On days where ``valid_5m / bot400 >= min_coverage``: returns ``w_daily * Z(fms) + w_5m * Z(score_5m)``.
+    - On days where 5m data is absent or coverage ``< min_coverage``: safely falls back to ``Z(fms)``
+      (100% FocalMS ranking preserved) and sets ``fallback_mask[t] = True``.
+    """
+    from micro_limit_engine import cs_zscore_np
+
+    n_cal, n_stocks = fms.shape
+    has_b = np.isfinite(fms)
+    zb = np.nan_to_num(cs_zscore_np(fms, pm_base, clip=3.0), nan=0.0).astype(np.float32)
+
+    pool_cnt = np.sum(pm_base, axis=1)
+    if score_5m is None:
+        valid_5m_cnt = np.zeros(n_cal, dtype=np.int64)
+        z5 = np.zeros_like(zb)
+    else:
+        valid_5m_cnt = np.sum(pm_base & np.isfinite(score_5m), axis=1)
+        z5 = np.nan_to_num(cs_zscore_np(score_5m, pm_base, clip=3.0), nan=0.0).astype(np.float32)
+
+    coverage_by_day = np.where(pool_cnt > 0, valid_5m_cnt / np.maximum(pool_cnt, 1), 0.0).astype(np.float64)
+    fallback_mask = (pool_cnt == 0) | (coverage_by_day < float(min_coverage))
+
+    blended_core = np.where(
+        fallback_mask[:, None],
+        zb,
+        (float(w_daily) * zb + float(w_5m) * z5).astype(np.float32),
+    )
+    sig = np.where(has_b, blended_core, np.nan).astype(np.float32)
+    return sig, {
+        "coverage_by_day": coverage_by_day,
+        "fallback_mask": fallback_mask,
+        "pool_cnt": pool_cnt,
+        "valid_5m_cnt": valid_5m_cnt,
+    }
 
 
 def export_micro_m1_or_r1(
@@ -1226,7 +1341,7 @@ def export_micro_m1_or_r1(
     etf_w_np = build_causal_etf_sleeve_weights(store, "gold_nasdaq_trend_bond", rebal_freq=5)
 
     model_meta: dict[str, Any] = {}
-    if strategy_key == "micro_m1_focal_k6_etf":
+    if strategy_key in ("micro_m1_focal_k6_etf", "micro_m2_microsoft_k6_etf"):
         oof_df = pd.read_parquet(DEFAULT_M1_OOF_PQ, columns=["date", "code", "focal_minesweep_blend"])
         oof_df["date"] = pd.to_datetime(oof_df["date"]).dt.tz_localize(None)
         oof_valid_df = oof_df[np.isfinite(oof_df["focal_minesweep_blend"].to_numpy(dtype=np.float64, na_value=np.nan))]
@@ -1241,8 +1356,61 @@ def export_micro_m1_or_r1(
             model_meta = json.loads((DEFAULT_M1_MODEL_DIR / "live_meta.json").read_text(encoding="utf-8"))
 
         fms = pivot_pred_col(pred_all, "focal_minesweep_blend", store.cal, store.codes)
-        pm = pools_20m["bot400"] & np.isfinite(fms)
-        rk_fms = np.nan_to_num(cs_rank_pct_np(fms, pm), nan=0.5).astype(np.float32)
+        if strategy_key == "micro_m2_microsoft_k6_etf":
+            fg_5m_df: pd.DataFrame | None = None
+            micro_5m_max_date: str | None = None
+            try:
+                if (hs.features_dir / "fg_micro_5m").is_dir():
+                    loaded_5m = hs.load_features(
+                        groups=["fg_micro_5m"],
+                        columns=list(MICRO_5M_CORE8_COLS),
+                        end=eff_end,
+                    )
+                    if isinstance(loaded_5m, pd.DataFrame) and not loaded_5m.empty:
+                        fg_5m_df = loaded_5m
+                        micro_5m_max_date = pd.to_datetime(fg_5m_df["date"]).max().strftime("%Y-%m-%d")
+            except Exception as exc:
+                print(
+                    f"[M2 MicroSoft][WARN] Failed loading fg_micro_5m ({exc}); falling back to 100% FocalMS.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            score_5m = build_m2_zero_ml_5m_composite(fg_5m_df, store.cal, store.codes, pools_20m["bot400"])
+            sig_for_sweep, diag_5m = blend_m2_microsoft_signal(
+                fms, score_5m, pools_20m["bot400"], w_daily=0.85, w_5m=0.15, min_coverage=0.80
+            )
+            last_idx = len(store.cal) - 1
+            latest_fb = bool(diag_5m["fallback_mask"][last_idx]) if last_idx >= 0 else True
+            latest_cov = float(diag_5m["coverage_by_day"][last_idx]) if last_idx >= 0 else 0.0
+            recent_start = max(0, len(store.cal) - max(1, history_days))
+            recent_fb_dates = [
+                store.cal[i].strftime("%Y-%m-%d")
+                for i in range(recent_start, len(store.cal))
+                if bool(diag_5m["fallback_mask"][i])
+            ]
+            if latest_fb:
+                print(
+                    f"[M2 MicroSoft][WARN] 5m coverage on {eff_end} is {latest_cov:.1%} (<80.0%); "
+                    f"gracefully fell back to 100% FocalMS (fg_micro_5m max_date={micro_5m_max_date}).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            model_meta = {
+                **model_meta,
+                "strategy_alias": "M2 MicroSoft (ZeroML5m_85_15)",
+                "micro_5m_blend_weights": {"daily_focal_ms": 0.85, "zero_ml_5m": 0.15},
+                "micro_5m_core8_cols": list(MICRO_5M_CORE8_COLS),
+                "micro_5m_min_coverage": 0.80,
+                "micro_5m_fallback": latest_fb,
+                "micro_5m_latest_coverage": round(latest_cov, 4),
+                "micro_5m_max_date": micro_5m_max_date,
+                "micro_5m_fallback_dates_recent": recent_fb_dates,
+            }
+        else:
+            sig_for_sweep = fms
+
+        pm = pools_20m["bot400"] & np.isfinite(sig_for_sweep)
+        rk_fms = np.nan_to_num(cs_rank_pct_np(sig_for_sweep, pm), nan=0.5).astype(np.float32)
         el_np = pm & (rk_fms >= 0.45)
         sc_np = np.where(el_np, facs["neg_mv"], np.nan).astype(np.float32)
         hm_np = pools_20m["hold_safe"]
@@ -1261,7 +1429,7 @@ def export_micro_m1_or_r1(
         model_meta = {"mode": "zero_ml_pure_rule", "pit_source": "hub_v2.fg_pit_fundamental"}
 
     assert store.etfs is not None
-    pool_mask_base = pools_20m["bot400"] if strategy_key == "micro_m1_focal_k6_etf" else pools_10m["bot400"]
+    pool_mask_base = pools_20m["bot400"] if strategy_key in ("micro_m1_focal_k6_etf", "micro_m2_microsoft_k6_etf") else pools_10m["bot400"]
     picks_by_date = simulate_stateful_daily_targets_micro(
         store.cal, store.codes, sc_np, el_np, hm_np, store.raw_close, exp_s,
         store.etfs.codes, etf_w_np, store.etfs.raw_close,
@@ -2103,7 +2271,8 @@ def export_strategy_signals(
 
     names_map = load_security_names(h_root)
     shared_micro_store = None
-    if sum(1 for k in keys if k in ("micro_m1_focal_k6_etf", "micro_r1_rule_k6_etf")) >= 2:
+    _micro_shared_keys = ("micro_m1_focal_k6_etf", "micro_m2_microsoft_k6_etf", "micro_r1_rule_k6_etf")
+    if sum(1 for k in keys if k in _micro_shared_keys) >= 2:
         from cn_limit_lab.micro_limit.hub_v2_loader import load_fast_market_store_from_hub
 
         hs = HubStore(h_root)
@@ -2117,7 +2286,7 @@ def export_strategy_signals(
     results: dict[str, Any] = {}
     for k in keys:
         tk0 = time.time()
-        if k in ("micro_m1_focal_k6_etf", "micro_r1_rule_k6_etf"):
+        if k in _micro_shared_keys:
             res = export_micro_m1_or_r1(
                 k, hub_root=h_root, out_root=o_root, target_date=target_date,
                 history_days=history_days, skip_backtest=skip_backtest,

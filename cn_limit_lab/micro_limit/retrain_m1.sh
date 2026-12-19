@@ -66,6 +66,11 @@ refresh_live_signals() {
     --strategy micro_m1_focal_k6_etf \
     --hub-root "$HUB_ROOT" \
     --skip-backtest
+  echo "[retrain_m1] 正在同步刷新共享底座的 M2 MicroSoft 实时选股合约 (micro_m2_microsoft_k6_etf)..."
+  "$PYTHON" -u -m cn_limit_lab.live_signals \
+    --strategy micro_m2_microsoft_k6_etf \
+    --hub-root "$HUB_ROOT" \
+    --skip-backtest || echo "[retrain_m1][WARN] M2 MicroSoft 实时合约刷新失败（不影响 M1 已更新）" >&2
 }
 
 if [[ "$DRY_RUN" == "1" ]]; then

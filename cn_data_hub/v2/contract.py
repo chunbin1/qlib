@@ -27,6 +27,7 @@ HUB_V2_VERSION = "2.0.0"
 # Physical Directory Layout & Storage Defaults
 # ---------------------------------------------------------------------------
 DEFAULT_HUB_ROOT = Path("~/.qlib/hub_v2").expanduser()
+DEFAULT_BRONZE_5M_DIR = Path("~/.qlib/bronze/bars_5m").expanduser()
 DEFAULT_SILVER_DIR = DEFAULT_HUB_ROOT / "silver"
 DEFAULT_FEATURES_DIR = DEFAULT_HUB_ROOT / "features"
 DEFAULT_MANIFESTS_DIR = DEFAULT_HUB_ROOT / "manifests"
@@ -59,6 +60,7 @@ SILVER_CSI300_INTERVALS_RELPATH = "pit_intervals/csi300_intervals.parquet"
 SILVER_ASHARE_INTERVALS_RELPATH = "pit_intervals/ashare_universe_intervals.parquet"
 SILVER_INDUSTRY_DICT_RELPATH = "pit_intervals/industry_dict.json"
 SILVER_STATIC_SNAPSHOTS_RELPATH = "pit_intervals/static_snapshots_meta.json"
+SILVER_MICRO_5M_DAILY_RELPATH = "micro_5m_daily"
 
 FEATURE_GROUP_DIRS: tuple[str, ...] = (
     "fg_price_vol",
@@ -67,6 +69,10 @@ FEATURE_GROUP_DIRS: tuple[str, ...] = (
     "fg_pit_fundamental",
     "fg_sector_regime",
 )
+
+INTRADAY_FEATURE_GROUP_DIRS: tuple[str, ...] = ("fg_micro_5m",)
+
+ALL_FEATURE_GROUP_DIRS: tuple[str, ...] = FEATURE_GROUP_DIRS + INTRADAY_FEATURE_GROUP_DIRS
 
 FEATURE_GROUP_ALIASES: dict[str, str] = {
     "price_vol": "fg_price_vol",
@@ -81,6 +87,8 @@ FEATURE_GROUP_ALIASES: dict[str, str] = {
     "sector_regime": "fg_sector_regime",
     "industry_rel": "fg_sector_regime",
     "fg_sector_regime": "fg_sector_regime",
+    "micro_5m": "fg_micro_5m",
+    "fg_micro_5m": "fg_micro_5m",
 }
 
 MARKET_REGIME_RELPATH = "fg_sector_regime/market_regime.parquet"

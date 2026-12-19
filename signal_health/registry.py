@@ -79,6 +79,22 @@ DEFAULT_REGISTRY: tuple[StrategyHealthSpec, ...] = (
         },
     ),
     StrategyHealthSpec(
+        id="cn_micro_m2",
+        name="A股 · 小微盘 5m 排雷旗舰 (M2 MicroSoft)",
+        market="cn",
+        kind="rule_nav",
+        monitor_level="watch",
+        page_link="qlib-micro",
+        description="85% Full106 Focal 日线排雷 + 15% 零ML 8因子5m微观左尾排雷塔（M2 MicroSoft，缺数自动回退 FocalMS）",
+        loader="hub_v2_nav",
+        params={
+            "summary_path": "~/.qlib/hub_v2/live_picks/micro_m2_microsoft_k6_etf/backtest_summary.json",
+            "strategy_key": "micro_m2_microsoft_k6_etf",
+            "bench_field": "micro_ew_nav",
+            "freshness_picks_dir": "~/.qlib/hub_v2/live_picks/micro_m2_microsoft_k6_etf",
+        },
+    ),
+    StrategyHealthSpec(
         id="cn_star_c3",
         name="A股 · 科创板催化主力 (C3)",
         market="cn",

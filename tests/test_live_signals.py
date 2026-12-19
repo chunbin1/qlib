@@ -400,3 +400,90 @@ def test_resolve_trades_payload_for_write_skip_backtest_updates_metadata_and_pre
     assert resolved_legacy_merge["backtest_end_date"] == "2026-12-15"
     assert resolved_legacy_merge["pending_signal_date"] == "2026-12-15"
     assert resolved_legacy_merge["pending_trades"] == fresh_same_exec["pending_trades"]
+
+
+def test_m2_microsoft_spec_and_signal_blend_with_graceful_fallback() -> None:
+    from cn_data_hub.v2.micro_5m import MICRO_5M_CORE8_COLS
+    from cn_limit_lab.live_signals import (
+        blend_m2_microsoft_signal,
+        build_m2_zero_ml_5m_composite,
+    )
+
+    assert "micro_m2_microsoft_k6_etf" in STRATEGY_SPECS
+    spec = STRATEGY_SPECS["micro_m2_microsoft_k6_etf"]
+    assert "M2 MicroSoft" in spec["name"]
+    assert spec["topk"] == 6
+    assert spec["buffer_rank"] == 18
+    assert spec["rebalance_period"] == 5
+    assert spec["default_capital"] == 250_000.0
+
+    # Construct 3 dates x 10 stocks:
+    # Day 0: 100% 5m coverage -> 0.85 * Z(FocalMS) + 0.15 * Z(score_5m)
+    # Day 1: 50% 5m coverage (<80% threshold) -> graceful fallback to 100% Z(FocalMS)
+    # Day 2: 0% 5m coverage (QMT outage) -> graceful fallback to 100% Z(FocalMS)
+    cal = pd.DatetimeIndex(["2026-10-28", "2026-10-29", "2026-10-30"])
+    codes = [f"SZ0000{i:02d}" for i in range(1, 11)]
+    pm = np.ones((3, 10), dtype=bool)
+    fms = np.tile(np.linspace(-1.0, 1.0, 10, dtype=np.float32), (3, 1))
+
+    rows_5m: list[dict] = []
+    # Day 0: stock 9 has highest fms (+1.0) but TERRIBLE 5m microstructure (highest values on all 8 factors!)
+    for j, c in enumerate(codes):
+        row = {"date": cal[0], "code": c}
+        for col in MICRO_5M_CORE8_COLS:
+            row[col] = float(j)  # higher = more dangerous (sign = -1)
+        rows_5m.append(row)
+    # Day 1: only 5/10 stocks present (50% < 80% -> must fall back!)
+    for j, c in enumerate(codes[:5]):
+        row = {"date": cal[1], "code": c}
+        for col in MICRO_5M_CORE8_COLS:
+            row[col] = float(j)
+        rows_5m.append(row)
+    fg_df = pd.DataFrame(rows_5m)
+
+    score_5m = build_m2_zero_ml_5m_composite(fg_df, cal, codes, pm)
+    # Day 0: stock 0 had lowest 5m danger -> highest score_5m; stock 9 had highest danger -> lowest score_5m
+    assert score_5m[0, 0] > score_5m[0, 9]
+
+    blended, diag = blend_m2_microsoft_signal(fms, score_5m, pm, min_coverage=0.80)
+    assert diag["fallback_mask"].tolist() == [False, True, True]
+    assert diag["coverage_by_day"][0] == pytest.approx(1.0)
+    assert diag["coverage_by_day"][1] == pytest.approx(0.5)
+    assert diag["coverage_by_day"][2] == pytest.approx(0.0)
+
+    # On Day 0 (5m active), stock 9's score is pulled DOWN relative to pure Z(fms) while stock 0 is pulled UP
+    from micro_limit_engine import cs_zscore_np
+
+    zb = np.nan_to_num(cs_zscore_np(fms, pm), nan=0.0)
+    assert blended[0, 0] > zb[0, 0]
+    assert blended[0, 9] < zb[0, 9]
+    # On Day 1 & Day 2 (fallback active), blended equals pure Z(fms) bit-for-bit!
+    np.testing.assert_allclose(blended[1], zb[1], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(blended[2], zb[2], rtol=0.0, atol=0.0)
+
+    # Truncation invariance: cutting off Day 1 & Day 2 produces exact 0.0 diff on Day 0
+    blended_trunc, _ = blend_m2_microsoft_signal(fms[:1], score_5m[:1], pm[:1], min_coverage=0.80)
+    assert float(np.max(np.abs(blended[:1] - blended_trunc))) == 0.0
+
+
+def test_m2_microsoft_trade_reason_prefix() -> None:
+    spec = STRATEGY_SPECS["micro_m2_microsoft_k6_etf"]
+    picks = {
+        "2026-10-28": [],
+        "2026-10-29": [
+            {"code": "SZ000001", "asset_type": "stock", "sleeve": "small_cap", "target_weight": 0.166667, "rank": 1, "close": 10.0}
+        ],
+    }
+    res = build_trades_from_daily_targets(
+        "micro_m2_microsoft_k6_etf",
+        spec,
+        ["2026-10-28", "2026-10-29", "2026-10-30"],
+        picks,
+        {"2026-10-28": 1.0, "2026-10-29": 1.0, "2026-10-30": 1.0},
+        {"2026-10-28": 0.0, "2026-10-29": 0.0, "2026-10-30": 0.0},
+        lambda dt, code: 10.0,
+        {"SZ000001": "平安银行"},
+    )
+    assert res["total"] == 1
+    assert "M2 MicroSoft" in res["trades"][0]["reason"]
+

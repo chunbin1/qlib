@@ -40,6 +40,7 @@ from .bitemporal import (
     resolve_interval_membership,
 )
 from .contract import (
+    ALL_FEATURE_GROUP_DIRS,
     ASSET_DOMAINS,
     DATE_ARROW_TYPE,
     DEFAULT_FEATURES_DIR,
@@ -48,11 +49,13 @@ from .contract import (
     DEFAULT_SILVER_DIR,
     EQUITY_BAR_COLUMNS,
     FEATURE_GROUP_DIRS,
+    INTRADAY_FEATURE_GROUP_DIRS,
     LookAheadLeakError,
     MARKET_REGIME_RELPATH,
     PARQUET_COMPRESSION,
     SILVER_CSI300_INTERVALS_RELPATH,
     SILVER_DOMAIN_RELPATHS,
+    SILVER_MICRO_5M_DAILY_RELPATH,
     SILVER_PIT_YJBB_RELPATH,
     SILVER_STATIC_SNAPSHOTS_RELPATH,
     build_date_filter,
@@ -71,6 +74,19 @@ from .features import (
     UNIVERSE_MASKS_DIRNAME,
     UNIVERSE_MASK_COLS,
 )
+from .micro_5m import (
+    FG_MICRO_5M_COLS,
+    SILVER_MICRO_5M_DAILY_COLS,
+)
+
+_ALL_FEATURE_GROUP_COLUMNS: dict[str, tuple[str, ...]] = {
+    **FEATURE_GROUP_COLUMNS,
+    "fg_micro_5m": FG_MICRO_5M_COLS,
+}
+_ALL_COLUMN_TO_GROUP: dict[str, str] = {
+    **COLUMN_TO_GROUP,
+    **{c: "fg_micro_5m" for c in FG_MICRO_5M_COLS},
+}
 
 BUNDLE_META_KEY = b"hub_v2_bundle_meta"
 
@@ -323,7 +339,38 @@ class HubStore:
         return meta if isinstance(meta, dict) else {}
 
     def available_groups(self) -> list[str]:
-        return [g for g in FEATURE_GROUP_DIRS if (self.features_dir / g).is_dir()]
+        return [g for g in ALL_FEATURE_GROUP_DIRS if (self.features_dir / g).is_dir()]
+
+    def load_micro_5m_daily(
+        self,
+        *,
+        columns: Sequence[str] | None = None,
+        start: Any = None,
+        end: Any = None,
+        codes: Sequence[str] | None = None,
+        as_of: Any = None,
+        as_arrow: bool = False,
+    ) -> pd.DataFrame | pa.Table:
+        """Load Silver ``micro_5m_daily`` (18 raw 5m features + 19 intraday execution checkpoints)."""
+        s_ts, e_ts = _enforce_as_of_bounds(start=start, end=end, as_of=as_of, dataset_name="micro_5m_daily")
+        shard_dir = self.silver_dir / SILVER_MICRO_5M_DAILY_RELPATH
+        val_cols = (
+            [c for c in columns if c not in ("date", "code")]
+            if columns is not None
+            else [c for c in SILVER_MICRO_5M_DAILY_COLS if c not in ("date", "code")]
+        )
+        tbl = self._read_group_projected_arrow(
+            shard_dir,
+            val_cols,
+            start_ts=s_ts,
+            end_ts=e_ts,
+            codes=codes,
+            include_keys=True,
+            apply_filter=True,
+        )
+        if as_arrow:
+            return tbl
+        return _arrow_table_to_pandas_fast(tbl)
 
     def check_static_guard(
         self,
@@ -568,19 +615,19 @@ class HubStore:
 
         if col_list is None:
             for grp in resolved_groups:
-                g_cols = list(FEATURE_GROUP_COLUMNS[grp])
+                g_cols = list(_ALL_FEATURE_GROUP_COLUMNS[grp])
                 fg_by_group[grp] = g_cols
                 final_order.extend(g_cols)
             return final_order, fg_by_group, umask_cols, silver_cols
 
-        allowed_fg_set = set(resolved_groups) if groups is not None else set(FEATURE_GROUP_DIRS)
+        allowed_fg_set = set(resolved_groups) if groups is not None else set(ALL_FEATURE_GROUP_DIRS)
         umask_avail = set(UNIVERSE_MASK_COLS)
         silver_avail = set(EQUITY_BAR_COLUMNS) - {"date", "code"}
 
         for col in col_list:
             if col in final_order:
                 continue
-            owner_grp = COLUMN_TO_GROUP.get(col)
+            owner_grp = _ALL_COLUMN_TO_GROUP.get(col)
             if owner_grp is not None:
                 if groups is not None and owner_grp not in allowed_fg_set:
                     # Allow explicit column override even if caller omitted group, or route cleanly
@@ -830,17 +877,24 @@ class HubStore:
                 if arrow_row_mask is not None:
                     base_tbl = base_tbl.filter(arrow_row_mask)
             else:
-                # Re-read with keys + filter if shards were built on mismatched row sets
+                # Re-read with keys + filter if shards were built on mismatched row sets.
+                # Order core daily groups before optional intraday groups so left-join never drops daily rows!
+                ordered_components = sorted(
+                    component_tables,
+                    key=lambda item: (1 if item[0] in INTRADAY_FEATURE_GROUP_DIRS else 0),
+                )
                 re_tables = [
                     self._read_group_projected_arrow(
                         self.features_dir / g_nm, g_cs, start_ts=s_ts, end_ts=e_ts, codes=eff_codes, include_keys=True, apply_filter=True
                     )
-                    for g_nm, _, g_cs in component_tables
+                    for g_nm, _, g_cs in ordered_components
                 ]
                 dfs = [_arrow_table_to_pandas_fast(t) for t in re_tables]
                 merged_pd = dfs[0]
-                for extra_pd in dfs[1:]:
-                    merged_pd = merged_pd.merge(extra_pd, on=["date", "code"], how="inner")
+                for idx_m, extra_pd in enumerate(dfs[1:], start=1):
+                    g_nm_extra = ordered_components[idx_m][0]
+                    join_how = "left" if g_nm_extra in INTRADAY_FEATURE_GROUP_DIRS else "inner"
+                    merged_pd = merged_pd.merge(extra_pd, on=["date", "code"], how=join_how)
                 if arrow_row_mask is not None and umask_tbl is not None:
                     u_full = self._read_group_projected_arrow(
                         self.features_dir / UNIVERSE_MASKS_DIRNAME, umask_proj, start_ts=s_ts, end_ts=e_ts, codes=eff_codes, include_keys=True, apply_filter=True
@@ -851,7 +905,8 @@ class HubStore:
                         rm2 = pc.is_in(u_full.column("board_id"), value_set=pa.array(list(named_board_ids or ()), type=pa.int8()))
                     u_pd = _arrow_table_to_pandas_fast(u_full.select(["date", "code"]).filter(rm2))
                     merged_pd = merged_pd.merge(u_pd, on=["date", "code"], how="inner")
-                base_tbl = pa.Table.from_pandas(merged_pd, preserve_index=False)
+                ordered_cols = ["date", "code"] + [c for c in final_order if c in merged_pd.columns]
+                base_tbl = pa.Table.from_pandas(merged_pd[ordered_cols], preserve_index=False)
 
         # Optional join with Silver equity bar columns if caller requested e.g. adj_open, raw_close, circ_mv
         if silver_cols:
