@@ -25,7 +25,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Sequence
@@ -156,10 +158,10 @@ BRONZE_5M_SCHEMA = pa.schema(
     [
         pa.field("ts", pa.int64()),
         pa.field("symbol", pa.string()),
-        pa.field("open", pa.float32()),
-        pa.field("high", pa.float32()),
-        pa.field("low", pa.float32()),
-        pa.field("close", pa.float32()),
+        pa.field("open", pa.float64()),
+        pa.field("high", pa.float64()),
+        pa.field("low", pa.float64()),
+        pa.field("close", pa.float64()),
         pa.field("volume", pa.float64()),
         pa.field("amount", pa.float64()),
     ]
@@ -211,11 +213,18 @@ def _detect_left_closed_shift_ms(min_of_day: np.ndarray, shift_plus_5min: bool |
         return 0
     if len(min_of_day) == 0:
         return 0
-    sample = min_of_day[: min(len(min_of_day), 50_000)]
-    has_0930 = bool(np.any(sample == 9 * 60 + 30))
-    has_1500 = bool(np.any(sample == 15 * 60))
+    # Scan full array (int16 vectorized scan takes <1ms for 1M rows) to avoid auction-bar sampling traps
+    has_0930 = bool(np.any(min_of_day == 9 * 60 + 30))
+    has_1500 = bool(np.any(min_of_day == 15 * 60))
     if has_0930 and not has_1500:
         return FIVE_MIN_MS
+    if has_0930 and has_1500:
+        print(
+            "[micro_5m][WARN] Detected both 09:30 and 15:00 bars (likely right-closed feed with auction bar); "
+            "keeping shift=0 and filtering to canonical 48 bars.",
+            file=sys.stderr,
+            flush=True,
+        )
     return 0
 
 
@@ -471,14 +480,13 @@ def _extract_canonical_bar_arrays(
     sym_col_name = "symbol" if "symbol" in tbl.schema.names else "code"
     sym_col = tbl.column(sym_col_name).combine_chunks()
     sym_dict = sym_col.dictionary_encode()
-    raw_uniq = [str(x) for x in sym_dict.dictionary.to_pylist()]
+    raw_uniq = [str(x) if x is not None else "" for x in sym_dict.dictionary.to_pylist()]
     hub_uniq = [map_symbol_to_hub_code(s) for s in raw_uniq]
     ashare_ok = np.array([is_ashare_hub_code(u) for u in hub_uniq], dtype=bool)
-    sym_idx = sym_dict.indices.to_numpy(zero_copy_only=False).astype(np.int32)
-    keep = ashare_ok[sym_idx]
-    del sym_col, sym_dict
-
-    sym_idx = sym_idx[keep]
+    sym_idx_raw = sym_dict.indices.to_pandas().fillna(-1).to_numpy(dtype=np.int32)
+    keep = (sym_idx_raw >= 0) & ashare_ok[np.maximum(sym_idx_raw, 0)]
+    sym_idx = sym_idx_raw[keep]
+    del sym_col, sym_dict, sym_idx_raw
     ts_col_name = "ts" if "ts" in tbl.schema.names else "time"
     ts_raw = tbl.column(ts_col_name).to_numpy(zero_copy_only=False)[keep].astype(np.int64)
     ts_bj0 = ts_raw + UTC8_MS
@@ -821,10 +829,10 @@ def _canonicalize_bronze_bars_df(bars_df: pd.DataFrame) -> pd.DataFrame:
         {
             "ts": ts_norm.astype(np.int64),
             "symbol": hub_codes.map(hub_code_to_bronze_symbol).to_numpy(dtype=object),
-            "open": df["open"].to_numpy(dtype=np.float32),
-            "high": df["high"].to_numpy(dtype=np.float32),
-            "low": df["low"].to_numpy(dtype=np.float32),
-            "close": df["close"].to_numpy(dtype=np.float32),
+            "open": df["open"].to_numpy(dtype=np.float64),
+            "high": df["high"].to_numpy(dtype=np.float64),
+            "low": df["low"].to_numpy(dtype=np.float64),
+            "close": df["close"].to_numpy(dtype=np.float64),
             "volume": (df["volume"].to_numpy(dtype=np.float64) if "volume" in df.columns else df["amount"].to_numpy(dtype=np.float64)),
             "amount": df["amount"].to_numpy(dtype=np.float64),
         }
@@ -835,8 +843,15 @@ def _canonicalize_bronze_bars_df(bars_df: pd.DataFrame) -> pd.DataFrame:
 def append_bronze_5m_month(
     bronze_dir: Path | str,
     bars_5m_df: pd.DataFrame,
+    *,
+    preserve_commercial_months: bool = True,
 ) -> list[str]:
-    """Idempotently append right-closed A-share 5m bars into ``bronze_dir/YYYY-MM.parquet``."""
+    """Idempotently append right-closed A-share 5m bars into ``bronze_dir/YYYY-MM.parquet``.
+
+    When ``preserve_commercial_months=True`` (default), existing commercial raw pack files
+    (identified by a ``source`` column such as ``2026-10.parquet``) are treated as immutable
+    and skipped so overlap audits never destructively overwrite original commercial archives.
+    """
     b_dir = Path(bronze_dir).expanduser()
     b_dir.mkdir(parents=True, exist_ok=True)
     canon = _canonicalize_bronze_bars_df(bars_5m_df)
@@ -852,6 +867,9 @@ def append_bronze_5m_month(
             target = b_dir / f"{ym}.parquet"
             new_part = grp.drop(columns=["_ym"])
             if target.is_file():
+                pf_existing = pq.ParquetFile(target)
+                if preserve_commercial_months and "source" in set(pf_existing.schema_arrow.names):
+                    continue
                 old_df = pq.read_table(target).to_pandas()
                 old_canon = _canonicalize_bronze_bars_df(old_df)
                 merged = pd.concat([old_canon, new_part], ignore_index=True)
@@ -1006,26 +1024,28 @@ def update_daily_micro_5m(
     bronze_dir: Path | str | None = None,
     lookback_calendar_days: int = 75,
     hot_year: int = DEFAULT_HOT_YEAR,
+    _precomputed_daily: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Stream-batch isomorphic incremental update for 1 or more trading dates.
 
-    1. Optionally appends raw 5m bars to ``bronze_dir/YYYY-MM.parquet`` (idempotent).
-    2. Aggregates ``bars_5m_df`` using the exact ``(N, 48)`` batch operator and upserts into
-       ``silver/micro_5m_daily/year=YYYY[_ytd].parquet``.
-    3. Reads trailing ``lookback_calendar_days`` (>= 40 trading days, crossing year boundaries
-       automatically) from Silver, runs the exact 0-ULP fixed-window rolling kernel, and upserts
-       the target date(s) into ``features/fg_micro_5m/year=YYYY[_ytd].parquet``.
+    1. Aggregates ``bars_5m_df`` using the exact ``(N, 48)`` batch operator and filters to ``target_date``.
+    2. Only after validating non-empty complete 48-bar stock-days, optionally appends the filtered
+       raw 5m bars to ``bronze_dir/YYYY-MM.parquet`` (preserving immutable commercial raw packs).
+    3. Upserts into ``silver/micro_5m_daily/year=YYYY[_ytd].parquet``, loads trailing lookback
+       (automatically extending into older Silver shards for long-suspended resuming stocks so every
+       stock gets >=20 trailing rows whenever available), runs the exact 0-ULP fixed-window rolling
+       kernel, and upserts the target date(s) into ``features/fg_micro_5m/year=YYYY[_ytd].parquet``.
     """
     t0 = time.perf_counter()
     h_root = Path(hub_root).expanduser()
     silver_out_dir = h_root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH
     gold_out_dir = h_root / "features" / "fg_micro_5m"
 
-    bronze_written: list[str] = []
-    if bronze_dir is not None and not bars_5m_df.empty:
-        bronze_written = append_bronze_5m_month(bronze_dir, bars_5m_df)
-
-    daily_new = normalize_and_aggregate_bars_5m(bars_5m_df, shift_plus_5min=None, strict_48=False)
+    daily_new = (
+        _precomputed_daily.copy()
+        if _precomputed_daily is not None
+        else normalize_and_aggregate_bars_5m(bars_5m_df, shift_plus_5min=None, strict_48=False)
+    )
     if target_date is not None:
         if isinstance(target_date, str):
             target_dates = [pd.Timestamp(target_date).tz_localize(None)]
@@ -1042,8 +1062,19 @@ def update_daily_micro_5m(
             "target_dates": [str(pd.Timestamp(d).date()) for d in target_dates],
             "silver_rows": 0,
             "gold_rows": 0,
-            "bronze_written": bronze_written,
+            "bronze_written": [],
         }
+
+    bronze_written: list[str] = []
+    if bronze_dir is not None and not bars_5m_df.empty:
+        canon_for_bronze = _canonicalize_bronze_bars_df(bars_5m_df)
+        if not canon_for_bronze.empty:
+            if target_date is not None:
+                target_day_set = {str(pd.Timestamp(d).date()) for d in target_dates}
+                bj_day = pd.to_datetime(canon_for_bronze["ts"] + UTC8_MS, unit="ms").dt.strftime("%Y-%m-%d")
+                canon_for_bronze = canon_for_bronze[bj_day.isin(target_day_set)].reset_index(drop=True)
+            if not canon_for_bronze.empty:
+                bronze_written = append_bronze_5m_month(bronze_dir, canon_for_bronze, preserve_commercial_months=True)
 
     min_target = min(target_dates)
     max_target = max(target_dates)
@@ -1069,6 +1100,40 @@ def update_daily_micro_5m(
                 win_parts.append(sub_s)
 
         win_df = pd.concat(win_parts, ignore_index=True) if win_parts else daily_new
+
+        # Long-suspension safeguard: if any target stock has < 20 trailing rows in lookback_start..max_target,
+        # backfill its pre-suspension rows (< lookback_start) from Silver shards so 20d rolling stays 0-ULP exact!
+        target_codes = set(daily_new["code"].unique().tolist())
+        counts_by_code = win_df[win_df["code"].isin(target_codes)].groupby("code")["date"].nunique()
+        short_codes = sorted(c for c in target_codes if int(counts_by_code.get(c, 0)) < 20)
+        if short_codes:
+            all_silver_shards = list_shards_for_range(silver_out_dir, end=lookback_start)
+            extra_parts: list[pd.DataFrame] = []
+            remaining_short = set(short_codes)
+            for sp in reversed(all_silver_shards):
+                if not remaining_short:
+                    break
+                tbl_e = pq.read_table(
+                    sp,
+                    filters=[("code", "in", sorted(remaining_short))],
+                )
+                if tbl_e.num_rows == 0:
+                    continue
+                df_e = tbl_e.to_pandas()
+                df_e["date"] = pd.to_datetime(df_e["date"]).dt.tz_localize(None)
+                df_e = df_e[df_e["date"] < lookback_start]
+                if not df_e.empty:
+                    extra_parts.append(df_e)
+                    combined_cnt = (
+                        pd.concat([win_df[["code", "date"]], *([p[["code", "date"]] for p in extra_parts])], ignore_index=True)
+                        .drop_duplicates(["code", "date"])
+                        .groupby("code")["date"]
+                        .size()
+                    )
+                    remaining_short = {c for c in remaining_short if int(combined_cnt.get(c, 0)) < 20}
+            if extra_parts:
+                win_df = pd.concat([*extra_parts, win_df], ignore_index=True)
+
         gold_win = compute_fg_micro_5m_rolling(win_df, min_emit_date=min_target)
         gold_emit = gold_win[gold_win["date"].isin(target_dates)].reset_index(drop=True)
 
@@ -1122,6 +1187,9 @@ def _default_fetch_xtdata_bars_via_ssh(
     """Read-only fetch of 5m A-share bars from Windows MiniQMT ``xtdata`` over SSH (``win-gpu``)."""
     start_compact = start_date.replace("-", "")
     end_compact = end_date.replace("-", "")
+    # MiniQMT xtdata 5m/1m period requires explicit HHMMSS bounds; bare YYYYMMDD drops end_date bars!
+    start_hms = f"{start_compact}000000" if len(start_compact) == 8 else start_compact
+    end_hms = f"{end_compact}235959" if len(end_compact) == 8 else end_compact
     win_py_env = win_python or os.environ.get("HUB_V2_WIN_XTDATA_PY", "")
 
     # Remote helper written in pure Python executed by Windows xtquant Python via WSL2 interop
@@ -1132,7 +1200,8 @@ import pandas as pd
 from xtquant import xtdata
 xtdata.enable_hello = False
 
-cfg = json.loads(sys.argv[1])
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    cfg = json.load(fh)
 codes = cfg["codes"]
 s_time = cfg["start_time"]
 e_time = cfg["end_time"]
@@ -1144,7 +1213,7 @@ if not codes:
 
 for i in range(0, len(codes), batch_sz):
     sub = codes[i:i + batch_sz]
-    xtdata.download_history_data2(sub, period="5m", start_time=s_time, end_time=e_time)
+    xtdata.download_history_data2(sub, period="5m", start_time=s_time, end_time=e_time, incrementally=True)
 
 parts = []
 for i in range(0, len(codes), batch_sz):
@@ -1164,10 +1233,10 @@ for i in range(0, len(codes), batch_sz):
         p = pd.DataFrame({
             "ts": df["time"].to_numpy(dtype=np.int64),
             "symbol": code,
-            "open": df["open"].to_numpy(dtype=np.float32),
-            "high": df["high"].to_numpy(dtype=np.float32),
-            "low": df["low"].to_numpy(dtype=np.float32),
-            "close": df["close"].to_numpy(dtype=np.float32),
+            "open": df["open"].to_numpy(dtype=np.float64),
+            "high": df["high"].to_numpy(dtype=np.float64),
+            "low": df["low"].to_numpy(dtype=np.float64),
+            "close": df["close"].to_numpy(dtype=np.float64),
             "volume": df["volume"].to_numpy(dtype=np.float64),
             "amount": df["amount"].to_numpy(dtype=np.float64),
         })
@@ -1182,15 +1251,16 @@ print(json.dumps({"ok": True, "rows": int(len(out_df)), "stocks": int(out_df["sy
     b64_script = base64.b64encode(remote_win_py.encode("utf-8")).decode("ascii")
     payload = {
         "codes": list(codes_qmt),
-        "start_time": start_compact,
-        "end_time": end_compact,
+        "start_time": start_hms,
+        "end_time": end_hms,
         "batch_size": int(batch_size),
     }
     b64_cfg = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    win_py_quoted = shlex.quote(win_py_env)
 
-    # WSL wrapper invokes Windows xtquant python, writes parquet to Windows temp dir, streams to stdout via base64 or scp
+    # WSL wrapper invokes Windows xtquant python using file-based cfg.json (avoids 32KB CreateProcess argv limit)
     remote_bash = f"""set -euo pipefail
-WIN_PY="{win_py_env}"
+WIN_PY={win_py_quoted}
 if [ -z "$WIN_PY" ]; then
   for cand in \
     /mnt/c/Users/licb/code/cb-quant/tools/qmt_bridge/.venv/Scripts/python.exe \
@@ -1209,8 +1279,9 @@ trap 'rm -rf "$TMP_WIN_DIR"' EXIT
 echo "{b64_script}" | base64 -d > "$TMP_WIN_DIR/pull_5m.py"
 OUT_WIN=$(wslpath -w "$TMP_WIN_DIR/bars_5m.parquet")
 SCR_WIN=$(wslpath -w "$TMP_WIN_DIR/pull_5m.py")
-CFG_JSON=$(echo "{b64_cfg}" | base64 -d | python3 -c "import json,sys; d=json.load(sys.stdin); d['out_pq']=sys.argv[1]; print(json.dumps(d))" "$OUT_WIN")
-"$WIN_PY" "$SCR_WIN" "$CFG_JSON" >&2
+CFG_WIN=$(wslpath -w "$TMP_WIN_DIR/cfg.json")
+echo "{b64_cfg}" | base64 -d | python3 -c "import json,sys; d=json.load(sys.stdin); d['out_pq']=sys.argv[1]; open(sys.argv[2],'w',encoding='utf-8').write(json.dumps(d))" "$OUT_WIN" "$TMP_WIN_DIR/cfg.json"
+"$WIN_PY" "$SCR_WIN" "$CFG_WIN" >&2
 cat "$TMP_WIN_DIR/bars_5m.parquet"
 """
 
@@ -1246,36 +1317,42 @@ def sync_micro_5m_from_xtdata(
     hot_year: int = DEFAULT_HOT_YEAR,
     fetch_bars_fn: Callable[..., pd.DataFrame] | None = None,
     update_manifest: bool = False,
+    max_overlap_diff_bp: float = 25.0,
 ) -> dict[str, Any]:
     """Pull read-only 5m A-share bars via MiniQMT ``xtdata`` and incrementally update Bronze/Silver/Gold.
 
     Automatically detects missing trailing dates when ``start_date`` is omitted (starting from the
-    day after the latest existing Silver ``micro_5m_daily`` date, or ``2026-11-01`` if none), and
-    verifies overlap parity whenever an overlap date already exists in Silver.
+    day after the latest existing Silver ``micro_5m_daily`` date, or ``end_date`` if none), and
+    enforces an overlap parity circuit-breaker (``max_overlap_diff_bp``) whenever overlap dates exist.
     """
     t0 = time.perf_counter()
     h_root = Path(hub_root).expanduser()
     b_dir = Path(bronze_dir).expanduser()
     silver_dir = h_root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH
 
-    # Infer date window if not explicitly provided
+    # Infer date window if not explicitly provided (guard against empty/NaT shards)
     eff_end = end_date
     if eff_end is None:
         eq_shards = list_shards_for_range(h_root / "silver" / "bars_1d" / "equities")
-        if eq_shards:
-            last_eq = pq.read_table(eq_shards[-1], columns=["date"]).column("date").to_pandas()
-            eff_end = pd.to_datetime(last_eq).max().strftime("%Y-%m-%d")
-        else:
+        for sp in reversed(eq_shards):
+            last_eq = pq.read_table(sp, columns=["date"]).column("date").to_pandas()
+            mx = pd.to_datetime(last_eq).max() if len(last_eq) else pd.NaT
+            if pd.notna(mx):
+                eff_end = mx.strftime("%Y-%m-%d")
+                break
+        if eff_end is None:
             eff_end = pd.Timestamp.now().strftime("%Y-%m-%d")
 
     eff_start = start_date
     if eff_start is None:
         s_shards = list_shards_for_range(silver_dir)
-        if s_shards:
-            last_s = pq.read_table(s_shards[-1], columns=["date"]).column("date").to_pandas()
-            last_dt = pd.to_datetime(last_s).max()
-            eff_start = (last_dt + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-        else:
+        for sp in reversed(s_shards):
+            last_s = pq.read_table(sp, columns=["date"]).column("date").to_pandas()
+            last_dt = pd.to_datetime(last_s).max() if len(last_s) else pd.NaT
+            if pd.notna(last_dt):
+                eff_start = (last_dt + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                break
+        if eff_start is None:
             eff_start = eff_end
 
     if eff_start > eff_end:
@@ -1318,7 +1395,7 @@ def sync_micro_5m_from_xtdata(
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    # Optional overlap parity audit before overwriting if any fetched date already exists in Silver
+    # Aggregate once and reuse both for overlap parity circuit-breaker and incremental upsert
     overlap_audit: dict[str, Any] = {}
     daily_preview = normalize_and_aggregate_bars_5m(bars_df, shift_plus_5min=None, strict_48=False)
     if not daily_preview.empty and silver_dir.is_dir():
@@ -1329,11 +1406,26 @@ def sync_micro_5m_from_xtdata(
             joined = existing_ov.merge(daily_preview, on=["date", "code"], suffixes=("_old", "_new"))
             if len(joined) >= 20:
                 c_diff_bp = np.abs(joined["m5_close_new"] - joined["m5_close_old"]) / np.maximum(joined["m5_close_old"], 1e-6) * 1e4
+                med_bp = round(float(np.nanmedian(c_diff_bp)), 4)
+                p99_bp = round(float(np.nanpercentile(c_diff_bp, 99)), 4)
                 overlap_audit = {
                     "overlap_rows": int(len(joined)),
-                    "close_median_diff_bp": round(float(np.nanmedian(c_diff_bp)), 4),
-                    "close_p99_diff_bp": round(float(np.nanpercentile(c_diff_bp, 99)), 4),
+                    "close_median_diff_bp": med_bp,
+                    "close_p99_diff_bp": p99_bp,
                 }
+                if med_bp > float(max_overlap_diff_bp):
+                    return {
+                        "ok": False,
+                        "status": "overlap_parity_failed",
+                        "start_date": eff_start,
+                        "end_date": eff_end,
+                        "overlap_audit": overlap_audit,
+                        "error": (
+                            f"Overlap close parity median diff {med_bp:.2f}bp exceeds threshold "
+                            f"{max_overlap_diff_bp:.1f}bp; aborted write to protect Silver/Gold/Bronze."
+                        ),
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
 
     upd = update_daily_micro_5m(
         h_root,
@@ -1341,6 +1433,7 @@ def sync_micro_5m_from_xtdata(
         bars_5m_df=bars_df,
         bronze_dir=b_dir,
         hot_year=hot_year,
+        _precomputed_daily=daily_preview,
     )
     upd["start_date"] = eff_start
     upd["end_date"] = eff_end
@@ -1349,6 +1442,6 @@ def sync_micro_5m_from_xtdata(
     if update_manifest and upd.get("ok"):
         from .cloud import build_manifest
 
-        m = build_manifest(h_root, preserve_existing=True, write=True)
+        m = build_manifest(h_root, preserve_existing=True, write=True, hot_year=hot_year)
         upd["manifest_sha256"] = m.get("manifest_sha256")
     return upd

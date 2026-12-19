@@ -1063,6 +1063,7 @@ def _write_strategy_outputs(
     pool_count_by_date: dict[str, int] | None = None,
     eligible_count_by_date: dict[str, int] | None = None,
     is_macro_etf: bool = False,
+    day_extra_regime_by_date: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     for dt_str in cal_export_dates:
@@ -1131,23 +1132,26 @@ def _write_strategy_outputs(
         e_cnt = int(eligible_count_by_date[dt_str]) if (eligible_count_by_date and dt_str in eligible_count_by_date) else len(rows_sorted)
         if p_cnt < e_cnt:
             p_cnt = e_cnt
+        regime_day_obj: dict[str, Any] = {
+            "code": reg_code,
+            "regime": reg_code,
+            "label": reg_label,
+            "regime_label": reg_label,
+            "target_exposure": sc_e if not is_macro_etf else df_e,
+            "stock_exposure": sc_e,
+            "def_exposure": df_e,
+            "def_target_exposure": df_e,
+            "csi300_rot_exposure": 0.0,
+            "defensive_mode": spec["defensive_mode"],
+        }
+        if day_extra_regime_by_date and dt_str in day_extra_regime_by_date:
+            regime_day_obj.update(day_extra_regime_by_date[dt_str])
         meta_day = {
             "strategy_key": strategy_key,
             "date": dt_str,
             "pool_count": p_cnt,
             "eligible_count": e_cnt,
-            "regime": {
-                "code": reg_code,
-                "regime": reg_code,
-                "label": reg_label,
-                "regime_label": reg_label,
-                "target_exposure": sc_e if not is_macro_etf else df_e,
-                "stock_exposure": sc_e,
-                "def_exposure": df_e,
-                "def_target_exposure": df_e,
-                "csi300_rot_exposure": 0.0,
-                "defensive_mode": spec["defensive_mode"],
-            },
+            "regime": regime_day_obj,
             "n_target_holdings": len(active_holdings),
             "sum_target_weight": round(sum(x["target_weight"] for x in active_holdings), 6),
             "target_holdings": active_holdings,
@@ -1221,6 +1225,16 @@ def build_m2_zero_ml_5m_composite(
     if fg_5m_df is None or fg_5m_df.empty:
         return np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
 
+    missing_cols = [col for col in MICRO_5M_CORE8_COLS if col not in fg_5m_df.columns]
+    if missing_cols:
+        print(
+            f"[M2 MicroSoft][WARN] fg_micro_5m missing required core columns {missing_cols}; "
+            f"returning NaN to trigger safe 100% FocalMS fallback.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
+
     df = fg_5m_df
     if not pd.api.types.is_datetime64_any_dtype(df["date"]):
         df = df.copy()
@@ -1232,8 +1246,6 @@ def build_m2_zero_ml_5m_composite(
     acc = np.zeros((n_cal, n_stocks), dtype=np.float64)
     cnt = np.zeros((n_cal, n_stocks), dtype=np.float64)
     for col in MICRO_5M_CORE8_COLS:
-        if col not in df.columns:
-            continue
         mat = pivot_pred_col(df, col, cal, codes)
         rk = cs_rank_pct_np(-mat, pm_base)
         fin = np.isfinite(rk)
@@ -1341,6 +1353,7 @@ def export_micro_m1_or_r1(
     etf_w_np = build_causal_etf_sleeve_weights(store, "gold_nasdaq_trend_bond", rebal_freq=5)
 
     model_meta: dict[str, Any] = {}
+    day_extra_regime_by_date: dict[str, dict[str, Any]] | None = None
     if strategy_key in ("micro_m1_focal_k6_etf", "micro_m2_microsoft_k6_etf"):
         oof_df = pd.read_parquet(DEFAULT_M1_OOF_PQ, columns=["date", "code", "focal_minesweep_blend"])
         oof_df["date"] = pd.to_datetime(oof_df["date"]).dt.tz_localize(None)
@@ -1380,6 +1393,7 @@ def export_micro_m1_or_r1(
                 fms, score_5m, pools_20m["bot400"], w_daily=0.85, w_5m=0.15, min_coverage=0.80
             )
             last_idx = len(store.cal) - 1
+            last_cal_str = store.cal[last_idx].strftime("%Y-%m-%d") if last_idx >= 0 else eff_end
             latest_fb = bool(diag_5m["fallback_mask"][last_idx]) if last_idx >= 0 else True
             latest_cov = float(diag_5m["coverage_by_day"][last_idx]) if last_idx >= 0 else 0.0
             recent_start = max(0, len(store.cal) - max(1, history_days))
@@ -1388,9 +1402,17 @@ def export_micro_m1_or_r1(
                 for i in range(recent_start, len(store.cal))
                 if bool(diag_5m["fallback_mask"][i])
             ]
+            day_extra_regime_by_date = {
+                store.cal[i].strftime("%Y-%m-%d"): {
+                    "micro_5m_fallback": bool(diag_5m["fallback_mask"][i]),
+                    "micro_5m_coverage": round(float(diag_5m["coverage_by_day"][i]), 4),
+                    "micro_5m_max_date": micro_5m_max_date,
+                }
+                for i in range(len(store.cal))
+            }
             if latest_fb:
                 print(
-                    f"[M2 MicroSoft][WARN] 5m coverage on {eff_end} is {latest_cov:.1%} (<80.0%); "
+                    f"[M2 MicroSoft][WARN] 5m coverage on {last_cal_str} is {latest_cov:.1%} (<80.0%); "
                     f"gracefully fell back to 100% FocalMS (fg_micro_5m max_date={micro_5m_max_date}).",
                     file=sys.stderr,
                     flush=True,
@@ -1546,6 +1568,7 @@ def export_micro_m1_or_r1(
         strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
         model_meta=model_meta, backtest_payload=bt_payload, trades_payload=trades_to_write,
         pool_count_by_date=pool_count_map, eligible_count_by_date=eligible_count_map, is_macro_etf=False,
+        day_extra_regime_by_date=day_extra_regime_by_date,
     )
 
 

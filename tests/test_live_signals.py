@@ -487,3 +487,26 @@ def test_m2_microsoft_trade_reason_prefix() -> None:
     assert res["total"] == 1
     assert "M2 MicroSoft" in res["trades"][0]["reason"]
 
+
+def test_cr_m2_missing_core_column_triggers_safe_fallback() -> None:
+    """CR Important #9: missing any of the 8 core columns must NOT silently compute partial composite."""
+    from cn_data_hub.v2.micro_5m import MICRO_5M_CORE8_COLS
+    from cn_limit_lab.live_signals import (
+        blend_m2_microsoft_signal,
+        build_m2_zero_ml_5m_composite,
+    )
+
+    cal = pd.DatetimeIndex(["2026-10-30"])
+    codes = [f"SZ0000{i:02d}" for i in range(1, 11)]
+    pm = np.ones((1, 10), dtype=bool)
+    fms = np.linspace(-1.0, 1.0, 10, dtype=np.float32).reshape(1, 10)
+
+    # Provide only 6 of the 8 required columns (missing 2!)
+    partial_cols = list(MICRO_5M_CORE8_COLS[:6])
+    rows = [{"date": cal[0], "code": c, **{col: float(j) for col in partial_cols}} for j, c in enumerate(codes)]
+    score_5m = build_m2_zero_ml_5m_composite(pd.DataFrame(rows), cal, codes, pm)
+    assert np.isnan(score_5m).all()
+    _, diag = blend_m2_microsoft_signal(fms, score_5m, pm, min_coverage=0.80)
+    assert bool(diag["fallback_mask"][0]) is True
+
+

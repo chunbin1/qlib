@@ -768,7 +768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_fn=log_fn,
             )
             if args.update_manifest and res.get("ok"):
-                m = build_manifest(hub_root, preserve_existing=True, write=True)
+                m = build_manifest(hub_root, preserve_existing=True, write=True, hot_year=args.hot_year)
                 res["manifest_sha256"] = m.get("manifest_sha256")
             _emit(res, as_json=as_json)
             return 0 if res.get("ok") else 1

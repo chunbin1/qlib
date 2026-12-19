@@ -777,13 +777,27 @@ class HubStore:
             else self.features_dir
         )
 
-        # Fast multi-shard scan: when `eff_codes is None`, skip per-dataset Acero FilterNode + redundant
-        # (date, code) reads on sibling shards 2..K, and apply ONE combined C++ SIMD filter mask!
-        use_vectorized_single_filter = eff_codes is None and len(fg_by_group) + int(need_umask_read) >= 1
+        # Optional intraday groups (e.g. fg_micro_5m) are built from 5m Bronze rather than daily Silver,
+        # so their (date, code) row set is NOT guaranteed aligned with daily feature shards and has no u8 mirror.
+        has_intraday_group = any(g in INTRADAY_FEATURE_GROUP_DIRS for g in fg_by_group)
+        force_keyed_join = has_intraday_group and (len(fg_by_group) > 1 or need_umask_read)
+
+        # Fast multi-shard scan: when `eff_codes is None` and no mixed intraday join is needed, skip
+        # per-dataset Acero FilterNode + redundant (date, code) reads on sibling shards 2..K.
+        use_vectorized_single_filter = (
+            eff_codes is None
+            and (not force_keyed_join)
+            and len(fg_by_group) + int(need_umask_read) >= 1
+        )
+
+        def _group_base_dir(grp_name: str) -> Path:
+            if grp_name in INTRADAY_FEATURE_GROUP_DIRS:
+                return self.features_dir
+            return active_f_dir
 
         read_specs: list[tuple[str, Path, list[str], bool]] = []
         for idx_g, (grp_name, g_cols) in enumerate(fg_by_group.items()):
-            read_specs.append((grp_name, active_f_dir / grp_name, g_cols, (idx_g == 0) or (not use_vectorized_single_filter)))
+            read_specs.append((grp_name, _group_base_dir(grp_name) / grp_name, g_cols, (idx_g == 0) or (not use_vectorized_single_filter)))
         if need_umask_read:
             inc_k = (len(read_specs) == 0) or (not use_vectorized_single_filter)
             read_specs.append((UNIVERSE_MASKS_DIRNAME, umask_base_dir / UNIVERSE_MASKS_DIRNAME, umask_proj, inc_k))
@@ -843,7 +857,9 @@ class HubStore:
         base_tbl: pa.Table | None = None
         if component_tables:
             _, first_tbl, _ = component_tables[0]
-            if use_vectorized_single_filter:
+            if force_keyed_join:
+                all_aligned = False
+            elif use_vectorized_single_filter:
                 all_aligned = all(other_tbl.num_rows == first_tbl.num_rows for _, other_tbl, _ in component_tables[1:])
                 if umask_tbl is not None and umask_tbl.num_rows != first_tbl.num_rows:
                     all_aligned = False
@@ -877,18 +893,27 @@ class HubStore:
                 if arrow_row_mask is not None:
                     base_tbl = base_tbl.filter(arrow_row_mask)
             else:
-                # Re-read with keys + filter if shards were built on mismatched row sets.
+                # Re-read (or reuse keyed tables) with keys + filter on mismatched row sets.
                 # Order core daily groups before optional intraday groups so left-join never drops daily rows!
                 ordered_components = sorted(
                     component_tables,
                     key=lambda item: (1 if item[0] in INTRADAY_FEATURE_GROUP_DIRS else 0),
                 )
-                re_tables = [
-                    self._read_group_projected_arrow(
-                        self.features_dir / g_nm, g_cs, start_ts=s_ts, end_ts=e_ts, codes=eff_codes, include_keys=True, apply_filter=True
-                    )
-                    for g_nm, _, g_cs in ordered_components
-                ]
+                if force_keyed_join:
+                    re_tables = [tbl_c for _, tbl_c, _ in ordered_components]
+                else:
+                    re_tables = [
+                        self._read_group_projected_arrow(
+                            (umask_base_dir if g_nm == UNIVERSE_MASKS_DIRNAME else _group_base_dir(g_nm)) / g_nm,
+                            g_cs,
+                            start_ts=s_ts,
+                            end_ts=e_ts,
+                            codes=eff_codes,
+                            include_keys=True,
+                            apply_filter=True,
+                        )
+                        for g_nm, _, g_cs in ordered_components
+                    ]
                 dfs = [_arrow_table_to_pandas_fast(t) for t in re_tables]
                 merged_pd = dfs[0]
                 for idx_m, extra_pd in enumerate(dfs[1:], start=1):
@@ -896,8 +921,18 @@ class HubStore:
                     join_how = "left" if g_nm_extra in INTRADAY_FEATURE_GROUP_DIRS else "inner"
                     merged_pd = merged_pd.merge(extra_pd, on=["date", "code"], how=join_how)
                 if arrow_row_mask is not None and umask_tbl is not None:
-                    u_full = self._read_group_projected_arrow(
-                        self.features_dir / UNIVERSE_MASKS_DIRNAME, umask_proj, start_ts=s_ts, end_ts=e_ts, codes=eff_codes, include_keys=True, apply_filter=True
+                    u_full = (
+                        umask_tbl
+                        if force_keyed_join
+                        else self._read_group_projected_arrow(
+                            umask_base_dir / UNIVERSE_MASKS_DIRNAME,
+                            umask_proj,
+                            start_ts=s_ts,
+                            end_ts=e_ts,
+                            codes=eff_codes,
+                            include_keys=True,
+                            apply_filter=True,
+                        )
                     )
                     if named_bool_mask_col is not None:
                         rm2 = pc.fill_null(u_full.column(named_bool_mask_col), False)
@@ -950,7 +985,9 @@ class HubStore:
 
         out_df = _arrow_table_to_pandas_fast(base_tbl)
         if use_u8 and dequantize_u8 and not out_df.empty:
-            for grp_cols in fg_by_group.values():
+            for grp_nm, grp_cols in fg_by_group.items():
+                if grp_nm in INTRADAY_FEATURE_GROUP_DIRS:
+                    continue
                 for gc in grp_cols:
                     if gc in out_df.columns:
                         raw_q = out_df[gc].to_numpy(dtype=np.uint8, copy=False)
@@ -1064,7 +1101,7 @@ class HubStore:
           cross-date leakage!
         """
         final_order, _, _, _ = self._resolve_requested_columns(groups, columns)
-        feature_only_cols = [c for c in final_order if c in COLUMN_TO_GROUP]
+        feature_only_cols = [c for c in final_order if c in _ALL_COLUMN_TO_GROUP]
         all_req_cols = list(final_order)
         if extra_cols:
             for ec in extra_cols:
@@ -1189,7 +1226,7 @@ def load_compact_training_bundle(
 
     feat_cols = [c for c in bmeta.get("feature_cols", []) if c in df.columns]
     if not feat_cols:
-        feat_cols = [c for c in df.columns if c in COLUMN_TO_GROUP]
+        feat_cols = [c for c in df.columns if c in _ALL_COLUMN_TO_GROUP]
     meta_cols = [c for c in df.columns if c not in set(feat_cols)]
 
     return HubDataset(

@@ -406,3 +406,161 @@ def test_mixed_daily_and_fg_micro_5m_left_join_preserves_daily_rows(tmp_path: Pa
     assert df[df["code"] == "SZ000001"]["m5_amt_hhi_1d"].isna().all()
     assert df["roc_5"].notna().all()
 
+
+def test_cr_same_rowcount_different_codes_never_misalign_and_u8_safe(tmp_path: Path) -> None:
+    """CR Critical #1: fg_micro_5m & daily group with identical row counts but different codes must key-join, never blind-stitch."""
+    from cn_data_hub.v2.contract import write_parquet_zstd_atomic
+    from cn_data_hub.v2.features import feature_group_schema
+
+    hub = tmp_path / "hub_v2"
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03"])
+    pv_schema = feature_group_schema("fg_price_vol")
+    # Daily has SH600000 & SZ000002 (4 rows total)
+    pv_data = {"date": [dates[0], dates[0], dates[1], dates[1]], "code": ["SH600000", "SZ000002", "SH600000", "SZ000002"]}
+    for f in pv_schema:
+        if f.name not in ("date", "code"):
+            pv_data[f.name] = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    write_parquet_zstd_atomic(
+        pd.DataFrame(pv_data),
+        hub / "features" / "fg_price_vol" / "year=2025.parquet",
+        schema=pv_schema,
+    )
+
+    # fg_micro_5m ALSO has 4 rows total, but for SH600000 & SZ000001 (NOT SZ000002)!
+    bronze = tmp_path / "bronze"
+    bronze.mkdir()
+    _make_synthetic_5m_bars(["2025-01-02", "2025-01-03"], ["600000.XSHG", "000001.XSHE"], left_closed=True, seed=13).to_parquet(
+        bronze / "2025.parquet", index=False
+    )
+    build_all_micro_5m(bronze, hub, start_year=2025, emit_start_date="2025-01-02", hot_year=2026)
+
+    st = HubStore(hub)
+    df = st.load_features(groups=["price_vol", "fg_micro_5m"], columns=["roc_5", "m5_amt_hhi_1d"])
+    assert len(df) == 4
+    # SZ000002 has NO 5m data -> MUST be NaN (NOT silently stitched with SZ000001's 5m values!)
+    assert df[df["code"] == "SZ000002"]["m5_amt_hhi_1d"].isna().all()
+    assert df[df["code"] == "SH600000"]["m5_amt_hhi_1d"].notna().all()
+
+    # Also verify use_u8=True with fg_micro_5m falls back cleanly to features/fg_micro_5m without crashing
+    df_u8 = st.load_features(groups=["fg_micro_5m"], columns=["m5_amt_hhi_1d"], use_u8=True, dequantize_u8=True)
+    assert len(df_u8) == 4
+    assert df_u8["m5_amt_hhi_1d"].dtype == np.float32
+
+    # CR Important #6: compact training bundle recognizes fg_micro_5m columns as feature_cols
+    from cn_data_hub.v2.query import load_compact_training_bundle
+
+    bundle_p = tmp_path / "bundle.parquet"
+    st.export_compact_training_bundle(
+        bundle_p,
+        groups=["price_vol", "fg_micro_5m"],
+        columns=["roc_5", "m5_amt_hhi_1d"],
+        universe_mask=None,
+        extra_cols=(),
+        quantize_u8=False,
+    )
+    b_ds = load_compact_training_bundle(bundle_p)
+    assert "m5_amt_hhi_1d" in b_ds.feature_cols
+
+
+def test_cr_commercial_bronze_preserved_and_overlap_breaker_and_long_suspension(tmp_path: Path) -> None:
+    """CR Important #4, #5, #7, #8: preserve commercial pack with 'source' col, halt on >25bp overlap, handle long suspension."""
+    from cn_data_hub.v2.micro_5m import _detect_left_closed_shift_ms, sync_micro_5m_from_xtdata
+
+    # #5: full-array timestamp detection when >50,000 rows have 09:30 auction + 15:00 close
+    arr_60k = np.concatenate([np.full(55_000, 9 * 60 + 30, dtype=np.int16), np.full(5_000, 15 * 60, dtype=np.int16)])
+    assert _detect_left_closed_shift_ms(arr_60k, None) == 0
+
+    # #4: commercial Bronze file containing 'source' column must NEVER be overwritten in-place
+    bronze = tmp_path / "bronze"
+    bronze.mkdir()
+    b_comm = _make_synthetic_5m_bars(["2026-10-29", "2026-10-30"], ["000001.XSHE", "600000.XSHG"], left_closed=True, seed=21)
+    b_comm["source"] = "derived_from_stocks_1m"
+    comm_path = bronze / "2026-10.parquet"
+    b_comm.to_parquet(comm_path, index=False)
+    orig_bytes = comm_path.read_bytes()
+
+    b_xt = _make_synthetic_5m_bars(["2026-10-30", "2026-11-02"], ["000001.XSHE", "600000.XSHG"], left_closed=False, seed=21)
+    written = append_bronze_5m_month(bronze, b_xt)
+    assert comm_path.read_bytes() == orig_bytes  # 100% untouched!
+    assert (bronze / "2026-11.parquet").is_file()
+    assert str(bronze / "2026-11.parquet") in written
+
+    # #8: overlap parity breaker trips when fetched bars diverge > 25bp from existing Silver
+    syms12 = [f"0000{i:02d}.XSHE" for i in range(1, 13)]
+    b_ok = _make_synthetic_5m_bars(["2026-10-29", "2026-10-30"], syms12, left_closed=True, seed=77)
+    b_ok.to_parquet(bronze / "2026-10.parquet", index=False)
+    hub = tmp_path / "hub_v2"
+    build_all_micro_5m(bronze, hub, start_year=2026, emit_start_date="2026-10-29", hot_year=2026)
+
+    b_bad = b_ok.copy()
+    b_bad["ts"] = b_bad["ts"] + 5 * 60 * 1000
+    b_bad["close"] = b_bad["close"] * 1.10  # 1000bp divergence!
+    b_bad["open"] = b_bad["open"] * 1.10
+    res_trip = sync_micro_5m_from_xtdata(
+        hub,
+        bronze_dir=bronze,
+        start_date="2026-10-29",
+        end_date="2026-10-30",
+        fetch_bars_fn=lambda *a, **kw: b_bad,
+        max_overlap_diff_bp=25.0,
+    )
+    assert res_trip["ok"] is False
+    assert res_trip["status"] == "overlap_parity_failed"
+
+    # #7: long suspension (>75 calendar days gap) still matches full batch build bit-for-bit!
+    dates_early = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-07-01", periods=15)]
+    date_resume = "2025-12-15"  # >150 calendar days later!
+    b_early = _make_synthetic_5m_bars(dates_early, ["000001.XSHE"], left_closed=True, seed=91)
+    b_resume = _make_synthetic_5m_bars([date_resume], ["000001.XSHE"], left_closed=True, seed=92)
+    br_batch = tmp_path / "br_susp_batch"
+    br_batch.mkdir()
+    pd.concat([b_early, b_resume], ignore_index=True).to_parquet(br_batch / "2025.parquet", index=False)
+    h_batch = tmp_path / "h_susp_batch"
+    build_all_micro_5m(br_batch, h_batch, start_year=2025, emit_start_date="2025-07-01", hot_year=2026)
+
+    br_inc = tmp_path / "br_susp_inc"
+    br_inc.mkdir()
+    b_early.to_parquet(br_inc / "2025.parquet", index=False)
+    h_inc = tmp_path / "h_susp_inc"
+    build_all_micro_5m(br_inc, h_inc, start_year=2025, emit_start_date="2025-07-01", hot_year=2026)
+    update_daily_micro_5m(h_inc, target_date=date_resume, bars_5m_df=b_resume, lookback_calendar_days=40, hot_year=2026)
+
+    df_b = HubStore(h_batch).load_features(groups=["fg_micro_5m"], start=date_resume, end=date_resume)
+    df_i = HubStore(h_inc).load_features(groups=["fg_micro_5m"], start=date_resume, end=date_resume)
+    assert float(df_b["m5_tail30_amt_share_20d"].iloc[0]) == float(df_i["m5_tail30_amt_share_20d"].iloc[0])
+    assert float(df_b["m5_max_bar_ret_5d"].iloc[0]) == float(df_i["m5_max_bar_ret_5d"].iloc[0])
+
+
+def test_cr_ssh_command_builder_uses_hms_and_file_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CR Critical #2 & #3: xtdata 5m fetch uses YYYYMMDD000000..235959, shlex.quote, and cfg.json file (not argv)."""
+    import subprocess
+    from cn_data_hub.v2 import micro_5m
+
+    captured: dict = {}
+
+    def fake_run(cmd, input=None, **kwargs):
+        captured["cmd"] = cmd
+        captured["script"] = input.decode("utf-8") if isinstance(input, (bytes, bytearray)) else str(input)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    micro_5m._default_fetch_xtdata_bars_via_ssh(
+        ["000001.SZ", "600000.SH"],
+        "2026-11-01",
+        "2026-12-18",
+        win_python="/mnt/c/Program Files/Python/python.exe",
+    )
+    script = captured["script"]
+    # Inspect decoded cfg payload embedded in script
+    import base64, json, re
+
+    b64_matches = re.findall(r'echo "([A-Za-z0-9+/=]+)" \| base64 -d', script)
+    decoded = [base64.b64decode(m).decode("utf-8") for m in b64_matches]
+    cfg_decoded = [d for d in decoded if d.lstrip().startswith("{")][0]
+    cfg_obj = json.loads(cfg_decoded)
+    assert cfg_obj["start_time"] == "20261101000000"
+    assert cfg_obj["end_time"] == "20261218235959"
+    assert "'/mnt/c/Program Files/Python/python.exe'" in script  # shlex.quote
+    assert "cfg.json" in script  # config passed via file, not Windows argv!
+
+
