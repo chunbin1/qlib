@@ -564,6 +564,10 @@ def test_cr_ssh_command_builder_uses_hms_and_file_config(monkeypatch: pytest.Mon
     assert cfg_obj["end_time"] == "20261218235959"
     assert "'/mnt/c/Program Files/Python/python.exe'" in script  # shlex.quote
     assert "cfg.json" in script  # config passed via file, not Windows argv!
+    py_decoded = [d for d in decoded if "download_history_data2" in d][0]
+    assert "incrementally=False" in py_decoded
+    assert "* 100.0" in py_decoded
+    assert "< /dev/null" in script
 
 
 def test_cr2_xtdata_completeness_guard_self_heal_watermark_shift_false_and_stale_ytd_cleanup(

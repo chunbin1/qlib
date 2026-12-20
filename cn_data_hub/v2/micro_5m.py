@@ -1233,7 +1233,8 @@ if not codes:
 
 for i in range(0, len(codes), batch_sz):
     sub = codes[i:i + batch_sz]
-    xtdata.download_history_data2(sub, period="5m", start_time=s_time, end_time=e_time, incrementally=True)
+    # Explicit start_time requires incrementally=False in xtquant; True skips uncached history
+    xtdata.download_history_data2(sub, period="5m", start_time=s_time, end_time=e_time, incrementally=False)
 
 parts = []
 for i in range(0, len(codes), batch_sz):
@@ -1257,7 +1258,8 @@ for i in range(0, len(codes), batch_sz):
             "high": df["high"].to_numpy(dtype=np.float64),
             "low": df["low"].to_numpy(dtype=np.float64),
             "close": df["close"].to_numpy(dtype=np.float64),
-            "volume": df["volume"].to_numpy(dtype=np.float64),
+            # xtdata 5m volume is in lots (100 shares); convert to shares to match commercial Bronze 1:1
+            "volume": df["volume"].to_numpy(dtype=np.float64) * 100.0,
             "amount": df["amount"].to_numpy(dtype=np.float64),
         })
         parts.append(p)
@@ -1301,7 +1303,7 @@ OUT_WIN=$(wslpath -w "$TMP_WIN_DIR/bars_5m.parquet")
 SCR_WIN=$(wslpath -w "$TMP_WIN_DIR/pull_5m.py")
 CFG_WIN=$(wslpath -w "$TMP_WIN_DIR/cfg.json")
 echo "{b64_cfg}" | base64 -d | python3 -c "import json,sys; d=json.load(sys.stdin); d['out_pq']=sys.argv[1]; open(sys.argv[2],'w',encoding='utf-8').write(json.dumps(d))" "$OUT_WIN" "$TMP_WIN_DIR/cfg.json"
-"$WIN_PY" "$SCR_WIN" "$CFG_WIN" >&2
+"$WIN_PY" "$SCR_WIN" "$CFG_WIN" < /dev/null >&2
 cat "$TMP_WIN_DIR/bars_5m.parquet"
 """
 
