@@ -394,11 +394,15 @@ def run_morning_0935(
                 "as_of": f"{target_d[:4]}-{target_d[4:6]}-{target_d[6:8]}",
                 "d": target_d,
                 "source": "live_bars_json",
+                "include_vanguard_long": bool(include_vanguard_long),
                 "candidates": [],
                 "elapsed_sec": round(time.time() - t0, 2),
                 "generated_at": datetime.now().isoformat(timespec="seconds"),
             }
-            _atomic_write_text(CACHE_DIR / "live_morning_signals.json", json.dumps(out, indent=2, ensure_ascii=False))
+            mode_fn = "live_vanguard_morning_signals.json" if include_vanguard_long else "live_centurion_morning_signals.json"
+            payload_s = json.dumps(out, indent=2, ensure_ascii=False)
+            _atomic_write_text(CACHE_DIR / mode_fn, payload_s)
+            _atomic_write_text(CACHE_DIR / "live_morning_signals.json", payload_s)
             return out
         if live_strict:
             if "bar_date" not in day_df.columns or not (day_df["bar_date"].astype(str).str.replace("-", "") == target_d).all():
@@ -664,9 +668,10 @@ def run_morning_0935(
         "elapsed_sec": round(time.time() - t0, 2),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }
-    if include_vanguard_long:
-        _atomic_write_text(CACHE_DIR / "live_vanguard_morning_signals.json", json.dumps(out, indent=2, ensure_ascii=False))
-    _atomic_write_text(CACHE_DIR / "live_morning_signals.json", json.dumps(out, indent=2, ensure_ascii=False))
+    mode_fn = "live_vanguard_morning_signals.json" if include_vanguard_long else "live_centurion_morning_signals.json"
+    payload_s = json.dumps(out, indent=2, ensure_ascii=False)
+    _atomic_write_text(CACHE_DIR / mode_fn, payload_s)
+    _atomic_write_text(CACHE_DIR / "live_morning_signals.json", payload_s)
     return out
 
 
