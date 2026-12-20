@@ -510,3 +510,75 @@ def test_cr_m2_missing_core_column_triggers_safe_fallback() -> None:
     assert bool(diag["fallback_mask"][0]) is True
 
 
+def test_cr2_persist_live_focal_preds_and_retrain_m1_m2_strict_exit(tmp_path: Path) -> None:
+    """CR2 P2-1 & P2-3:
+    - _persist_live_focal_preds atomically upserts post-OOF FocalMS predictions without duplicates/NaNs.
+    - retrain_m1.sh strict-fails on M2 refresh failure iff CBQ_RETRAIN_STRATEGY=micro_m2_microsoft_k6_etf.
+    """
+    import os
+    import subprocess
+    from cn_limit_lab.live_signals import _persist_live_focal_preds
+
+    hub = tmp_path / "hub_v2"
+    df1 = pd.DataFrame(
+        [
+            {"date": pd.Timestamp("2026-12-15"), "code": "SZ000001", "focal_minesweep_blend": 1.25},
+            {"date": pd.Timestamp("2026-12-15"), "code": "SZ000002", "focal_minesweep_blend": float("nan")},
+        ]
+    )
+    out_p = _persist_live_focal_preds(df1, hub_root=hub)
+    assert out_p is not None and out_p.is_file()
+    got1 = pd.read_parquet(out_p)
+    assert len(got1) == 1 and got1["code"].tolist() == ["SZ000001"]
+
+    df2 = pd.DataFrame(
+        [
+            {"date": pd.Timestamp("2026-12-15"), "code": "SZ000001", "focal_minesweep_blend": 1.75},
+            {"date": pd.Timestamp("2026-12-16"), "code": "SZ000002", "focal_minesweep_blend": 0.50},
+        ]
+    )
+    _persist_live_focal_preds(df2, hub_root=hub)
+    got2 = pd.read_parquet(out_p)
+    assert len(got2) == 2
+    assert float(got2.loc[got2["code"] == "SZ000001", "focal_minesweep_blend"].iloc[0]) == pytest.approx(1.75)
+
+    # Verify retrain_m1.sh refresh_live_signals behavior with fake PYTHON that fails on M2
+    script_path = Path(__file__).resolve().parents[1] / "cn_limit_lab" / "micro_limit" / "retrain_m1.sh"
+    assert script_path.is_file()
+    fake_py = tmp_path / "fake_py.sh"
+    fake_py.write_text(
+        "#!/usr/bin/env bash\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == "micro_m2_microsoft_k6_etf" ]]; then exit 7; fi\n'
+        "done\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    # Extract refresh_live_signals function body and invoke with fake PYTHON
+    src = script_path.read_text(encoding="utf-8")
+    fn_start = src.index("refresh_live_signals()")
+    fn_end = src.index("\nif [[ \"$DRY_RUN\"", fn_start)
+    fn_code = src[fn_start:fn_end]
+
+    harness = f'set -euo pipefail\nPYTHON="{fake_py}"\nHUB_ROOT="{hub}"\n{fn_code}\nrefresh_live_signals\n'
+    # Case A: M1 retrain -> M2 failure tolerated (rc=0)
+    r_m1 = subprocess.run(
+        ["bash", "-c", harness],
+        env={**os.environ, "CBQ_RETRAIN_STRATEGY": "micro_m1_focal_k6_etf"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_m1.returncode == 0
+    assert "WARN" in r_m1.stderr
+    # Case B: M2 retrain -> M2 failure strictly propagates non-zero exit code!
+    r_m2 = subprocess.run(
+        ["bash", "-c", harness],
+        env={**os.environ, "CBQ_RETRAIN_STRATEGY": "micro_m2_microsoft_k6_etf"},
+        capture_output=True,
+        text=True,
+    )
+    assert r_m2.returncode == 7
+
+
+

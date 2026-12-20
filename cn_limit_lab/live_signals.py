@@ -1302,6 +1302,49 @@ def blend_m2_microsoft_signal(
     }
 
 
+def _persist_live_focal_preds(live_pred_df: pd.DataFrame, *, hub_root: Path) -> Path | None:
+    """Atomically upsert post-OOF live FocalMS predictions for zero-ML consumers (cb-quant native backtests)."""
+    if live_pred_df is None or live_pred_df.empty:
+        return None
+    req = ["date", "code", "focal_minesweep_blend"]
+    if not all(c in live_pred_df.columns for c in req):
+        return None
+    clean = live_pred_df[req].copy()
+    clean["date"] = pd.to_datetime(clean["date"]).dt.tz_localize(None)
+    clean["code"] = clean["code"].astype(str)
+    vals = clean["focal_minesweep_blend"].to_numpy(dtype=np.float64, na_value=np.nan)
+    clean = clean[np.isfinite(vals)].copy()
+    if clean.empty:
+        return None
+    clean["focal_minesweep_blend"] = clean["focal_minesweep_blend"].astype(np.float32)
+
+    out_dir = Path(hub_root).expanduser() / "models" / "micro_m1_focal_live"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "live_focal_preds.parquet"
+
+    if out_path.is_file():
+        try:
+            old_df = pd.read_parquet(out_path, columns=req)
+            old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
+            old_df["code"] = old_df["code"].astype(str)
+            old_df["focal_minesweep_blend"] = old_df["focal_minesweep_blend"].astype(np.float32)
+            merged = pd.concat([old_df, clean], ignore_index=True)
+        except Exception:
+            merged = clean
+    else:
+        merged = clean
+
+    merged = (
+        merged.sort_values(["date", "code"], kind="mergesort")
+        .drop_duplicates(subset=["date", "code"], keep="last")
+        .reset_index(drop=True)
+    )
+    tmp_path = out_dir / f".live_focal_preds.{os.getpid()}.tmp.parquet"
+    merged.to_parquet(tmp_path, index=False, compression="zstd")
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
 def export_micro_m1_or_r1(
     strategy_key: str,
     *,
@@ -1362,6 +1405,7 @@ def export_micro_m1_or_r1(
         live_dates = [d for d in store.cal if d > max_oof_dt]
         if live_dates:
             live_pred_df = score_live_m1_dates_from_hub(live_dates, hub_root=hub_root, model_dir=DEFAULT_M1_MODEL_DIR)
+            _persist_live_focal_preds(live_pred_df, hub_root=hub_root)
             pred_all = pd.concat([oof_valid_df, live_pred_df], ignore_index=True)
         else:
             pred_all = oof_valid_df

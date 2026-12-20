@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import gc
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -792,7 +793,11 @@ def _discover_bronze_files_by_year(bronze_dir: Path, *, start_year: int = 2018) 
     return dict(sorted(by_year.items()))
 
 
-def _canonicalize_bronze_bars_df(bars_df: pd.DataFrame) -> pd.DataFrame:
+def _canonicalize_bronze_bars_df(
+    bars_df: pd.DataFrame,
+    *,
+    shift_plus_5min: bool | None = None,
+) -> pd.DataFrame:
     """Normalize arbitrary 5m bar DataFrame into canonical right-closed Bronze schema."""
     if bars_df.empty:
         return pd.DataFrame(columns=["ts", "symbol", "open", "high", "low", "close", "volume", "amount"])
@@ -808,18 +813,18 @@ def _canonicalize_bronze_bars_df(bars_df: pd.DataFrame) -> pd.DataFrame:
     if "ts" in df.columns:
         ts_raw = df["ts"].to_numpy(dtype=np.int64, copy=False)
         mod0 = (((ts_raw + UTC8_MS) % DAY_MS) // 60_000).astype(np.int16)
-        shift_ms = _detect_left_closed_shift_ms(mod0, None)
+        shift_ms = _detect_left_closed_shift_ms(mod0, shift_plus_5min)
         ts_norm = ts_raw + shift_ms
     elif "time" in df.columns:
         ts_raw = df["time"].to_numpy(dtype=np.int64, copy=False)
         mod0 = (((ts_raw + UTC8_MS) % DAY_MS) // 60_000).astype(np.int16)
-        shift_ms = _detect_left_closed_shift_ms(mod0, None)
+        shift_ms = _detect_left_closed_shift_ms(mod0, shift_plus_5min)
         ts_norm = ts_raw + shift_ms
     elif "date_int" in df.columns and "hm" in df.columns:
         d_int = df["date_int"].to_numpy(dtype=np.int32, copy=False)
         hm = df["hm"].to_numpy(dtype=np.int16, copy=False)
         mod0 = (hm // 100) * 60 + (hm % 100)
-        shift_min = 5 if _detect_left_closed_shift_ms(mod0, None) else 0
+        shift_min = 5 if _detect_left_closed_shift_ms(mod0, shift_plus_5min) else 0
         day_ms = pd.to_datetime(d_int.astype(str), format="%Y%m%d").values.astype("datetime64[ms]").astype(np.int64)
         ts_norm = day_ms + (mod0.astype(np.int64) + shift_min) * 60_000 - UTC8_MS
     else:
@@ -845,6 +850,7 @@ def append_bronze_5m_month(
     bars_5m_df: pd.DataFrame,
     *,
     preserve_commercial_months: bool = True,
+    shift_plus_5min: bool | None = None,
 ) -> list[str]:
     """Idempotently append right-closed A-share 5m bars into ``bronze_dir/YYYY-MM.parquet``.
 
@@ -854,7 +860,7 @@ def append_bronze_5m_month(
     """
     b_dir = Path(bronze_dir).expanduser()
     b_dir.mkdir(parents=True, exist_ok=True)
-    canon = _canonicalize_bronze_bars_df(bars_5m_df)
+    canon = _canonicalize_bronze_bars_df(bars_5m_df, shift_plus_5min=shift_plus_5min)
     if canon.empty:
         return []
 
@@ -963,6 +969,10 @@ def build_all_micro_5m(
 
             s_path = silver_out_dir / shard_filename(yr, hot_year=hot_year)
             write_parquet_zstd_atomic(yr_daily[list(SILVER_MICRO_5M_DAILY_COLS)], s_path, schema=SILVER_MICRO_5M_DAILY_SCHEMA)
+            if yr < int(hot_year):
+                stale_ytd = silver_out_dir / f"year={yr}_ytd.parquet"
+                if stale_ytd.is_file() and stale_ytd != s_path:
+                    stale_ytd.unlink()
             silver_bytes += int(s_path.stat().st_size)
             silver_rows_by_year[str(yr)] = int(len(yr_daily))
             daily_parts.append(yr_daily)
@@ -990,6 +1000,10 @@ def build_all_micro_5m(
             sub = gold_df[gold_df["date"].dt.year == yr].reset_index(drop=True)
             g_path = gold_out_dir / shard_filename(yr, hot_year=hot_year)
             write_parquet_zstd_atomic(sub[["date", "code"] + list(FG_MICRO_5M_COLS)], g_path, schema=FG_MICRO_5M_SCHEMA)
+            if yr < int(hot_year):
+                stale_g_ytd = gold_out_dir / f"year={yr}_ytd.parquet"
+                if stale_g_ytd.is_file() and stale_g_ytd != g_path:
+                    stale_g_ytd.unlink()
             gold_bytes += int(g_path.stat().st_size)
             gold_rows_by_year[str(yr)] = int(len(sub))
 
@@ -1024,6 +1038,7 @@ def update_daily_micro_5m(
     bronze_dir: Path | str | None = None,
     lookback_calendar_days: int = 75,
     hot_year: int = DEFAULT_HOT_YEAR,
+    shift_plus_5min: bool | None = None,
     _precomputed_daily: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Stream-batch isomorphic incremental update for 1 or more trading dates.
@@ -1044,7 +1059,7 @@ def update_daily_micro_5m(
     daily_new = (
         _precomputed_daily.copy()
         if _precomputed_daily is not None
-        else normalize_and_aggregate_bars_5m(bars_5m_df, shift_plus_5min=None, strict_48=False)
+        else normalize_and_aggregate_bars_5m(bars_5m_df, shift_plus_5min=shift_plus_5min, strict_48=False)
     )
     if target_date is not None:
         if isinstance(target_date, str):
@@ -1067,14 +1082,19 @@ def update_daily_micro_5m(
 
     bronze_written: list[str] = []
     if bronze_dir is not None and not bars_5m_df.empty:
-        canon_for_bronze = _canonicalize_bronze_bars_df(bars_5m_df)
+        canon_for_bronze = _canonicalize_bronze_bars_df(bars_5m_df, shift_plus_5min=shift_plus_5min)
         if not canon_for_bronze.empty:
             if target_date is not None:
                 target_day_set = {str(pd.Timestamp(d).date()) for d in target_dates}
                 bj_day = pd.to_datetime(canon_for_bronze["ts"] + UTC8_MS, unit="ms").dt.strftime("%Y-%m-%d")
                 canon_for_bronze = canon_for_bronze[bj_day.isin(target_day_set)].reset_index(drop=True)
             if not canon_for_bronze.empty:
-                bronze_written = append_bronze_5m_month(bronze_dir, canon_for_bronze, preserve_commercial_months=True)
+                bronze_written = append_bronze_5m_month(
+                    bronze_dir,
+                    canon_for_bronze,
+                    preserve_commercial_months=True,
+                    shift_plus_5min=False,
+                )
 
     min_target = min(target_dates)
     max_target = max(target_dates)
@@ -1305,6 +1325,65 @@ cat "$TMP_WIN_DIR/bars_5m.parquet"
         return pq.read_table(tf.name).to_pandas()
 
 
+def _load_daily_equity_counts(
+    hub_root: Path,
+    *,
+    start: pd.Timestamp | str | None = None,
+    end: pd.Timestamp | str | None = None,
+) -> dict[pd.Timestamp, int]:
+    """Count active A-share (SH6/SZ0/SZ3, amount_yuan > 0) stocks per day in ``silver/bars_1d/equities``."""
+    eq_dir = hub_root / "silver" / "bars_1d" / "equities"
+    if not eq_dir.is_dir():
+        return {}
+    shards = list_shards_for_range(eq_dir, start=start, end=end)
+    if not shards:
+        return {}
+    counts: dict[pd.Timestamp, int] = {}
+    ts_s = pd.Timestamp(start).tz_localize(None) if start is not None else None
+    ts_e = pd.Timestamp(end).tz_localize(None) if end is not None else None
+    for sp in shards:
+        pf = pq.ParquetFile(sp)
+        avail = set(pf.schema_arrow.names)
+        cols = [c for c in ("date", "code", "amount_yuan") if c in avail]
+        if "date" not in cols or "code" not in cols:
+            continue
+        df = pq.read_table(sp, columns=cols).to_pandas()
+        if df.empty:
+            continue
+        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+        if ts_s is not None:
+            df = df[df["date"] >= ts_s]
+        if ts_e is not None:
+            df = df[df["date"] <= ts_e]
+        if df.empty:
+            continue
+        if "amount_yuan" in df.columns:
+            df = df[pd.to_numeric(df["amount_yuan"], errors="coerce").fillna(0.0) > 0.0]
+        df = df[df["code"].astype(str).str.startswith(("SH6", "SZ0", "SZ3"))]
+        if df.empty:
+            continue
+        for dt_val, n_u in df.groupby("date")["code"].nunique().items():
+            counts[pd.Timestamp(dt_val).tz_localize(None)] = int(n_u)
+    return counts
+
+
+def _required_daily_stock_count(
+    dt: pd.Timestamp,
+    eq_counts: dict[pd.Timestamp, int],
+    *,
+    min_daily_stocks: int,
+    min_daily_coverage: float,
+) -> tuple[int, int | None]:
+    """Return ``(required_count, daily_equity_ref_count_or_none)`` for cross-section completeness guard."""
+    ref_cnt = eq_counts.get(dt)
+    if ref_cnt is not None and ref_cnt > 0:
+        rel_req = max(1, int(math.ceil(ref_cnt * float(min_daily_coverage))))
+        if ref_cnt >= int(min_daily_stocks):
+            return max(int(min_daily_stocks), rel_req), int(ref_cnt)
+        return rel_req, int(ref_cnt)
+    return int(min_daily_stocks), None
+
+
 def sync_micro_5m_from_xtdata(
     hub_root: Path | str = DEFAULT_HUB_ROOT,
     *,
@@ -1318,17 +1397,28 @@ def sync_micro_5m_from_xtdata(
     fetch_bars_fn: Callable[..., pd.DataFrame] | None = None,
     update_manifest: bool = False,
     max_overlap_diff_bp: float = 25.0,
+    min_daily_stocks: int = 3500,
+    min_daily_coverage: float = 0.80,
+    shift_plus_5min: bool | None = False,
 ) -> dict[str, Any]:
     """Pull read-only 5m A-share bars via MiniQMT ``xtdata`` and incrementally update Bronze/Silver/Gold.
 
-    Automatically detects missing trailing dates when ``start_date`` is omitted (starting from the
-    day after the latest existing Silver ``micro_5m_daily`` date, or ``end_date`` if none), and
-    enforces an overlap parity circuit-breaker (``max_overlap_diff_bp``) whenever overlap dates exist.
+    Safeguards:
+    - Defaults to ``shift_plus_5min=False`` because MiniQMT ``xtdata`` 5m bars are right-closed
+      (``09:35..15:00``), eliminating any risk of mis-shifting malformed partial samples.
+    - Full-market mode (``codes_qmt`` omitted) enforces a pre-write cross-section completeness gate
+      (>= ``min_daily_coverage`` of same-day ``silver/bars_1d/equities`` active SH6/SZ0/SZ3 stocks, or
+      ``>= min_daily_stocks`` when daily Silver has no row for that date) so partial ``xtdata`` drops
+      never write corrupt shards or lock the watermark.
+    - Auto-watermark derivation (``start_date=None``) self-heals: if the latest Silver ``micro_5m_daily``
+      date has an incomplete cross-section, ``eff_start`` rewinds to ``last_dt`` instead of ``last_dt + 1``.
+    - Enforces an overlap parity circuit-breaker (``max_overlap_diff_bp``) whenever overlap dates exist.
     """
     t0 = time.perf_counter()
     h_root = Path(hub_root).expanduser()
     b_dir = Path(bronze_dir).expanduser()
     silver_dir = h_root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH
+    enforce_cross_section_guard = (codes_qmt is None or len(codes_qmt) == 0) and int(min_daily_stocks) > 0
 
     # Infer date window if not explicitly provided (guard against empty/NaT shards)
     eff_end = end_date
@@ -1347,10 +1437,27 @@ def sync_micro_5m_from_xtdata(
     if eff_start is None:
         s_shards = list_shards_for_range(silver_dir)
         for sp in reversed(s_shards):
-            last_s = pq.read_table(sp, columns=["date"]).column("date").to_pandas()
-            last_dt = pd.to_datetime(last_s).max() if len(last_s) else pd.NaT
+            last_tbl = pq.read_table(sp, columns=["date", "code"]).to_pandas()
+            if last_tbl.empty:
+                continue
+            last_tbl["date"] = pd.to_datetime(last_tbl["date"]).dt.tz_localize(None)
+            last_dt = last_tbl["date"].max()
             if pd.notna(last_dt):
-                eff_start = (last_dt + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                last_cnt = int(last_tbl.loc[last_tbl["date"] == last_dt, "code"].nunique())
+                is_last_complete = True
+                if enforce_cross_section_guard:
+                    eq_last = _load_daily_equity_counts(h_root, start=last_dt, end=last_dt)
+                    req_last, _ = _required_daily_stock_count(
+                        last_dt,
+                        eq_last,
+                        min_daily_stocks=min_daily_stocks,
+                        min_daily_coverage=min_daily_coverage,
+                    )
+                    is_last_complete = last_cnt >= req_last
+                if is_last_complete:
+                    eff_start = (last_dt + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                else:
+                    eff_start = last_dt.strftime("%Y-%m-%d")
                 break
         if eff_start is None:
             eff_start = eff_end
@@ -1395,10 +1502,57 @@ def sync_micro_5m_from_xtdata(
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    # Aggregate once and reuse both for overlap parity circuit-breaker and incremental upsert
+    # Aggregate once (explicit shift_plus_5min=False for right-closed xtdata) and validate before any write
     overlap_audit: dict[str, Any] = {}
-    daily_preview = normalize_and_aggregate_bars_5m(bars_df, shift_plus_5min=None, strict_48=False)
-    if not daily_preview.empty and silver_dir.is_dir():
+    daily_preview = normalize_and_aggregate_bars_5m(bars_df, shift_plus_5min=shift_plus_5min, strict_48=False)
+    if daily_preview.empty:
+        return {
+            "ok": False,
+            "status": "empty_complete_48_bars",
+            "start_date": eff_start,
+            "end_date": eff_end,
+            "error": "xtdata bars yielded 0 complete 48-bar A-share stock-days (check timestamps / shift_plus_5min)",
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+
+    # Pre-write cross-section completeness gate (prevents partial xtdata fetch from polluting Silver watermark)
+    if enforce_cross_section_guard:
+        min_p = daily_preview["date"].min()
+        max_p = daily_preview["date"].max()
+        eq_counts = _load_daily_equity_counts(h_root, start=min_p, end=max_p)
+        incomplete_dates: list[dict[str, Any]] = []
+        for dt_val, n_u in daily_preview.groupby("date")["code"].nunique().items():
+            dt_ts = pd.Timestamp(dt_val).tz_localize(None)
+            req_n, ref_n = _required_daily_stock_count(
+                dt_ts,
+                eq_counts,
+                min_daily_stocks=min_daily_stocks,
+                min_daily_coverage=min_daily_coverage,
+            )
+            if int(n_u) < req_n:
+                incomplete_dates.append(
+                    {
+                        "date": dt_ts.strftime("%Y-%m-%d"),
+                        "actual_stocks": int(n_u),
+                        "required_stocks": int(req_n),
+                        "daily_equity_ref": ref_n,
+                    }
+                )
+        if incomplete_dates:
+            return {
+                "ok": False,
+                "status": "incomplete_cross_section",
+                "start_date": eff_start,
+                "end_date": eff_end,
+                "incomplete_dates": incomplete_dates,
+                "error": (
+                    f"Incomplete 5m cross-section on {len(incomplete_dates)} date(s) "
+                    f"(first={incomplete_dates[0]}); aborted write to protect Bronze/Silver/Gold watermark."
+                ),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+
+    if silver_dir.is_dir():
         ov_shards = list_shards_for_range(silver_dir, start=daily_preview["date"].min(), end=daily_preview["date"].max())
         if ov_shards:
             existing_ov = pd.concat([pq.read_table(sp).to_pandas() for sp in ov_shards], ignore_index=True)
@@ -1433,6 +1587,7 @@ def sync_micro_5m_from_xtdata(
         bars_5m_df=bars_df,
         bronze_dir=b_dir,
         hot_year=hot_year,
+        shift_plus_5min=shift_plus_5min,
         _precomputed_daily=daily_preview,
     )
     upd["start_date"] = eff_start

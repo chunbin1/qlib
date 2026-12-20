@@ -575,6 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_m5s.add_argument("--ssh-host", default="win-gpu")
     p_m5s.add_argument("--win-python", default=None)
     p_m5s.add_argument("--hot-year", type=int, default=2026)
+    p_m5s.add_argument("--min-daily-stocks", type=int, default=3500, help="Min complete 48-bar stocks per day gate (0 disables)")
     p_m5s.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after sync")
     p_m5s.add_argument("--json", action="store_true", dest="cmd_json")
 
@@ -780,6 +781,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ssh_host=args.ssh_host,
             win_python=args.win_python,
             hot_year=args.hot_year,
+            min_daily_stocks=args.min_daily_stocks,
             update_manifest=args.update_manifest,
         )
         _emit(res, as_json=as_json)

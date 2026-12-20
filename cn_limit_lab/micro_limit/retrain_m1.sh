@@ -67,10 +67,28 @@ refresh_live_signals() {
     --hub-root "$HUB_ROOT" \
     --skip-backtest
   echo "[retrain_m1] 正在同步刷新共享底座的 M2 MicroSoft 实时选股合约 (micro_m2_microsoft_k6_etf)..."
-  "$PYTHON" -u -m cn_limit_lab.live_signals \
-    --strategy micro_m2_microsoft_k6_etf \
-    --hub-root "$HUB_ROOT" \
-    --skip-backtest || echo "[retrain_m1][WARN] M2 MicroSoft 实时合约刷新失败（不影响 M1 已更新）" >&2
+  local m2_dir="$HUB_ROOT/live_picks/micro_m2_microsoft_k6_etf"
+  local m2_hist_args=()
+  local m2_csv_count=0
+  if [[ -d "$m2_dir" ]]; then
+    m2_csv_count=$(find "$m2_dir" -maxdepth 1 -name 'picks_*.csv' | wc -l | tr -d ' ')
+  fi
+  if [[ "$m2_csv_count" -lt 60 ]]; then
+    m2_hist_args=(--history-days 260)
+  fi
+  if [[ "${CBQ_RETRAIN_STRATEGY:-}" == "micro_m2_microsoft_k6_etf" ]]; then
+    "$PYTHON" -u -m cn_limit_lab.live_signals \
+      --strategy micro_m2_microsoft_k6_etf \
+      --hub-root "$HUB_ROOT" \
+      "${m2_hist_args[@]}" \
+      --skip-backtest
+  else
+    "$PYTHON" -u -m cn_limit_lab.live_signals \
+      --strategy micro_m2_microsoft_k6_etf \
+      --hub-root "$HUB_ROOT" \
+      "${m2_hist_args[@]}" \
+      --skip-backtest || echo "[retrain_m1][WARN] M2 MicroSoft 实时合约刷新失败（不影响 M1 已更新）" >&2
+  fi
 }
 
 if [[ "$DRY_RUN" == "1" ]]; then

@@ -359,6 +359,7 @@ def test_sync_micro_5m_from_xtdata_overlap_audit_and_unavailable(tmp_path: Path)
         start_date="2026-10-28",
         end_date="2026-11-02",
         fetch_bars_fn=lambda *a, **kw: pulled,
+        min_daily_stocks=10,
         update_manifest=True,
     )
     assert res_ok["ok"] is True
@@ -503,6 +504,7 @@ def test_cr_commercial_bronze_preserved_and_overlap_breaker_and_long_suspension(
         end_date="2026-10-30",
         fetch_bars_fn=lambda *a, **kw: b_bad,
         max_overlap_diff_bp=25.0,
+        min_daily_stocks=10,
     )
     assert res_trip["ok"] is False
     assert res_trip["status"] == "overlap_parity_failed"
@@ -562,5 +564,121 @@ def test_cr_ssh_command_builder_uses_hms_and_file_config(monkeypatch: pytest.Mon
     assert cfg_obj["end_time"] == "20261218235959"
     assert "'/mnt/c/Program Files/Python/python.exe'" in script  # shlex.quote
     assert "cfg.json" in script  # config passed via file, not Windows argv!
+
+
+def test_cr2_xtdata_completeness_guard_self_heal_watermark_shift_false_and_stale_ytd_cleanup(
+    tmp_path: Path,
+) -> None:
+    """CR2 P1-1, P2-2, P3-2:
+    - P1-1: partial xtdata fetch (<80% of daily equities or <min_daily_stocks) aborts without advancing watermark;
+      an already-incomplete last_dt in Silver auto-rewinds eff_start to last_dt for self-healing.
+    - P2-2: build_all_micro_5m removes stale year=YYYY_ytd.parquet when freezing year=YYYY.parquet (yr < hot_year).
+    - P3-2: sync_micro_5m_from_xtdata defaults shift_plus_5min=False so malformed 09:30 bars never mis-shift +5m.
+    """
+    from cn_data_hub.v2.contract import write_parquet_zstd_atomic
+    from cn_data_hub.v2.micro_5m import sync_micro_5m_from_xtdata
+
+    # --- P2-2: stale _ytd cleanup when hot_year advances ---
+    bronze_roll = tmp_path / "bronze_roll"
+    bronze_roll.mkdir()
+    b_2026 = _make_synthetic_5m_bars(["2026-10-29", "2026-10-30"], ["000001.XSHE", "600000.XSHG"], left_closed=True, seed=3)
+    b_2026.to_parquet(bronze_roll / "2026-10.parquet", index=False)
+    hub_roll = tmp_path / "hub_roll"
+    build_all_micro_5m(bronze_roll, hub_roll, start_year=2026, emit_start_date="2026-10-29", hot_year=2026)
+    assert (hub_roll / "silver" / "micro_5m_daily" / "year=2026_ytd.parquet").is_file()
+    assert (hub_roll / "features" / "fg_micro_5m" / "year=2026_ytd.parquet").is_file()
+
+    # Roll into 2027 -> freezes 2026 cold shard and removes stale 2026_ytd shard
+    build_all_micro_5m(bronze_roll, hub_roll, start_year=2026, emit_start_date="2026-10-29", hot_year=2027)
+    assert (hub_roll / "silver" / "micro_5m_daily" / "year=2026.parquet").is_file()
+    assert not (hub_roll / "silver" / "micro_5m_daily" / "year=2026_ytd.parquet").exists()
+    assert (hub_roll / "features" / "fg_micro_5m" / "year=2026.parquet").is_file()
+    assert not (hub_roll / "features" / "fg_micro_5m" / "year=2026_ytd.parquet").exists()
+
+    # --- P1-1: cross-section completeness guard against daily equities ---
+    syms10 = [f"0000{i:02d}.XSHE" for i in range(1, 11)]
+    hub_codes10 = [f"SZ0000{i:02d}" for i in range(1, 11)]
+    hub = tmp_path / "hub_guard"
+    bronze = tmp_path / "bronze_guard"
+    bronze.mkdir()
+
+    # Create daily Silver bars_1d/equities for 2026-10-30 and 2026-11-02 (10 active stocks each)
+    eq_rows = [
+        {"date": pd.Timestamp(d), "code": c, "amount_yuan": 5e7}
+        for d in ("2026-10-30", "2026-11-02")
+        for c in hub_codes10
+    ]
+    eq_dir = hub / "silver" / "bars_1d" / "equities"
+    eq_dir.mkdir(parents=True)
+    pd.DataFrame(eq_rows).to_parquet(eq_dir / "year=2026_ytd.parquet", index=False)
+
+    # Seed full 2026-10-30 (10/10 stocks)
+    _make_synthetic_5m_bars(["2026-10-30"], syms10, left_closed=True, seed=41).to_parquet(
+        bronze / "2026-10.parquet", index=False
+    )
+    build_all_micro_5m(bronze, hub, start_year=2026, emit_start_date="2026-10-30", hot_year=2026)
+
+    # Partial pull on 2026-11-02: only 3/10 stocks (30% < 80%) -> MUST abort without writing!
+    b_partial = _make_synthetic_5m_bars(["2026-11-02"], syms10[:3], left_closed=False, seed=42)
+    res_inc = sync_micro_5m_from_xtdata(
+        hub,
+        bronze_dir=bronze,
+        start_date=None,
+        end_date="2026-11-02",
+        fetch_bars_fn=lambda *a, **kw: b_partial,
+    )
+    assert res_inc["ok"] is False
+    assert res_inc["status"] == "incomplete_cross_section"
+    assert not (bronze / "2026-11.parquet").exists()
+    # Silver max date must remain 2026-10-30 (watermark NOT polluted!)
+    s_tbl = pq.read_table(hub / "silver" / "micro_5m_daily" / "year=2026_ytd.parquet").to_pandas()
+    assert pd.to_datetime(s_tbl["date"]).max() == pd.Timestamp("2026-10-30")
+
+    # Also test absolute min_daily_stocks floor when bars_1d/equities has no row for a date
+    res_abs = sync_micro_5m_from_xtdata(
+        hub,
+        bronze_dir=bronze,
+        start_date="2026-11-03",
+        end_date="2026-11-03",
+        fetch_bars_fn=lambda *a, **kw: _make_synthetic_5m_bars(["2026-11-03"], syms10[:3], left_closed=False, seed=43),
+    )
+    assert res_abs["ok"] is False
+    assert res_abs["status"] == "incomplete_cross_section"
+
+    # Self-healing watermark: simulate an existing incomplete last_dt (only 3/10 rows on 2026-11-02 in Silver)
+    update_daily_micro_5m(hub, target_date="2026-11-02", bars_5m_df=b_partial, bronze_dir=None, hot_year=2026)
+    captured_windows: list[tuple[str, str]] = []
+    b_full_nov2 = _make_synthetic_5m_bars(["2026-11-02"], syms10, left_closed=False, seed=44)
+
+    def _capture_and_return(codes_arg, s_d, e_d, **kw):
+        captured_windows.append((s_d, e_d))
+        return b_full_nov2
+
+    res_heal = sync_micro_5m_from_xtdata(
+        hub,
+        bronze_dir=bronze,
+        start_date=None,
+        end_date="2026-11-02",
+        fetch_bars_fn=_capture_and_return,
+    )
+    assert res_heal["ok"] is True
+    assert captured_windows == [("2026-11-02", "2026-11-02")]  # auto-rewound to incomplete last_dt!
+    s_healed = pq.read_table(hub / "silver" / "micro_5m_daily" / "year=2026_ytd.parquet").to_pandas()
+    assert int((pd.to_datetime(s_healed["date"]) == pd.Timestamp("2026-11-02")).sum()) == 10
+
+    # --- P3-2: xtdata defaults to shift_plus_5min=False ---
+    # Construct malformed feed that has 09:30 auction bar and misses 15:00 -> must NOT shift +5m into a fake 48-bar day!
+    b_malformed = _make_synthetic_5m_bars(["2026-11-03"], syms10, left_closed=True, seed=45)  # 09:30..14:55 (no 15:00!)
+    res_noshift = sync_micro_5m_from_xtdata(
+        hub,
+        bronze_dir=bronze,
+        start_date="2026-11-03",
+        end_date="2026-11-03",
+        fetch_bars_fn=lambda *a, **kw: b_malformed,
+        min_daily_stocks=1,
+    )
+    # Without auto-shifting +5m, 09:30 is dropped & 15:00 is missing -> 47 bars != 48 -> 0 valid stock-days -> ok=False!
+    assert res_noshift["ok"] is False
+
 
 
