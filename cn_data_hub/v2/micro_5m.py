@@ -1231,10 +1231,32 @@ batch_sz = int(cfg.get("batch_size", 300))
 if not codes:
     codes = [c for c in xtdata.get_stock_list_in_sector("沪深A股") if c.endswith((".SH", ".SZ"))]
 
+s_ymd = s_time[:8]
+e_ymd = e_time[:8]
+cached_skip = 0
 for i in range(0, len(codes), batch_sz):
     sub = codes[i:i + batch_sz]
-    # Explicit start_time requires incrementally=False in xtquant; True skips uncached history
-    xtdata.download_history_data2(sub, period="5m", start_time=s_time, end_time=e_time, incrementally=False)
+    # Skip re-downloading stocks already covering [s_ymd..e_ymd] in local MiniQMT cache (resumable!)
+    probe = xtdata.get_market_data_ex(
+        field_list=["time"],
+        stock_list=sub,
+        period="5m",
+        start_time=s_time,
+        end_time=e_time,
+        dividend_type="none",
+        fill_data=False,
+    )
+    need_dl = []
+    for c in sub:
+        dfc = probe.get(c)
+        if dfc is not None and len(dfc) >= 48 and str(dfc.index[0])[:8] <= s_ymd and str(dfc.index[-1])[:8] >= e_ymd:
+            cached_skip += 1
+        else:
+            need_dl.append(c)
+    if need_dl:
+        # Explicit start_time requires incrementally=False in xtquant; True skips uncached history
+        xtdata.download_history_data2(need_dl, period="5m", start_time=s_time, end_time=e_time, incrementally=False)
+    print(f"[xtdata_5m] batch {min(i + batch_sz, len(codes))}/{len(codes)} (cached={cached_skip}, downloaded={len(need_dl)})", file=sys.stderr, flush=True)
 
 parts = []
 for i in range(0, len(codes), batch_sz):
@@ -1308,7 +1330,20 @@ cat "$TMP_WIN_DIR/bars_5m.parquet"
 """
 
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host, "bash", "-s"],
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=6",
+            ssh_host,
+            "bash",
+            "-s",
+        ],
         input=remote_bash.encode("utf-8"),
         capture_output=True,
         timeout=timeout_sec,
