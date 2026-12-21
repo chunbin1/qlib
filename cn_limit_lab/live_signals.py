@@ -81,6 +81,11 @@ PICKS_CSV_COLUMNS: tuple[str, ...] = (
     "regime",
     "stock_exposure",
     "def_exposure",
+    "board",
+    "buy_eligible",
+    "hold_safe",
+    "industry_id",
+    "def_etf_weight",
 )
 
 ETF_CN_NAMES: dict[str, str] = {
@@ -220,6 +225,24 @@ def to_qmt_code(code: str) -> str:
 def lot_size_for_code(code: str) -> int:
     q = to_qlib_code(code)
     return 200 if q.startswith(("SH688", "SH689")) else 100
+
+
+def infer_cn_board_label(code: str, asset_type: str = "stock") -> str:
+    """Infer standardized CN market board label from canonical or QMT security code."""
+    if str(asset_type or "").strip().lower() == "etf":
+        return "ETF"
+    q = to_qlib_code(code)
+    if q.startswith(("SH51", "SH56", "SH58", "SZ15", "SZ16")):
+        return "ETF"
+    if q.startswith(("SH688", "SH689")):
+        return "科创板"
+    if q.startswith("SZ30"):
+        return "创业板"
+    if q.startswith("BJ") or (len(q) == 8 and q[2:4] in ("43", "83", "87", "92")):
+        return "北交所"
+    if q.startswith(("SH60", "SZ00")):
+        return "主板"
+    return "A股"
 
 
 def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
@@ -676,6 +699,267 @@ def simulate_stateful_daily_targets_micro(
     return out_by_date
 
 
+def build_pure_ranked_daily_signals_micro(
+    *,
+    cal: pd.DatetimeIndex,
+    codes: list[str],
+    sc_np: np.ndarray,
+    el_np: np.ndarray,
+    hm_np: np.ndarray,
+    pool_mask: np.ndarray,
+    rc_np: np.ndarray,
+    exp_s: pd.Series,
+    etf_codes: list[str],
+    etf_w_np: np.ndarray,
+    etf_close_np: np.ndarray,
+    export_dates: list[str],
+    names_map: dict[str, str] | None = None,
+    industry_id_np: np.ndarray | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Build account-independent daily ranked signals for M1 / M2 / R1 (full pool, no demo holdings)."""
+    exp_arr = exp_s.reindex(cal).fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=np.float64)
+    dt_to_idx = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(cal)}
+    names_lookup = names_map or {}
+    out_by_date: dict[str, list[dict[str, Any]]] = {}
+    def_etfs_by_date: dict[str, list[dict[str, Any]]] = {}
+
+    for dt_str in export_dates:
+        t = dt_to_idx.get(dt_str)
+        if t is None:
+            continue
+        sig = sc_np[t]
+        elig = el_np[t]
+        h_safe = hm_np[t]
+        pmask = pool_mask[t]
+        rc = rc_np[t]
+        sc_exp = float(np.clip(exp_arr[t], 0.0, 1.0))
+        def_exp = round(max(0.0, 1.0 - sc_exp), 6)
+
+        buy_idx = np.flatnonzero(elig & np.isfinite(sig) & np.isfinite(rc) & (rc > 0))
+        buy_order = sorted(
+            (int(j) for j in buy_idx),
+            key=lambda j: (-float(sig[j]), to_qlib_code(codes[j])),
+        )
+        buy_set = set(buy_order)
+
+        rej_idx = np.flatnonzero(pmask & (~elig) & np.isfinite(rc) & (rc > 0))
+        rej_order = sorted(
+            (int(j) for j in rej_idx if int(j) not in buy_set),
+            key=lambda j: (
+                0 if np.isfinite(sig[j]) else 1,
+                -float(sig[j]) if np.isfinite(sig[j]) else 0.0,
+                to_qlib_code(codes[j]),
+            ),
+        )
+
+        rows_t: list[dict[str, Any]] = []
+        for rk, j in enumerate(buy_order, start=1):
+            qc = to_qlib_code(codes[j])
+            iid = (
+                int(industry_id_np[t, j])
+                if (industry_id_np is not None and np.isfinite(industry_id_np[t, j]))
+                else -1
+            )
+            rows_t.append(
+                {
+                    "code": qc,
+                    "asset_type": "stock",
+                    "sleeve": "small_cap",
+                    "target_weight": 0.0,
+                    "score": round(float(sig[j]), 6),
+                    "rank": rk,
+                    "close": round(float(rc[j]), 2),
+                    "board": infer_cn_board_label(qc, "stock"),
+                    "buy_eligible": True,
+                    "hold_safe": bool(h_safe[j]),
+                    "industry_id": iid,
+                    "def_etf_weight": 0.0,
+                }
+            )
+        for j in rej_order:
+            qc = to_qlib_code(codes[j])
+            iid = (
+                int(industry_id_np[t, j])
+                if (industry_id_np is not None and np.isfinite(industry_id_np[t, j]))
+                else -1
+            )
+            sc_val = round(float(sig[j]), 6) if np.isfinite(sig[j]) else None
+            rows_t.append(
+                {
+                    "code": qc,
+                    "asset_type": "stock",
+                    "sleeve": "small_cap",
+                    "target_weight": 0.0,
+                    "score": sc_val,
+                    "rank": 0,
+                    "close": round(float(rc[j]), 2),
+                    "board": infer_cn_board_label(qc, "stock"),
+                    "buy_eligible": False,
+                    "hold_safe": bool(h_safe[j]),
+                    "industry_id": iid,
+                    "def_etf_weight": 0.0,
+                }
+            )
+
+        ew_t = etf_w_np[t]
+        etf_pairs = [(e_i, float(ew_t[e_i])) for e_i in range(len(etf_codes)) if float(ew_t[e_i]) > 1e-6]
+        etf_pairs.sort(key=lambda x: (-x[1], x[0]))
+        def_list: list[dict[str, Any]] = []
+        for e_rk, (e_i, w_rel) in enumerate(etf_pairs, start=1):
+            eqc = to_qlib_code(etf_codes[e_i])
+            w_port = round(def_exp * w_rel, 6)
+            epx = float(etf_close_np[t, e_i]) if np.isfinite(etf_close_np[t, e_i]) else 0.0
+            def_entry = {
+                "code": eqc,
+                "name": names_lookup.get(eqc, ETF_CN_NAMES.get(eqc, eqc)),
+                "weight_rel": round(w_rel, 6),
+                "target_weight": w_port,
+                "close": round(epx, 3),
+                "lot_size": lot_size_for_code(eqc),
+            }
+            def_list.append(def_entry)
+            if w_port > 1e-6 or e_rk <= 2:
+                rows_t.append(
+                    {
+                        "code": eqc,
+                        "asset_type": "etf",
+                        "sleeve": "etf_def",
+                        "target_weight": w_port,
+                        "score": round(w_rel, 6),
+                        "rank": e_rk,
+                        "close": round(epx, 3),
+                        "board": "ETF",
+                        "buy_eligible": True,
+                        "hold_safe": True,
+                        "industry_id": -1,
+                        "def_etf_weight": round(w_rel, 6),
+                    }
+                )
+        out_by_date[dt_str] = rows_t
+        def_etfs_by_date[dt_str] = def_list
+
+    return out_by_date, def_etfs_by_date
+
+
+def build_pure_ranked_daily_signals_star(
+    *,
+    cal: pd.DatetimeIndex,
+    star_cols: list[str],
+    v4_cat_sig: pd.DataFrame,
+    buy_elig: pd.DataFrame,
+    hold_ok: pd.DataFrame,
+    rc_df: pd.DataFrame,
+    ind_df: pd.DataFrame,
+    exp_therm: pd.Series,
+    etf_choice: pd.Series,
+    etfs: dict[str, pd.DataFrame],
+    export_dates: list[str],
+    names_map: dict[str, str] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Build account-independent daily ranked signals for C3 STAR (ranked against hold_safe, full pool)."""
+    dt_to_idx = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(cal)}
+    names_lookup = names_map or {}
+    out_by_date: dict[str, list[dict[str, Any]]] = {}
+    def_etfs_by_date: dict[str, list[dict[str, Any]]] = {}
+
+    for dt_str in export_dates:
+        t = dt_to_idx.get(dt_str)
+        if t is None:
+            continue
+        ts = cal[t]
+        sig_row = v4_cat_sig.iloc[t]
+        el_row = buy_elig.iloc[t]
+        hok_row = hold_ok.iloc[t]
+        rc_row = rc_df.iloc[t]
+        ind_row = ind_df.iloc[t]
+
+        sc_exp = float(np.clip(exp_therm.iloc[t], 0.0, 1.0))
+        def_exp = round(max(0.0, 1.0 - sc_exp), 6)
+        etf_ch = str(etf_choice.iloc[t])
+
+        # Rank against all hold_safe stocks with finite score (1:1 parity with C3 planner_cn rank_against_hold_eligible)
+        ranked_hold = [
+            c
+            for c in star_cols
+            if bool(hok_row[c]) and np.isfinite(sig_row[c]) and np.isfinite(rc_row[c]) and float(rc_row[c]) > 0
+        ]
+        ranked_hold.sort(key=lambda c: (-float(sig_row[c]), to_qlib_code(c)))
+        rk_map = {c: i + 1 for i, c in enumerate(ranked_hold)}
+
+        included = [
+            c
+            for c in star_cols
+            if (bool(el_row[c]) or bool(hok_row[c])) and np.isfinite(rc_row[c]) and float(rc_row[c]) > 0
+        ]
+        included.sort(
+            key=lambda c: (
+                0 if c in rk_map else 1,
+                rk_map.get(c, 10**9),
+                -float(sig_row[c]) if np.isfinite(sig_row[c]) else 0.0,
+                to_qlib_code(c),
+            )
+        )
+
+        rows_t: list[dict[str, Any]] = []
+        for c in included:
+            qc = to_qlib_code(c)
+            iid = int(ind_row[c]) if np.isfinite(ind_row[c]) else -1
+            sc_val = round(float(sig_row[c]), 6) if np.isfinite(sig_row[c]) else None
+            rows_t.append(
+                {
+                    "code": qc,
+                    "asset_type": "stock",
+                    "sleeve": "star_equity",
+                    "target_weight": 0.0,
+                    "score": sc_val,
+                    "rank": int(rk_map.get(c, 0)),
+                    "close": round(float(rc_row[c]), 2),
+                    "board": infer_cn_board_label(qc, "stock"),
+                    "buy_eligible": bool(el_row[c]),
+                    "hold_safe": bool(hok_row[c]),
+                    "industry_id": iid,
+                    "def_etf_weight": 0.0,
+                }
+            )
+
+        def_list: list[dict[str, Any]] = []
+        if etf_ch != "CASH" and etf_ch in etfs:
+            eqc = to_qlib_code(etf_ch)
+            epx = float(etfs[etf_ch]["raw_close"].reindex([ts]).ffill().iloc[0])
+            w_port = def_exp if def_exp > 1e-6 else 0.0
+            def_list.append(
+                {
+                    "code": eqc,
+                    "name": names_lookup.get(eqc, ETF_CN_NAMES.get(eqc, eqc)),
+                    "weight_rel": 1.0,
+                    "target_weight": w_port,
+                    "close": round(epx, 3),
+                    "lot_size": lot_size_for_code(eqc),
+                }
+            )
+            rows_t.append(
+                {
+                    "code": eqc,
+                    "asset_type": "etf",
+                    "sleeve": "etf_def",
+                    "target_weight": w_port,
+                    "score": 1.0,
+                    "rank": 1,
+                    "close": round(epx, 3),
+                    "board": "ETF",
+                    "buy_eligible": True,
+                    "hold_safe": True,
+                    "industry_id": -1,
+                    "def_etf_weight": 1.0,
+                }
+            )
+
+        out_by_date[dt_str] = rows_t
+        def_etfs_by_date[dt_str] = def_list
+
+    return out_by_date, def_etfs_by_date
+
+
 # ---------------------------------------------------------------------------
 # Causal Trade Ledger Extractor (`trades.json`) & `--skip-backtest` Preserver
 # ---------------------------------------------------------------------------
@@ -1064,28 +1348,44 @@ def _write_strategy_outputs(
     eligible_count_by_date: dict[str, int] | None = None,
     is_macro_etf: bool = False,
     day_extra_regime_by_date: dict[str, dict[str, Any]] | None = None,
+    signal_mode: str = "target_weight",
+    defensive_etfs_by_date: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    is_pure_signal = signal_mode == "pure_ranked_signal"
     for dt_str in cal_export_dates:
         rows_raw = [dict(r) for r in picks_by_date.get(dt_str, [])]
         sc_e = min(1.0, round(float(sc_exp_by_date.get(dt_str, 0.0)), 6))
         df_e = min(1.0, round(float(def_exp_by_date.get(dt_str, 0.0)), 6))
         reg_code, reg_label = classify_regime_code(sc_e, df_e, is_macro_etf=is_macro_etf)
 
-        # Order active holdings (`target_weight > 0`) first, then watchlist candidates
-        rows_sorted = sorted(
-            rows_raw,
-            key=lambda r: (0 if float(r["target_weight"]) > 0 else 1, 0 if r["asset_type"] == "stock" else 1, int(r["rank"])),
-        )
-        pos_idx = [idx for idx, r in enumerate(rows_sorted) if float(r["target_weight"]) > 1e-6]
-        if pos_idx:
-            tot_w = round(sum(round(float(rows_sorted[i]["target_weight"]), 6) for i in pos_idx), 6)
-            if tot_w > 1.0:
-                excess = round(tot_w - 1.0, 6)
-                last_i = pos_idx[-1]
-                rows_sorted[last_i]["target_weight"] = round(max(0.0, float(rows_sorted[last_i]["target_weight"]) - excess), 6)
-            sc_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "stock"), 6))
-            df_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "etf"), 6))
+        if is_pure_signal:
+            # Pure ranked signal: buy_eligible stocks by rank asc -> rejected stocks -> defensive ETFs
+            rows_sorted = sorted(
+                rows_raw,
+                key=lambda r: (
+                    0 if r["asset_type"] == "stock" else 1,
+                    0 if r.get("buy_eligible", True) else 1,
+                    int(r["rank"]) if int(r.get("rank") or 0) > 0 else 10**9,
+                    to_qlib_code(r["code"]),
+                ),
+            )
+        else:
+            # Legacy target-weight mode (e.g. T2 CoreMacro5): active holdings first, then watchlist
+            rows_sorted = sorted(
+                rows_raw,
+                key=lambda r: (0 if float(r["target_weight"]) > 0 else 1, 0 if r["asset_type"] == "stock" else 1, int(r["rank"])),
+            )
+            pos_idx = [idx for idx, r in enumerate(rows_sorted) if float(r["target_weight"]) > 1e-6]
+            if pos_idx:
+                tot_w = round(sum(round(float(rows_sorted[i]["target_weight"]), 6) for i in pos_idx), 6)
+                if tot_w > 1.0:
+                    excess = round(tot_w - 1.0, 6)
+                    last_i = pos_idx[-1]
+                    rows_sorted[last_i]["target_weight"] = round(max(0.0, float(rows_sorted[last_i]["target_weight"]) - excess), 6)
+                sc_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "stock"), 6))
+                df_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "etf"), 6))
+
         csv_path = out_dir / f"picks_{dt_str}.csv"
         tmp_csv = out_dir / f".picks_{dt_str}.csv.tmp"
         with tmp_csv.open("w", encoding="utf-8", newline="") as f:
@@ -1093,6 +1393,17 @@ def _write_strategy_outputs(
             writer.writeheader()
             for r in rows_sorted:
                 qc = to_qlib_code(r["code"])
+                raw_score = r.get("score")
+                score_str = (
+                    f"{float(raw_score):.6f}"
+                    if (raw_score is not None and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)))
+                    else ""
+                )
+                board_lbl = str(r.get("board") or infer_cn_board_label(qc, r["asset_type"]))
+                b_elig = 1 if bool(r.get("buy_eligible", True)) else 0
+                h_safe = 1 if bool(r.get("hold_safe", True)) else 0
+                ind_id = int(r.get("industry_id", -1))
+                def_w_rel = float(r.get("def_etf_weight", 0.0))
                 writer.writerow(
                     {
                         "code": qc,
@@ -1100,34 +1411,42 @@ def _write_strategy_outputs(
                         "asset_type": r["asset_type"],
                         "sleeve": r["sleeve"],
                         "target_weight": f"{float(r['target_weight']):.6f}",
-                        "score": f"{float(r['score']):.6f}",
+                        "score": score_str,
                         "rank": int(r["rank"]),
                         "close": r["close"],
                         "lot_size": lot_size_for_code(qc),
                         "regime": reg_code,
                         "stock_exposure": f"{sc_e:.4f}",
                         "def_exposure": f"{df_e:.4f}",
+                        "board": board_lbl,
+                        "buy_eligible": b_elig,
+                        "hold_safe": h_safe,
+                        "industry_id": ind_id,
+                        "def_etf_weight": f"{def_w_rel:.6f}",
                     }
                 )
         os.replace(tmp_csv, csv_path)
 
-        active_holdings = [
-            {
-                "code": to_qlib_code(r["code"]),
-                "qmt_code": to_qmt_code(r["code"]),
-                "name": names_map.get(to_qlib_code(r["code"]), to_qlib_code(r["code"])),
-                "asset_type": r["asset_type"],
-                "sleeve": r["sleeve"],
-                "target_weight": round(float(r["target_weight"]), 6),
-                "weight_pct": round(float(r["target_weight"]) * 100.0, 2),
-                "score": round(float(r["score"]), 6),
-                "rank": int(r["rank"]),
-                "close": r["close"],
-                "lot_size": lot_size_for_code(r["code"]),
-            }
-            for r in rows_sorted
-            if float(r["target_weight"]) > 1e-6
-        ]
+        if is_pure_signal:
+            active_holdings: list[dict[str, Any]] = []
+        else:
+            active_holdings = [
+                {
+                    "code": to_qlib_code(r["code"]),
+                    "qmt_code": to_qmt_code(r["code"]),
+                    "name": names_map.get(to_qlib_code(r["code"]), to_qlib_code(r["code"])),
+                    "asset_type": r["asset_type"],
+                    "sleeve": r["sleeve"],
+                    "target_weight": round(float(r["target_weight"]), 6),
+                    "weight_pct": round(float(r["target_weight"]) * 100.0, 2),
+                    "score": round(float(r["score"]), 6) if r.get("score") is not None else None,
+                    "rank": int(r["rank"]),
+                    "close": r["close"],
+                    "lot_size": lot_size_for_code(r["code"]),
+                }
+                for r in rows_sorted
+                if float(r["target_weight"]) > 1e-6
+            ]
         p_cnt = int(pool_count_by_date[dt_str]) if (pool_count_by_date and dt_str in pool_count_by_date) else len(rows_sorted)
         e_cnt = int(eligible_count_by_date[dt_str]) if (eligible_count_by_date and dt_str in eligible_count_by_date) else len(rows_sorted)
         if p_cnt < e_cnt:
@@ -1146,9 +1465,11 @@ def _write_strategy_outputs(
         }
         if day_extra_regime_by_date and dt_str in day_extra_regime_by_date:
             regime_day_obj.update(day_extra_regime_by_date[dt_str])
-        meta_day = {
+        meta_day: dict[str, Any] = {
             "strategy_key": strategy_key,
             "date": dt_str,
+            "signal_schema_version": 2 if is_pure_signal else 1,
+            "signal_mode": signal_mode,
             "pool_count": p_cnt,
             "eligible_count": e_cnt,
             "regime": regime_day_obj,
@@ -1156,6 +1477,8 @@ def _write_strategy_outputs(
             "sum_target_weight": round(sum(x["target_weight"] for x in active_holdings), 6),
             "target_holdings": active_holdings,
         }
+        if defensive_etfs_by_date is not None and dt_str in defensive_etfs_by_date:
+            meta_day["defensive_etfs"] = defensive_etfs_by_date[dt_str]
         hub_io.save_json_atomic(out_dir / f"picks_{dt_str}.meta.json", meta_day)
 
     if trades_payload is not None:
@@ -1181,6 +1504,8 @@ def _write_strategy_outputs(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "strategy_key": strategy_key,
         "spec": spec,
+        "signal_schema_version": int(latest_meta_day.get("signal_schema_version", 1)),
+        "signal_mode": str(latest_meta_day.get("signal_mode") or "target_weight"),
         "latest_date": latest_dt,
         "available_dates": avail_files,
         "pool_count": int(latest_meta_day.get("pool_count", latest_meta_day["n_target_holdings"])),
@@ -1189,6 +1514,7 @@ def _write_strategy_outputs(
         "n_target_holdings": latest_meta_day["n_target_holdings"],
         "sum_target_weight": latest_meta_day["sum_target_weight"],
         "target_holdings": latest_meta_day["target_holdings"],
+        "defensive_etfs": latest_meta_day.get("defensive_etfs") or [],
         "trade_count": trade_count_val,
         "model_meta": model_meta or {},
         "picks_csv_path": str(out_dir / f"picks_{latest_dt}.csv"),
@@ -1608,11 +1934,39 @@ def export_micro_m1_or_r1(
             "windows": windows_out,
         }
 
+    pure_picks_by_date, pure_def_etfs_by_date = build_pure_ranked_daily_signals_micro(
+        cal=store.cal,
+        codes=store.codes,
+        sc_np=sc_np,
+        el_np=el_np,
+        hm_np=hm_np,
+        pool_mask=pool_mask_base,
+        rc_np=store.raw_close,
+        exp_s=exp_s,
+        etf_codes=store.etfs.codes,
+        etf_w_np=etf_w_np,
+        etf_close_np=store.etfs.raw_close,
+        export_dates=export_dates,
+        names_map=names,
+    )
+    exp_arr_micro = exp_s.reindex(store.cal).fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=np.float64)
+    pure_sc_exp_map = {
+        dt_s: round(float(exp_arr_micro[dt_to_row[dt_s]]), 6)
+        for dt_s in export_dates
+        if dt_s in dt_to_row
+    }
+    pure_def_exp_map = {
+        dt_s: round(max(0.0, 1.0 - pure_sc_exp_map[dt_s]), 6)
+        for dt_s in pure_sc_exp_map
+    }
+
     return _write_strategy_outputs(
-        strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
+        strategy_key, spec, export_dates, pure_picks_by_date, pure_sc_exp_map, pure_def_exp_map, names, out_dir,
         model_meta=model_meta, backtest_payload=bt_payload, trades_payload=trades_to_write,
         pool_count_by_date=pool_count_map, eligible_count_by_date=eligible_count_map, is_macro_etf=False,
         day_extra_regime_by_date=day_extra_regime_by_date,
+        signal_mode="pure_ranked_signal",
+        defensive_etfs_by_date=pure_def_etfs_by_date,
     )
 
 
@@ -2303,13 +2657,42 @@ def export_star_c3_k6_catalyst_etf(
             },
         }
 
+    pure_star_picks_by_date, pure_star_def_etfs_by_date = build_pure_ranked_daily_signals_star(
+        cal=cal,
+        star_cols=star_cols,
+        v4_cat_sig=v4_cat_sig,
+        buy_elig=buy_elig,
+        hold_ok=hold_ok,
+        rc_df=rc_df,
+        ind_df=ind_df,
+        exp_therm=exp_therm,
+        etf_choice=etf_choice,
+        etfs=c_store.etfs,
+        export_dates=export_dates,
+        names_map=names,
+    )
+    pure_star_sc_exp_map = {
+        dt_s: round(float(np.clip(exp_therm.iloc[c_dt_row[dt_s]], 0.0, 1.0)), 6)
+        for dt_s in export_dates
+        if dt_s in c_dt_row
+    }
+    pure_star_def_exp_map = {
+        dt_s: round(
+            sum(float(x.get("target_weight", 0.0)) for x in pure_star_def_etfs_by_date.get(dt_s, [])),
+            6,
+        )
+        for dt_s in export_dates
+    }
+
     s_meta = {}
     if (DEFAULT_STAR_MODELS_DIR / "model_meta.json").is_file():
         s_meta = json.loads((DEFAULT_STAR_MODELS_DIR / "model_meta.json").read_text(encoding="utf-8"))
     return _write_strategy_outputs(
-        strategy_key, spec, export_dates, picks_by_date, sc_exp_map, def_exp_map, names, out_dir,
+        strategy_key, spec, export_dates, pure_star_picks_by_date, pure_star_sc_exp_map, pure_star_def_exp_map, names, out_dir,
         model_meta=s_meta, backtest_payload=bt_payload, trades_payload=trades_to_write,
         pool_count_by_date=pool_count_map, eligible_count_by_date=eligible_count_map, is_macro_etf=False,
+        signal_mode="pure_ranked_signal",
+        defensive_etfs_by_date=pure_star_def_etfs_by_date,
     )
 
 
