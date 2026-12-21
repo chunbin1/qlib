@@ -191,6 +191,7 @@ def run_sync_daily(
     features_update_fn: Any = None,
     cloud_push_fn: Any = None,
     sync_micro_5m: bool | None = None,
+    micro_5m_providers: Sequence[str] | str | None = None,
     micro_5m_sync_fn: Any = None,
     bronze_5m_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
 ) -> dict[str, Any]:
@@ -296,11 +297,12 @@ def run_sync_daily(
             else:
                 raw_5m = _call_optional_module_fn(
                     "cn_data_hub.v2.micro_5m",
-                    ("sync_micro_5m_from_xtdata",),
+                    ("sync_micro_5m", "sync_micro_5m_from_xtdata"),
                     {
                         "hub_root": root,
                         "bronze_dir": Path(bronze_5m_dir).expanduser(),
                         "end_date": eff_date,
+                        "providers": micro_5m_providers,
                         "update_manifest": False,
                     },
                 )
@@ -568,6 +570,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_m5b.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after build")
     p_m5b.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_m5_sync = m5_sub.add_parser(
+        "sync",
+        help="Multi-source 5m backfill & daily incremental sync (default: tencent,sina; xtdata optional)",
+    )
+    p_m5_sync.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_5M_DIR))
+    p_m5_sync.add_argument("--start-date", default=None, help="Inclusive start date YYYY-MM-DD (default: day after latest Silver 5m)")
+    p_m5_sync.add_argument("--end-date", default=None, help="Inclusive end date YYYY-MM-DD (default: latest Hub-v2 equity date)")
+    p_m5_sync.add_argument(
+        "--providers",
+        default=None,
+        help="Comma-separated ordered 5m providers (e.g. tencent,sina or xtdata,tencent,sina; default: env HUB_V2_MICRO_5M_PROVIDERS or tencent,sina)",
+    )
+    p_m5_sync.add_argument("--ssh-host", default="win-gpu")
+    p_m5_sync.add_argument("--win-python", default=None)
+    p_m5_sync.add_argument("--hot-year", type=int, default=2026)
+    p_m5_sync.add_argument("--min-daily-stocks", type=int, default=3500, help="Min complete 48-bar stocks per day gate (0 disables)")
+    p_m5_sync.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after sync")
+    p_m5_sync.add_argument("--json", action="store_true", dest="cmd_json")
+
     p_m5s = m5_sub.add_parser("sync-xtdata", help="Read-only MiniQMT xtdata 5m backfill & daily incremental sync")
     p_m5s.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_5M_DIR))
     p_m5s.add_argument("--start-date", default=None, help="Inclusive start date YYYY-MM-DD (default: day after latest Silver 5m)")
@@ -586,7 +607,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sd.add_argument("--target-date", default=None, help="Target trade date YYYY-MM-DD (default: latest)")
     p_sd.add_argument("--lookback-days", type=int, default=140, help="Trailing lookback days for features update")
-    p_sd.add_argument("--with-micro-5m", action="store_true", help="Also run non-blocking 5m xtdata incremental sync")
+    p_sd.add_argument("--with-micro-5m", action="store_true", help="Also run non-blocking multi-source 5m incremental sync")
+    p_sd.add_argument(
+        "--micro-5m-providers",
+        default=None,
+        help="Comma-separated ordered 5m providers for --with-micro-5m (default: env HUB_V2_MICRO_5M_PROVIDERS or tencent,sina)",
+    )
     p_sd.add_argument("--bronze-5m-dir", default=str(DEFAULT_BRONZE_5M_DIR))
     p_sd.add_argument("--no-cloud", action="store_true", help="Skip Google Drive hot push")
     p_sd.add_argument("--folder-name", default=DEFAULT_GDRIVE_FOLDER)
@@ -757,7 +783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "micro-5m":
-        from cn_data_hub.v2.micro_5m import build_all_micro_5m, sync_micro_5m_from_xtdata
+        from cn_data_hub.v2.micro_5m import build_all_micro_5m, sync_micro_5m, sync_micro_5m_from_xtdata
 
         if args.micro_5m_cmd == "build":
             res = build_all_micro_5m(
@@ -771,6 +797,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.update_manifest and res.get("ok"):
                 m = build_manifest(hub_root, preserve_existing=True, write=True, hot_year=args.hot_year)
                 res["manifest_sha256"] = m.get("manifest_sha256")
+            _emit(res, as_json=as_json)
+            return 0 if res.get("ok") else 1
+        if args.micro_5m_cmd == "sync":
+            res = sync_micro_5m(
+                hub_root=hub_root,
+                bronze_dir=args.bronze_dir,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                providers=args.providers,
+                ssh_host=args.ssh_host,
+                win_python=args.win_python,
+                hot_year=args.hot_year,
+                min_daily_stocks=args.min_daily_stocks,
+                update_manifest=args.update_manifest,
+            )
             _emit(res, as_json=as_json)
             return 0 if res.get("ok") else 1
         res = sync_micro_5m_from_xtdata(
@@ -797,6 +838,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
             log_fn=log_fn,
             sync_micro_5m=True if args.with_micro_5m else None,
+            micro_5m_providers=args.micro_5m_providers,
             bronze_5m_dir=args.bronze_5m_dir,
         )
         _emit(res, as_json=as_json, human_fn=_fmt_sync_daily)

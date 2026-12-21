@@ -1421,32 +1421,37 @@ def _required_daily_stock_count(
     return int(min_daily_stocks), None
 
 
-def sync_micro_5m_from_xtdata(
+def sync_micro_5m(
     hub_root: Path | str = DEFAULT_HUB_ROOT,
     *,
     bronze_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
     start_date: str | None = None,
     end_date: str | None = None,
     codes_qmt: Sequence[str] | None = None,
+    providers: Sequence[str] | str | None = None,
     ssh_host: str = "win-gpu",
     win_python: str | None = None,
     hot_year: int = DEFAULT_HOT_YEAR,
     fetch_bars_fn: Callable[..., pd.DataFrame] | None = None,
+    tencent_fetcher: Callable[..., pd.DataFrame] | None = None,
+    sina_fetcher: Callable[..., pd.DataFrame] | None = None,
+    xtdata_fetcher: Callable[..., pd.DataFrame] | None = None,
     update_manifest: bool = False,
     max_overlap_diff_bp: float = 25.0,
     min_daily_stocks: int = 3500,
     min_daily_coverage: float = 0.80,
     shift_plus_5min: bool | None = False,
 ) -> dict[str, Any]:
-    """Pull read-only 5m A-share bars via MiniQMT ``xtdata`` and incrementally update Bronze/Silver/Gold.
+    """Pull A-share 5m bars via multi-source provider chain (default ``tencent,sina``; ``xtdata`` preserved)
+    and incrementally update Bronze/Silver/Gold ``fg_micro_5m``.
 
     Safeguards:
-    - Defaults to ``shift_plus_5min=False`` because MiniQMT ``xtdata`` 5m bars are right-closed
+    - Defaults to ``shift_plus_5min=False`` because Tencent/Sina/xtdata 5m bars are right-closed
       (``09:35..15:00``), eliminating any risk of mis-shifting malformed partial samples.
     - Full-market mode (``codes_qmt`` omitted) enforces a pre-write cross-section completeness gate
       (>= ``min_daily_coverage`` of same-day ``silver/bars_1d/equities`` active SH6/SZ0/SZ3 stocks, or
-      ``>= min_daily_stocks`` when daily Silver has no row for that date) so partial ``xtdata`` drops
-      never write corrupt shards or lock the watermark.
+      ``>= min_daily_stocks`` when daily Silver has no row for that date) so partial drops never
+      write corrupt shards or lock the watermark.
     - Auto-watermark derivation (``start_date=None``) self-heals: if the latest Silver ``micro_5m_daily``
       date has an incomplete cross-section, ``eff_start`` rewinds to ``last_dt`` instead of ``last_dt + 1``.
     - Enforces an overlap parity circuit-breaker (``max_overlap_diff_bp``) whenever overlap dates exist.
@@ -1510,24 +1515,64 @@ def sync_micro_5m_from_xtdata(
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    fetcher = fetch_bars_fn or _default_fetch_xtdata_bars_via_ssh
-    try:
-        bars_df = fetcher(
-            list(codes_qmt) if codes_qmt is not None else [],
-            eff_start,
-            eff_end,
-            ssh_host=ssh_host,
-            win_python=win_python,
-        )
-    except Exception as exc:
-        return {
-            "ok": False,
-            "status": "xtdata_unavailable",
-            "start_date": eff_start,
-            "end_date": eff_end,
-            "error": str(exc),
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
+    provider_meta: dict[str, Any] = {}
+    if fetch_bars_fn is not None:
+        try:
+            bars_df = fetch_bars_fn(
+                list(codes_qmt) if codes_qmt is not None else [],
+                eff_start,
+                eff_end,
+                ssh_host=ssh_host,
+                win_python=win_python,
+            )
+            provider_meta = {"provider_chain": ["custom"], "provider_errors": {}}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "xtdata_unavailable",
+                "start_date": eff_start,
+                "end_date": eff_end,
+                "error": str(exc),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+    else:
+        from .micro_5m_providers import fetch_micro_5m_chain, resolve_micro_5m_providers
+
+        resolved_chain = resolve_micro_5m_providers(providers)
+        try:
+            bars_df, provider_meta = fetch_micro_5m_chain(
+                list(codes_qmt) if codes_qmt is not None else [],
+                eff_start,
+                eff_end,
+                providers=resolved_chain,
+                hub_root=h_root,
+                ssh_host=ssh_host,
+                win_python=win_python,
+                tencent_fetcher=tencent_fetcher,
+                sina_fetcher=sina_fetcher,
+                xtdata_fetcher=xtdata_fetcher,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "xtdata_unavailable" if resolved_chain == ("xtdata",) else "providers_unavailable",
+                "start_date": eff_start,
+                "end_date": eff_end,
+                "error": str(exc),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+        if (bars_df is None or bars_df.empty) and provider_meta.get("provider_errors"):
+            all_errs = provider_meta["provider_errors"]
+            if len(all_errs) == len(resolved_chain):
+                return {
+                    "ok": False,
+                    "status": "xtdata_unavailable" if resolved_chain == ("xtdata",) else "providers_unavailable",
+                    "start_date": eff_start,
+                    "end_date": eff_end,
+                    "provider_meta": provider_meta,
+                    "error": "; ".join(f"{k}: {v}" for k, v in all_errs.items()),
+                    "elapsed_sec": round(time.perf_counter() - t0, 2),
+                }
 
     if bars_df is None or bars_df.empty:
         return {
@@ -1535,11 +1580,12 @@ def sync_micro_5m_from_xtdata(
             "status": "empty_bars",
             "start_date": eff_start,
             "end_date": eff_end,
-            "error": "xtdata returned 0 5m rows for requested range",
+            "provider_meta": provider_meta,
+            "error": "5m providers returned 0 rows for requested range",
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    # Aggregate once (explicit shift_plus_5min=False for right-closed xtdata) and validate before any write
+    # Aggregate once (explicit shift_plus_5min=False for right-closed feeds) and validate before any write
     overlap_audit: dict[str, Any] = {}
     daily_preview = normalize_and_aggregate_bars_5m(bars_df, shift_plus_5min=shift_plus_5min, strict_48=False)
     if daily_preview.empty:
@@ -1548,11 +1594,12 @@ def sync_micro_5m_from_xtdata(
             "status": "empty_complete_48_bars",
             "start_date": eff_start,
             "end_date": eff_end,
-            "error": "xtdata bars yielded 0 complete 48-bar A-share stock-days (check timestamps / shift_plus_5min)",
+            "provider_meta": provider_meta,
+            "error": "5m bars yielded 0 complete 48-bar A-share stock-days (check timestamps / shift_plus_5min)",
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    # Pre-write cross-section completeness gate (prevents partial xtdata fetch from polluting Silver watermark)
+    # Pre-write cross-section completeness gate (prevents partial fetch from polluting Silver watermark)
     if enforce_cross_section_guard:
         min_p = daily_preview["date"].min()
         max_p = daily_preview["date"].max()
@@ -1582,6 +1629,7 @@ def sync_micro_5m_from_xtdata(
                 "start_date": eff_start,
                 "end_date": eff_end,
                 "incomplete_dates": incomplete_dates,
+                "provider_meta": provider_meta,
                 "error": (
                     f"Incomplete 5m cross-section on {len(incomplete_dates)} date(s) "
                     f"(first={incomplete_dates[0]}); aborted write to protect Bronze/Silver/Gold watermark."
@@ -1611,6 +1659,7 @@ def sync_micro_5m_from_xtdata(
                         "start_date": eff_start,
                         "end_date": eff_end,
                         "overlap_audit": overlap_audit,
+                        "provider_meta": provider_meta,
                         "error": (
                             f"Overlap close parity median diff {med_bp:.2f}bp exceeds threshold "
                             f"{max_overlap_diff_bp:.1f}bp; aborted write to protect Silver/Gold/Bronze."
@@ -1630,6 +1679,7 @@ def sync_micro_5m_from_xtdata(
     upd["start_date"] = eff_start
     upd["end_date"] = eff_end
     upd["overlap_audit"] = overlap_audit
+    upd["provider_meta"] = provider_meta
 
     if update_manifest and upd.get("ok"):
         from .cloud import build_manifest
@@ -1637,3 +1687,40 @@ def sync_micro_5m_from_xtdata(
         m = build_manifest(h_root, preserve_existing=True, write=True, hot_year=hot_year)
         upd["manifest_sha256"] = m.get("manifest_sha256")
     return upd
+
+
+def sync_micro_5m_from_xtdata(
+    hub_root: Path | str = DEFAULT_HUB_ROOT,
+    *,
+    bronze_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    codes_qmt: Sequence[str] | None = None,
+    ssh_host: str = "win-gpu",
+    win_python: str | None = None,
+    hot_year: int = DEFAULT_HOT_YEAR,
+    fetch_bars_fn: Callable[..., pd.DataFrame] | None = None,
+    update_manifest: bool = False,
+    max_overlap_diff_bp: float = 25.0,
+    min_daily_stocks: int = 3500,
+    min_daily_coverage: float = 0.80,
+    shift_plus_5min: bool | None = False,
+) -> dict[str, Any]:
+    """Backward-compatible wrapper that runs :func:`sync_micro_5m` pinned to ``xtdata``."""
+    return sync_micro_5m(
+        hub_root=hub_root,
+        bronze_dir=bronze_dir,
+        start_date=start_date,
+        end_date=end_date,
+        codes_qmt=codes_qmt,
+        providers=("xtdata",),
+        ssh_host=ssh_host,
+        win_python=win_python,
+        hot_year=hot_year,
+        fetch_bars_fn=fetch_bars_fn,
+        update_manifest=update_manifest,
+        max_overlap_diff_bp=max_overlap_diff_bp,
+        min_daily_stocks=min_daily_stocks,
+        min_daily_coverage=min_daily_coverage,
+        shift_plus_5min=shift_plus_5min,
+    )
