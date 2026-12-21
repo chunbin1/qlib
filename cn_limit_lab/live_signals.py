@@ -157,7 +157,7 @@ STRATEGY_SPECS: dict[str, dict[str, Any]] = {
         "min_comm": 5.0,
         "topk": 6,
         "buffer_rank": 18,
-        "rebalance_period": 5,
+        "rebalance_period": 1,
         "execution_timing": "next_open",
         "rebalance_time": "09:35",
         "defensive_mode": "etf_gold_nasdaq_bond",
@@ -925,7 +925,10 @@ def build_pure_ranked_daily_signals_star(
         def_list: list[dict[str, Any]] = []
         if etf_ch != "CASH" and etf_ch in etfs:
             eqc = to_qlib_code(etf_ch)
-            epx = float(etfs[etf_ch]["raw_close"].reindex([ts]).ffill().iloc[0])
+            _etf_ser = etfs[etf_ch]["raw_close"]
+            _etf_hist = _etf_ser[_etf_ser.index <= ts].dropna()
+            _etf_hist = _etf_hist[_etf_hist > 0]
+            epx = float(_etf_hist.iloc[-1]) if (len(_etf_hist) > 0 and np.isfinite(float(_etf_hist.iloc[-1]))) else 0.0
             w_port = def_exp if def_exp > 1e-6 else 0.0
             def_list.append(
                 {
@@ -1947,6 +1950,7 @@ def export_micro_m1_or_r1(
         etf_w_np=etf_w_np,
         etf_close_np=store.etfs.raw_close,
         export_dates=export_dates,
+        industry_id_np=getattr(store, "industry_map", None),
         names_map=names,
     )
     exp_arr_micro = exp_s.reindex(store.cal).fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=np.float64)

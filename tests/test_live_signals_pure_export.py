@@ -170,3 +170,65 @@ def test_pure_star_export_ranks_against_hold_safe_and_includes_industry_id() -> 
     assert stock_rows["SH688003"]["rank"] == 3
     assert all(r["board"] == "科创板" for r in stock_rows.values())
     assert len(def_etfs_by_date["2026-12-21"]) == 1
+
+
+def test_cr_r1_spec_and_c3_etf_ffill_and_micro_industry_id() -> None:
+    from cn_limit_lab.live_signals import (
+        STRATEGY_SPECS,
+        build_pure_ranked_daily_signals_micro,
+        build_pure_ranked_daily_signals_star,
+    )
+
+    assert STRATEGY_SPECS["micro_r1_rule_k6_etf"]["rebalance_period"] == 1
+    assert STRATEGY_SPECS["micro_m1_focal_k6_etf"]["rebalance_period"] == 5
+    assert STRATEGY_SPECS["micro_m2_microsoft_k6_etf"]["rebalance_period"] == 5
+
+    # C3 ETF price NaN on target_date falls back to prior positive close (not NaN)
+    cal = pd.DatetimeIndex(["2026-12-18", "2026-12-21"])
+    star_cols = ["688001.SH"]
+    v4_cat_sig = pd.DataFrame([[0.8], [0.9]], index=cal, columns=star_cols, dtype="float32")
+    buy_elig = pd.DataFrame([[True], [True]], index=cal, columns=star_cols)
+    hold_ok = pd.DataFrame([[True], [True]], index=cal, columns=star_cols)
+    rc_df = pd.DataFrame([[20.0], [21.0]], index=cal, columns=star_cols)
+    ind_df = pd.DataFrame([[11], [11]], index=cal, columns=star_cols)
+    exp_therm = pd.Series([0.5, 0.5], index=cal)
+    etf_choice = pd.Series(["518880.SH", "518880.SH"], index=cal)
+    etfs = {"518880.SH": pd.DataFrame({"raw_close": [6.123, np.nan]}, index=cal)}
+    pure_rows, def_etfs = build_pure_ranked_daily_signals_star(
+        cal=cal,
+        star_cols=star_cols,
+        v4_cat_sig=v4_cat_sig,
+        buy_elig=buy_elig,
+        hold_ok=hold_ok,
+        rc_df=rc_df,
+        ind_df=ind_df,
+        exp_therm=exp_therm,
+        etf_choice=etf_choice,
+        etfs=etfs,
+        export_dates=["2026-12-21"],
+    )
+    assert def_etfs["2026-12-21"][0]["close"] == 6.123
+    etf_row = [r for r in pure_rows["2026-12-21"] if r["asset_type"] == "etf"][0]
+    assert etf_row["close"] == 6.123
+
+    # Micro pure export forwards industry_id_np
+    cal_m = pd.DatetimeIndex(["2026-12-21"])
+    codes_m = ["301001.SZ"]
+    out_m, _ = build_pure_ranked_daily_signals_micro(
+        cal=cal_m,
+        codes=codes_m,
+        sc_np=np.array([[-19.5]], dtype=np.float64),
+        el_np=np.array([[True]], dtype=bool),
+        hm_np=np.array([[True]], dtype=bool),
+        pool_mask=np.array([[True]], dtype=bool),
+        rc_np=np.array([[12.34]], dtype=np.float64),
+        exp_s=pd.Series([1.0], index=cal_m),
+        etf_codes=["511260.SH"],
+        etf_w_np=np.array([[1.0]], dtype=np.float64),
+        etf_close_np=np.array([[130.0]], dtype=np.float64),
+        export_dates=["2026-12-21"],
+        industry_id_np=np.array([[37]], dtype=np.int16),
+    )
+    st_row = [r for r in out_m["2026-12-21"] if r["asset_type"] == "stock"][0]
+    assert st_row["industry_id"] == 37
+
