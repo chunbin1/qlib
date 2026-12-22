@@ -1198,6 +1198,17 @@ def _build_opt_iv_features_for_refresh(
     opt_beta_term_60 = beta_term_raw.shift(1).clip(-2.0, 2.0).astype(np.float32)
     opt_beta_skew_60 = beta_skew_raw.shift(1).clip(-5.0, 5.0).astype(np.float32)
 
+    stock_rv20_raw = ret_s.rolling(20, min_periods=15).std() * np.sqrt(252.0) * 100.0
+    rv_to_vix_raw = np.log(
+        np.maximum(stock_rv20_raw, 1.0) / np.maximum(rm_sl["vix"].to_numpy()[:, None], 1.0)
+    )
+    opt_rv20_to_vix = (
+        pd.DataFrame(rv_to_vix_raw, index=cal_sl, columns=stock_cols)
+        .shift(1)
+        .clip(-3.0, 3.0)
+        .astype(np.float32)
+    )
+
     vrp_z60_d1 = mkt_sl["opt_vrp_z60"].to_numpy()[:, None]
     term_inv_d1 = (mkt_sl["opt_vix_term_ratio"] - 1.0).to_numpy()[:, None]
     opt_beta_dvix_x_vrp = (opt_beta_dvix_60 * vrp_z60_d1).clip(-5.0, 5.0).astype(np.float32)
@@ -1208,6 +1219,7 @@ def _build_opt_iv_features_for_refresh(
         "opt_beta_vrp_60": opt_beta_vrp_60.reindex(cal_sl),
         "opt_beta_term_60": opt_beta_term_60.reindex(cal_sl),
         "opt_beta_skew_60": opt_beta_skew_60.reindex(cal_sl),
+        "opt_rv20_to_vix": opt_rv20_to_vix.reindex(cal_sl),
         "opt_beta_dvix_x_vrp": opt_beta_dvix_x_vrp.reindex(cal_sl),
         "opt_beta_dvix_x_term": opt_beta_dvix_x_term.reindex(cal_sl),
     }

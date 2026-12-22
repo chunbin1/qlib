@@ -527,3 +527,110 @@ def test_us_hub_registers_supercore_gold_and_view_symlinks(tmp_path: Path) -> No
         vlink = hub / "views" / "us_supercore_cache" / fname
         assert vlink.is_symlink()
         assert vlink.resolve() == (hub / rel_gold).resolve()
+
+
+def test_new_year_eve_eastern_timezone_and_early_jan_404_grace(tmp_path: Path) -> None:
+    """Verify P1-2: 12-31 16:34 ET (= 01-01 05:34 CST) refreshes 2026 only, and Jan 4 ET refreshes [2026, 2027] with 404 grace."""
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from us_supercore.daily_refresh import _AlphaPilotYearNotFoundError, download_alphapilot_incremental
+
+    sample_df = pd.DataFrame({"x": [1, 2]})
+
+    # Case A: 2026-12-31 16:34 ET (Beijing is already 2027-01-01 05:34!) -> must ONLY request 2026, never 2027
+    seen_urls_nye: list[str] = []
+
+    def _fetch_nye(url: str, dst: Path, timeout: int) -> None:
+        seen_urls_nye.append(url)
+        assert "/2027.parquet" not in url
+        assert timeout >= 180
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        sample_df.to_parquet(dst, index=False)
+
+    nye_beijing = dt.datetime(2027, 1, 1, 5, 34, tzinfo=ZoneInfo("Asia/Shanghai"))
+    res_nye = download_alphapilot_incremental(
+        tmp_path / "raw_nye",
+        fetch_fn=_fetch_nye,
+        now_et=nye_beijing,
+    )
+    assert "treasury/1d/us/2026" in res_nye
+    assert not any("2027" in k for k in res_nye)
+
+    # Case B: 2027-01-04 16:34 ET -> refreshes BOTH 2026 & 2027; tolerates 404 on 2027 when 2026 succeeds
+    def _fetch_jan4(url: str, dst: Path, timeout: int) -> None:
+        if "/2027.parquet" in url:
+            raise _AlphaPilotYearNotFoundError(f"404 Not Found: {url}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        sample_df.to_parquet(dst, index=False)
+
+    jan4_et = dt.datetime(2027, 1, 4, 16, 34, tzinfo=ZoneInfo("America/New_York"))
+    res_jan4 = download_alphapilot_incremental(
+        tmp_path / "raw_jan4",
+        fetch_fn=_fetch_jan4,
+        now_et=jan4_et,
+    )
+    assert res_jan4["treasury/1d/us/2026"]["rows"] == 2
+    assert res_jan4["treasury/1d/us/2027"]["skipped_new_year_404"] is True
+
+
+def test_overnight_persists_internal_panels_for_post_close_without_static_stage4(tmp_path: Path) -> None:
+    """Verify P1-1: overnight writes internal D-1 panels so post_close succeeds with 0 NaN even without static stage4."""
+    from us_supercore.daily_refresh import (
+        DEFAULT_SUPERCORE_CACHE_DIR,
+        DEFAULT_SUPERCORE_MODELS_DIR,
+        run_overnight_refresh,
+        run_post_close_refresh,
+    )
+
+    if not (DEFAULT_SUPERCORE_CACHE_DIR / "supercore_overnight_signals.parquet").is_file():
+        pytest.skip("SuperCore cache not installed in this environment")
+    raw_dir = DEFAULT_SUPERCORE_CACHE_DIR / "alphapilot_raw"
+    if not (raw_dir / "earnings_us.parquet").is_file():
+        pytest.skip("AlphaPilot raw cache not populated in this environment")
+
+    cache_dir = tmp_path / "sc_isolated"
+    (cache_dir / "internal").mkdir(parents=True, exist_ok=True)
+    prod_ov = pd.read_parquet(DEFAULT_SUPERCORE_CACHE_DIR / "supercore_overnight_signals.parquet")
+    recent_dates = sorted(prod_ov["date"].unique())[-3:]
+    target_iso = recent_dates[-1]
+    target_ymd = target_iso.replace("-", "")
+    _atomic_to_parquet(
+        prod_ov[prod_ov["date"].isin(recent_dates[:-1])].copy(),
+        cache_dir / "supercore_overnight_signals.parquet",
+    )
+    for fn in ("v2_short_wf_hist.parquet", "v25_short_wf_hist.parquet"):
+        src_h = DEFAULT_SUPERCORE_CACHE_DIR / "internal" / fn
+        hdf = pd.read_parquet(src_h)
+        hdf["d"] = hdf["d"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+        _atomic_to_parquet(hdf[hdf["d"] < target_ymd].copy(), cache_dir / "internal" / fn)
+
+    r_ov = run_overnight_refresh(
+        as_of=target_iso,
+        skip_download=True,
+        cache_dir=cache_dir,
+        models_dir=DEFAULT_SUPERCORE_MODELS_DIR,
+        alphapilot_raw_dir=raw_dir,
+        hub_root=None,
+        sync_hub=False,
+    )
+    assert r_ov["ok"] is True
+    assert (cache_dir / "internal" / "alphapilot_stock_orth_d1.parquet").is_file()
+    assert (cache_dir / "internal" / "market_treasury_macro_d1.parquet").is_file()
+    assert (cache_dir / "internal" / "opt_iv_stock_d1.parquet").is_file()
+
+    # Point stage4_root to an EMPTY dir so post_close MUST rely 100% on cache_dir/internal/!
+    empty_stage4 = tmp_path / "empty_stage4_no_static_files"
+    empty_stage4.mkdir(parents=True, exist_ok=True)
+    r_pc = run_post_close_refresh(
+        recompute_dates=[target_ymd],
+        cache_dir=cache_dir,
+        models_dir=DEFAULT_SUPERCORE_MODELS_DIR,
+        stage4_root=empty_stage4,
+        stage3_orth_path=empty_stage4 / "missing_s3.parquet",
+        hub_root=None,
+        sync_hub=False,
+    )
+    assert r_pc["ok"] is True
+    assert r_pc["latest_intraday_date"] == target_iso
+

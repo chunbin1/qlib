@@ -38,9 +38,14 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+_QLIB_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_QLIB_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_QLIB_REPO_ROOT))
 
 import lightgbm as lgb
 import numpy as np
@@ -177,6 +182,7 @@ OPT_IV_STOCK_COLS: tuple[str, ...] = (
     "opt_beta_vrp_60",
     "opt_beta_term_60",
     "opt_beta_skew_60",
+    "opt_rv20_to_vix",
     "opt_beta_dvix_x_vrp",
     "opt_beta_dvix_x_term",
 )
@@ -897,23 +903,40 @@ def _compose_overnight_signals_df(
 # ---------------------------------------------------------------------------
 
 
+_ET_TZ = ZoneInfo("America/New_York")
+
+
+class _AlphaPilotYearNotFoundError(SuperCoreRefreshError):
+    """Raised when an AlphaPilot shard returns HTTP 404 (e.g. brand-new calendar year before first settle)."""
+
+
 def download_alphapilot_incremental(
     raw_dir: Path,
     *,
     seed_raw_dir: Path | None = None,
     years_to_refresh: Sequence[int] | None = None,
-    timeout_sec: int = 45,
+    timeout_sec: int = 180,
     fetch_fn: Callable[[str, Path, int], None] | None = None,
+    now_et: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Incrementally download latest AlphaPilot no-key Parquets into isolated `raw_dir`.
 
-    - Historical years are symlinked/copied read-only from `seed_raw_dir` if present (zero mutation of stage4).
-    - Current year & `earnings/us.parquet` are atomically downloaded via `.tmp` + `os.replace`.
-    - Any network/HTTP/corrupt-parquet error raises `SuperCoreRefreshError` (fail-closed).
+    - Uses US Eastern (`America/New_York`) date to prevent UTC+8 New Year's Eve (12-31 16:34 ET) premature rollover.
+    - During Jan 1..14 ET, refreshes BOTH `[et_year - 1, et_year]` so late-December bars settle cleanly, and
+      tolerates HTTP 404 on not-yet-published `et_year.parquet` when `(et_year - 1).parquet` is valid.
+    - Uses conditional `curl -z` (`If-Modified-Since`) when a local regular file exists to skip 81 MB re-downloads.
+    - Any other network/HTTP/corrupt-parquet error raises `SuperCoreRefreshError` (fail-closed).
     """
     raw_dir.mkdir(parents=True, exist_ok=True)
-    cur_yr = dt.date.today().year
-    refresh_yrs = list(years_to_refresh) if years_to_refresh else [cur_yr]
+    et_now = (now_et or dt.datetime.now(_ET_TZ)).astimezone(_ET_TZ)
+    et_today = et_now.date()
+    is_early_jan = et_today.month == 1 and et_today.day <= 14
+    if years_to_refresh is not None:
+        refresh_yrs = list(years_to_refresh)
+    elif is_early_jan:
+        refresh_yrs = [et_today.year - 1, et_today.year]
+    else:
+        refresh_yrs = [et_today.year]
 
     # Seed historical read-only files from stage4 raw dir when available
     if seed_raw_dir is not None and seed_raw_dir.is_dir():
@@ -930,39 +953,67 @@ def download_alphapilot_incremental(
                 continue
             for p in sorted(sdir.glob("*.parquet")):
                 yr_str = p.stem
-                if yr_str.isdigit() and int(yr_str) in refresh_yrs:
-                    continue
                 dst = ddir / p.name
+                if yr_str.isdigit() and int(yr_str) in refresh_yrs:
+                    # Copy historical seed as regular local file if absent (so curl -z works without touching stage4!)
+                    if dst.is_symlink():
+                        dst.unlink()
+                    if not dst.exists() and p.is_file():
+                        _atomic_copy_file(p.resolve(), dst)
+                    continue
                 if not dst.exists():
                     os.symlink(p.resolve(), dst)
 
     def _default_fetch(url: str, dst: Path, timeout: int) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            dst.unlink()
         tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+        has_local = dst.is_file() and dst.stat().st_size > 0
+        cmd = [
+            "curl",
+            "-fSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            str(timeout),
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "-w",
+            "%{http_code}",
+        ]
+        if has_local:
+            cmd.extend(["-z", str(dst)])
+        cmd.extend(["-o", str(tmp), url])
         try:
             proc = subprocess.run(
-                [
-                    "curl",
-                    "-fSL",
-                    "--connect-timeout",
-                    "10",
-                    "--max-time",
-                    str(timeout),
-                    "--retry",
-                    "3",
-                    "--retry-delay",
-                    "2",
-                    "-o",
-                    str(tmp),
-                    url,
-                ],
+                cmd,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            http_code = (proc.stdout or "").strip()[-3:]
+            if proc.returncode != 0:
+                err_txt = (proc.stderr or "").strip()
+                if http_code == "404" or "404" in err_txt:
+                    raise _AlphaPilotYearNotFoundError(
+                        f"AlphaPilot shard 404 Not Found for {url}: rc={proc.returncode} err={err_txt[:200]}"
+                    )
                 raise SuperCoreRefreshError(
-                    f"AlphaPilot download failed for {url}: rc={proc.returncode} err={proc.stderr.strip()[:200]}"
+                    f"AlphaPilot download failed for {url}: rc={proc.returncode} http={http_code} err={err_txt[:200]}"
+                )
+            # 304 Not Modified with curl -z leaves `tmp` uncreated or empty while `dst` remains valid
+            if (not tmp.is_file() or tmp.stat().st_size == 0) and has_local and http_code in ("304", "200", ""):
+                pf_existing = pq.ParquetFile(dst)
+                if pf_existing.metadata is None or pf_existing.metadata.num_rows <= 0:
+                    raise SuperCoreRefreshError(f"Local cached Parquet corrupt for {url}: {dst}")
+                tmp.unlink(missing_ok=True)
+                return
+            if not tmp.is_file() or tmp.stat().st_size == 0:
+                raise SuperCoreRefreshError(
+                    f"AlphaPilot download produced empty file for {url}: http={http_code}"
                 )
             # Validate readable Parquet footer before replacing
             pf = pq.ParquetFile(tmp)
@@ -974,8 +1025,8 @@ def download_alphapilot_incremental(
             raise
 
     fetcher = fetch_fn or _default_fetch
-    tasks: list[tuple[str, str, Path]] = [
-        ("earnings/us", f"{ALPHAPILOT_BASE_URL}/earnings/us.parquet", raw_dir / "earnings_us.parquet"),
+    tasks: list[tuple[str, str, Path, int | None]] = [
+        ("earnings/us", f"{ALPHAPILOT_BASE_URL}/earnings/us.parquet", raw_dir / "earnings_us.parquet", None),
     ]
     for part in ("treasury/1d/us", "macro/1d/us", "insider/us", "kline/1d/us"):
         for yr in refresh_yrs:
@@ -984,12 +1035,33 @@ def download_alphapilot_incremental(
                     f"{part}/{yr}",
                     f"{ALPHAPILOT_BASE_URL}/{part}/{yr}.parquet",
                     raw_dir / part.replace("/", "_") / f"{yr}.parquet",
+                    yr,
                 )
             )
 
     downloaded: dict[str, dict[str, Any]] = {}
-    for label, url, dst in tasks:
-        fetcher(url, dst, timeout_sec)
+    for label, url, dst, yr_opt in tasks:
+        try:
+            fetcher(url, dst, timeout_sec)
+        except BaseException as exc:
+            is_404 = isinstance(exc, _AlphaPilotYearNotFoundError) or "404" in str(exc)
+            prev_dst = dst.with_name(f"{et_today.year - 1}.parquet") if yr_opt == et_today.year else None
+            if (
+                is_404
+                and is_early_jan
+                and yr_opt == et_today.year
+                and years_to_refresh is None
+                and prev_dst is not None
+                and prev_dst.is_file()
+            ):
+                downloaded[label] = {
+                    "path": str(dst),
+                    "rows": 0,
+                    "size_bytes": 0,
+                    "skipped_new_year_404": True,
+                }
+                continue
+            raise
         pf = pq.ParquetFile(dst)
         downloaded[label] = {
             "path": str(dst),
@@ -1726,6 +1798,56 @@ def run_overnight_refresh(
             tradesize_min_date=ts_min_date,
         )
 
+        # Persist fresh strictly-D-1 orthogonal & Opt-IV panels into cache_dir/internal/ for downstream post_close!
+        internal_dir = cache_dir / "internal"
+        internal_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_to_parquet(stock_orth, internal_dir / "alphapilot_stock_orth_d1.parquet")
+        _atomic_to_parquet(tm_d1.reset_index(), internal_dir / "market_treasury_macro_d1.parquet")
+
+        internal_oiv_p = internal_dir / "opt_iv_stock_d1.parquet"
+        oiv_cols_avail = [c for c in OPT_IV_STOCK_COLS if c in s3_orth.columns]
+        if internal_oiv_p.is_file():
+            oiv_hist = pd.read_parquet(internal_oiv_p)
+        else:
+            oiv_hist = s3_orth[["date", "symbol", *oiv_cols_avail]].copy()
+        oiv_hist["date"] = pd.to_datetime(oiv_hist["date"]).dt.normalize()
+        oiv_hist["symbol"] = oiv_hist["symbol"].astype(str)
+        max_oiv_ts = oiv_hist["date"].max() if not oiv_hist.empty else pd.NaT
+        oiv_need_dates = sorted(
+            set(target_dates)
+            | {d for d in all_panel_dates if pd.isna(max_oiv_ts) or d > max_oiv_ts}
+        )
+        wide_iv_feats: dict[str, pd.DataFrame] | None = None
+        if oiv_need_dates:
+            wc_cut = wide_close.copy()
+            wc_cut.index = pd.to_datetime(wc_cut.index).normalize()
+            if cutoff_dt is not None:
+                wc_cut = wc_cut[wc_cut.index <= pd.Timestamp(cutoff_dt)]
+            _, wide_iv_feats, _ = _build_opt_iv_features_for_refresh(
+                wc_cut,
+                apex_cache_dir / "raw_cboe",
+                min_stock_date=min(oiv_need_dates),
+            )
+            oiv_need_set = set(oiv_need_dates)
+            oiv_new = apex_panel[apex_panel["date"].isin(oiv_need_set)][["date", "symbol"]].drop_duplicates().copy()
+            for col in OPT_IV_STOCK_COLS:
+                wdf_o = wide_iv_feats[col]
+                ls_o = wdf_o.loc[wdf_o.index.isin(oiv_need_set)].stack().rename(col).reset_index()
+                ls_o.columns = ["date", "symbol", col]
+                ls_o["date"] = pd.to_datetime(ls_o["date"]).dt.normalize()
+                ls_o["symbol"] = ls_o["symbol"].astype(str)
+                oiv_new = oiv_new.merge(ls_o, on=["date", "symbol"], how="left")
+            oiv_keep = oiv_hist[~oiv_hist["date"].isin(oiv_need_set)]
+            oiv_hist = (
+                pd.concat([oiv_keep, oiv_new], ignore_index=True)
+                .sort_values(["date", "symbol"])
+                .drop_duplicates(["date", "symbol"], keep="last")
+                .reset_index(drop=True)
+            )
+            _atomic_to_parquet(oiv_hist, internal_oiv_p)
+        elif not internal_oiv_p.is_file():
+            _atomic_to_parquet(oiv_hist, internal_oiv_p)
+
         # Build updated macro gate table
         macro_new = _build_macro_gate_df(tm_d1, iv_d1, start_date=OVERNIGHT_START_DATE)
         if cutoff_dt is not None:
@@ -1734,16 +1856,8 @@ def run_overnight_refresh(
         # If target_dates is empty (already fresh through latest_apex_d), still verify & update macro/status cleanly
         appended_rows = 0
         if target_dates:
-            # Compute Opt-IV stock betas for target_dates (strictly causal D-1 <= cutoff_dt)
-            wc_cut = wide_close.copy()
-            wc_cut.index = pd.to_datetime(wc_cut.index).normalize()
-            if cutoff_dt is not None:
-                wc_cut = wc_cut[wc_cut.index <= pd.Timestamp(cutoff_dt)]
-            _, wide_iv_feats, _ = _build_opt_iv_features_for_refresh(
-                wc_cut,
-                apex_cache_dir / "raw_cboe",
-                min_stock_date=min(target_dates),
-            )
+            # Reuse wide_iv_feats computed above (strictly causal D-1 <= cutoff_dt)
+            assert wide_iv_feats is not None
             t_set = set(target_dates)
             sub_panel = apex_panel[apex_panel["date"].isin(t_set)].copy()
             # Map each opt_beta_* feature cleanly
@@ -1936,10 +2050,31 @@ def run_post_close_refresh(
         if not v25_sig_df.empty:
             v25_sig_df["d"] = v25_sig_df["d"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
 
-        opt_iv_p = stage3_orth_path if stage3_orth_path.is_file() else (eff_hub / "silver/fundamentals/stage3_orthogonal_panel.parquet")
+        internal_dir = cache_dir / "internal"
+        internal_oiv_p = internal_dir / "opt_iv_stock_d1.parquet"
+        internal_ap_stock_p = internal_dir / "alphapilot_stock_orth_d1.parquet"
+        internal_ap_mkt_p = internal_dir / "market_treasury_macro_d1.parquet"
+
+        opt_iv_p = (
+            internal_oiv_p
+            if internal_oiv_p.is_file()
+            else (
+                stage3_orth_path
+                if stage3_orth_path.is_file()
+                else (eff_hub / "silver/fundamentals/stage3_orthogonal_panel.parquet")
+            )
+        )
         mkt_iv_p = eff_hub / "silver/regime/market_opt_iv_d1.parquet"
-        ap_stock_p = stage4_root / "alphapilot/stage4_stock_orth_panel.parquet"
-        ap_mkt_p = stage4_root / "alphapilot/market_treasury_macro_d1.parquet"
+        ap_stock_p = (
+            internal_ap_stock_p
+            if internal_ap_stock_p.is_file()
+            else (stage4_root / "alphapilot/stage4_stock_orth_panel.parquet")
+        )
+        ap_mkt_p = (
+            internal_ap_mkt_p
+            if internal_ap_mkt_p.is_file()
+            else (stage4_root / "alphapilot/market_treasury_macro_d1.parquet")
+        )
 
         processed_days: list[dict[str, Any]] = []
         for td in target_days:
