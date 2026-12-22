@@ -1,0 +1,318 @@
+"""Adversarial PIT, Pessimistic 5m IB-TRAIL, Zero-NaN 5-Seed Gate, IS-Freeze & Post-Close Idempotency Tests for V2.5.
+
+All tests execute strictly inside `tmp_path` and NEVER write to `~/.qlib` or any production directory.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+US_CENTURION_DIR = Path(__file__).resolve().parents[1]
+V25_SCRIPT = US_CENTURION_DIR / "experiments" / "stage4_vanguard_v25.py"
+
+
+def _load_v25() -> Any:
+    spec = importlib.util.spec_from_file_location("stage4_vanguard_v25", str(V25_SCRIPT))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["stage4_vanguard_v25"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pessimistic_5m_ib_exit_ordering_gap_through_and_fat_tail() -> None:
+    m = _load_v25()
+    spec_be = m.IBExitSpec("be_a40_f05", "breakeven", 0.04, 0.005, 0.0, 0.0)
+    spec_tr = m.IBExitSpec("tr_a40_t20", "pct_trail", 0.04, 0.020, 0.0, -1.0)
+    t_arr = np.array(["09:40", "09:45", "09:50", "09:55"])
+    v_arr = np.array([1000.0, 1000.0, 1000.0, 1000.0])
+
+    # 1. SHORT same-bar conflict: open=100, low=95 (+5% profit >= 4% arm), high=103.5 (>= +3% stop=103)
+    # Pessimistic rule MUST check stop FIRST -> -3.0%, NEVER breakeven profit!
+    ret = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 99.0]),
+        np.array([103.5, 99.5]),
+        np.array([95.0, 98.0]),
+        np.array([97.0, 98.5]),
+        v_arr[:2], t_arr[:2], start_idx=0, stop_pct=0.03, spec=spec_be, side="SHORT",
+    )
+    assert pytest.approx(ret, abs=1e-9) == -0.03
+
+    # 2. LONG same-bar conflict: open=100, high=106 (+6% >= 4% arm), low=96.5 (<= -3% stop=97) -> -3.0%
+    ret_l = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 101.0]),
+        np.array([106.0, 102.0]),
+        np.array([96.5, 100.0]),
+        np.array([103.0, 101.5]),
+        v_arr[:2], t_arr[:2], start_idx=0, stop_pct=0.03, spec=spec_tr, side="LONG",
+    )
+    assert pytest.approx(ret_l, abs=1e-9) == -0.03
+
+    # 3. SHORT armed on bar 0 (low=95 -> +5% >= 4% arm, eff_stop tightened to 99.5 = +0.5% profit).
+    # Bar 1 gaps UP open=101.0 above eff_stop=99.5 -> MUST gap-through fill at worse open=101.0 (-1.0%)!
+    ret_gap = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 101.0, 90.0]),
+        np.array([100.5, 101.5, 91.0]),
+        np.array([95.0, 98.0, 88.0]),
+        np.array([96.0, 99.0, 89.0]),
+        v_arr[:3], t_arr[:3], start_idx=0, stop_pct=0.03, spec=spec_be, side="SHORT",
+    )
+    assert pytest.approx(ret_gap, abs=1e-9) == -0.01
+
+    # 4. SHORT intra-bar arm + violent reversal: bar 0 drops to low=95 (arms eff_stop=99.5) and closes at 99.8 (>= 99.5)
+    # Pessimistic Step 3 MUST exit at bar 0 close 99.8 (+0.2%), NOT ride to bar 1 low=88!
+    ret_rev = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 99.0]),
+        np.array([100.5, 99.2]),
+        np.array([95.0, 88.0]),
+        np.array([99.8, 89.0]),
+        v_arr[:2], t_arr[:2], start_idx=0, stop_pct=0.03, spec=spec_be, side="SHORT",
+    )
+    assert pytest.approx(ret_rev, abs=1e-9) == 0.002
+
+    # 5. SHORT fat-tail preservation for breakeven: drops 95 -> 92 -> 88 without bouncing to 99.5 -> captures full +12%!
+    ret_fat = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 95.5, 92.5]),
+        np.array([100.2, 97.5, 94.0]),
+        np.array([95.0, 92.0, 87.5]),
+        np.array([95.5, 92.5, 88.0]),
+        v_arr[:3], t_arr[:3], start_idx=0, stop_pct=0.03, spec=spec_be, side="SHORT",
+    )
+    assert pytest.approx(ret_fat, abs=1e-9) == 0.12
+
+    # 6. SHORT pct_trail checks prior trail BEFORE updating trough on bar 1:
+    # Bar 0: low=95 (+5% >= 4%) -> trail = 95 * 1.02 = 96.90; close=95.5 (<96.9).
+    # Bar 1: open=96.0, high=97.0 (>=96.90!), low=90.0 -> MUST hit trail 96.90 (+3.1%), NEVER update trough to 90 first!
+    ret_tr_order = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 96.0, 89.0]),
+        np.array([100.2, 97.0, 90.0]),
+        np.array([95.0, 90.0, 88.0]),
+        np.array([95.5, 90.5, 88.5]),
+        v_arr[:3], t_arr[:3], start_idx=0, stop_pct=0.03, spec=spec_tr, side="SHORT",
+    )
+    assert pytest.approx(ret_tr_order, abs=1e-9) == 0.031
+
+
+def test_cost_aware_topk_loss_and_5seed_gate_zero_nan_under_degenerate_batches(tmp_path: Path) -> None:
+    m = _load_v25()
+
+    # 1. Degenerate batch: ALL days have only 1 valid event (cnt == 1) -> previously caused sqrt(0) NaN!
+    score = torch.randn((8, 5), requires_grad=True)
+    y = torch.randn((8, 5)) * 0.01
+    vm = torch.zeros((8, 5), dtype=torch.bool)
+    vm[:, 0] = True
+    loss = m.cost_aware_topk_loss_v25(score, y, vm)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert score.grad is not None and torch.isfinite(score.grad).all()
+
+    # 2. Degenerate batch: single-day mini-batch (B == 1) & zero-variance returns (var == 0)
+    score_1 = torch.randn((1, 4), requires_grad=True)
+    y_1 = torch.full((1, 4), 0.005)
+    vm_1 = torch.tensor([[True, True, False, False]])
+    loss_1 = m.cost_aware_topk_loss_v25(score_1, y_1, vm_1)
+    assert torch.isfinite(loss_1)
+    loss_1.backward()
+    assert score_1.grad is not None and torch.isfinite(score_1.grad).all()
+
+    # 3. Full 5-seed train on sparse dataset where 60% of days have cnt==1 and T % 64 == 1!
+    rng = np.random.default_rng(123)
+    dates = [f"202001{i:02d}" for i in range(1, 30)] + [f"202002{i:02d}" for i in range(1, 29)] + [f"202003{i:02d}" for i in range(1, 9)]
+    # 29 + 28 + 8 = 65 days -> 65 % 64 == 1 guarantees a B==1 trailing mini-batch every epoch!
+    rows = []
+    for i, d in enumerate(dates):
+        n_ev = 1 if (i % 5 != 0) else 3
+        for k in range(n_ev):
+            rows.append({"d": d, "sym": f"S{k}"})
+    tr_df = pd.DataFrame(rows)
+    te_df = pd.DataFrame([{"d": "20200401", "sym": "S0"}, {"d": "20200401", "sym": "S1"}, {"d": "20200402", "sym": "S0"}])
+    x_tr = rng.uniform(-1, 1, size=(len(tr_df), 12)).astype(np.float32)
+    x_te = rng.uniform(-1, 1, size=(len(te_df), 12)).astype(np.float32)
+    mkt_tr = rng.normal(0, 1, size=(len(tr_df), 6)).astype(np.float32)
+    mkt_te = rng.normal(0, 1, size=(len(te_df), 6)).astype(np.float32)
+    y_tr = rng.normal(0.001, 0.02, size=len(tr_df)).astype(np.float32)
+
+    save_pt = tmp_path / "gate_5s.pt"
+    preds = m.train_5seed_gate_v25(
+        tr_df, te_df, x_tr, x_te, mkt_tr, mkt_te, y_tr,
+        torch.device("cpu"), epochs=4, save_path=save_pt,
+    )
+    assert np.isfinite(preds).all() and len(preds) == len(te_df)
+    obj = torch.load(save_pt, map_location="cpu", weights_only=False)
+    assert len(obj["states"]) == 5
+    for st in obj["states"]:
+        for pname, tensor in st.items():
+            assert torch.isfinite(tensor).all(), f"Non-finite {pname}"
+
+
+def test_is_selection_strictly_invariant_to_oos_poisoning_and_d1_merge_pit(tmp_path: Path) -> None:
+    m = _load_v25()
+    rng = np.random.default_rng(42)
+
+    # 1. Verify D-1 shift on AlphaPilot stock panel prevents same-day leakage
+    cal = ["20220103", "20220104", "20220105", "20220106"]
+    ev = pd.DataFrame([{"d": d, "sym": "AAPL"} for d in cal])
+    ap_stock = pd.DataFrame([
+        {"date": pd.Timestamp("2022-01-03"), "symbol": "AAPL", "sue_std_8q": 1.1, "ins_csuite_dump_60d": 0.0},
+        {"date": pd.Timestamp("2022-01-04"), "symbol": "AAPL", "sue_std_8q": 2.2, "ins_csuite_dump_60d": 1.0},
+        {"date": pd.Timestamp("2022-01-05"), "symbol": "AAPL", "sue_std_8q": 3.3, "ins_csuite_dump_60d": 0.0},
+        {"date": pd.Timestamp("2022-01-06"), "symbol": "AAPL", "sue_std_8q": 4.4, "ins_csuite_dump_60d": 1.0},
+    ])
+    ap_p = tmp_path / "ap_stock.parquet"
+    ap_stock.to_parquet(ap_p, index=False)
+    merged, meta = m.merge_orthogonal_d1_panels(
+        ev, opt_iv_path=None, market_opt_iv_path=None, alphapilot_stock_path=ap_p,
+        calendar_dates=cal, shift_alphapilot_stock_d1=True,
+    )
+    assert "sue_std_8q" in meta["alphapilot_stock_attached"]
+    # On 20220103 -> NaN (no prior day); on 20220104 -> 1.1 (strictly D-1 = 20220103!)
+    assert pd.isna(merged.loc[merged["d"] == "20220103", "sue_std_8q"].iloc[0])
+    assert pytest.approx(float(merged.loc[merged["d"] == "20220104", "sue_std_8q"].iloc[0]), abs=1e-5) == 1.1
+    assert pytest.approx(float(merged.loc[merged["d"] == "20220106", "sue_std_8q"].iloc[0]), abs=1e-5) == 3.3
+
+    # 2. Verify IS exit/domain/threshold selection is 100% invariant to adversarial OOS (>= 20230101) poisoning
+    dates = [d.strftime("%Y%m%d") for d in pd.bdate_range("2021-01-04", "2024-06-28")]
+    rows = []
+    for d in dates:
+        for k, sym in enumerate(("AAPL", "MSFT", "NVDA", "META")):
+            is_lg = k % 2 == 0
+            rows.append({
+                "d": d, "sym": sym, "open_0940": 100.0, "vol20": 0.02, "dv20": 9e7,
+                "gap": 0.01 if is_lg else 0.05, "gap_z": 0.5 if is_lg else 2.8,
+                "rvol5": 2.0, "cloc5": 0.80 if is_lg else 0.15,
+                "b1_ret": 0.005 if is_lg else -0.004,
+                "pre_cnt": 2.0 if is_lg else 0.0, "pre_qm": 0.50 if is_lg else 0.0,
+                "pre_qmin": 0.20 if is_lg else 0.0, "pre_qmax": 0.60 if is_lg else 0.0,
+                "pre_earn": 1.0 if is_lg else 0.0,
+                "mom_5d": -0.02 if is_lg else 0.04, "pos_20d": 0.15 if is_lg else 0.85,
+                "opt_vrp": 2.5, "is_event_0940": True, "news_ok": True,
+                "pred_cat_short": float(rng.normal(0.003, 0.005)),
+                "pred_lgb_short": float(rng.normal(0.003, 0.005)),
+                "pred_gate_short": float(rng.normal(0.003, 0.005)),
+                "pred_cat_long": float(rng.normal(0.004, 0.005)),
+                "pred_lgb_long": float(rng.normal(0.004, 0.005)),
+                "pred_gate_long": float(rng.normal(0.004, 0.005)),
+                "ret_sh_ib_hold_1555": float(rng.normal(0.0040, 0.015)),
+                "ret_sh_ib_be_a50_f10": float(rng.normal(0.0055, 0.011)),
+                "ret_lg_ib_hold_1555": float(rng.normal(0.0030, 0.015)),
+                "ret_lg_ib_be_a50_f10": float(rng.normal(0.0050, 0.010)),
+            })
+    wf = pd.DataFrame(rows)
+    grid = (m.EXIT_SPEC_BY_NAME["hold_1555"], m.EXIT_SPEC_BY_NAME["be_a50_f10"])
+    wf_poison = wf.copy()
+    oos_m = wf_poison["d"] >= "20230101"
+    for c in ("ret_sh_ib_hold_1555", "ret_sh_ib_be_a50_f10", "ret_lg_ib_hold_1555", "ret_lg_ib_be_a50_f10"):
+        wf_poison.loc[oos_m, c] = -0.99 if "be_a50" in c else 0.99
+    for c in ("pred_cat_short", "pred_lgb_short", "pred_gate_short", "pred_cat_long", "pred_lgb_long", "pred_gate_long"):
+        wf_poison.loc[oos_m, c] = 999.0
+
+    assert m.select_is_exit_and_domain_v25(wf, grid) == m.select_is_exit_and_domain_v25(wf_poison, grid)
+    t_clean = m.select_is_ml_thresholds_v25(wf, short_ret_col="ret_sh_ib_be_a50_f10", long_ret_col="ret_lg_ib_be_a50_f10", long_domain="catrev_optvrp")
+    t_poison = m.select_is_ml_thresholds_v25(wf_poison, short_ret_col="ret_sh_ib_be_a50_f10", long_ret_col="ret_lg_ib_be_a50_f10", long_domain="catrev_optvrp")
+    assert t_clean == t_poison
+
+    # 3. Verify compute_causal_expanding_ml_z refuses NaN prediction columns (never silently masks as 0!)
+    wf_nan = wf.copy()
+    wf_nan["pred_gate_long"] = np.nan
+    with pytest.raises(ValueError, match="no finite values"):
+        m.compute_causal_expanding_ml_z(wf_nan, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"))
+
+
+def test_post_close_incremental_appender_idempotent_and_exact_causal(tmp_path: Path) -> None:
+    m = _load_v25()
+    rng = np.random.default_rng(77)
+
+    # Create a tiny synthetic enriched panel and run 1-fold smoke training inside tmp_path
+    dates = [d.strftime("%Y%m%d") for d in pd.bdate_range("2022-01-03", "2023-03-31")]
+    rows = []
+    for d in dates:
+        for k, sym in enumerate(("AAPL", "MSFT", "NVDA", "AMD", "META", "TSLA")):
+            is_lg = k % 2 == 0
+            jit = float(rng.normal(0.0, 0.15))
+            rows.append({
+                "d": d, "sym": sym, "open_1d": 100.0, "open_0940": 100.5, "prev_c": 99.0,
+                "vol20": 0.02 + 0.002 * (k % 3), "dv20": 8e7 + 1e7 * k, "beta60": 1.0 + 0.1 * k, "rvol5": 2.0 + abs(jit),
+                "gap": (0.01 + 0.003 * k) if is_lg else (0.05 + 0.005 * k),
+                "gap_z": (0.5 + 0.2 * k + jit) if is_lg else (3.2 + 0.2 * k + jit),
+                "cloc5": (0.75 + 0.05 * (k % 3)) if is_lg else (0.15 + 0.05 * (k % 3)),
+                "b1_ret": (0.006 + 0.001 * k) if is_lg else (-0.005 - 0.001 * k),
+                "b1_z": (0.30 + 0.1 * k + jit) if is_lg else (-0.25 - 0.1 * k + jit),
+                "rel_b1": (0.005 + 0.001 * k) if is_lg else (-0.004 - 0.001 * k),
+                "mkt_b1": 0.001 + 0.001 * jit,
+                "mom_5d": (-0.02 - 0.005 * k) if is_lg else (0.04 + 0.005 * k),
+                "mom_20d": (-0.03 - 0.005 * k) if is_lg else (0.05 + 0.005 * k),
+                "mom_60d": 0.02 + 0.01 * jit,
+                "pos_20d": (0.12 + 0.03 * (k % 3)) if is_lg else (0.85 + 0.03 * (k % 3)), "tug_5d": jit,
+                "fb_sent_20d": 0.1 + 0.05 * jit, "earn_pead_score": 0.1 * k,
+                "m5_late_early_diff_20d_fill": jit * 0.01, "m5_amihud_20d_fill": abs(jit) * 0.01,
+                "pre_cnt": (2.0 + (k % 2)) if is_lg else 0.0,
+                "pre_qm": (0.50 + 0.05 * k) if is_lg else 0.0,
+                "pre_qmin": (0.20 + 0.03 * k) if is_lg else 0.0, "pre_qmax": (0.65 + 0.03 * k) if is_lg else 0.0,
+                "pre_fbm": (0.45 + 0.04 * k) if is_lg else 0.0, "pre_earn": 1.0 if is_lg else 0.0, "pre_anal": float(k % 2),
+                "spy_above_sma200": 0.02, "spy_mom_20d": 0.01, "spy_vol_20d": 0.012,
+                "qqq_spy_rel_20d": 0.005, "spx_breadth_50": 0.60, "spx_cs_disp_20d": 0.02,
+                "opt_vrp": 3.0, "opt_vix": 18.0, "opt_skew": 135.0,
+                "opt_beta_dvix_60": -0.02 + 0.01 * jit, "opt_beta_skew_60": 0.01 + 0.01 * jit,
+                "is_event_0940": True, "news_ok": True,
+                "sh_0940_20": float(rng.normal(0.004, 0.012)),
+                "lg_0940_20": float(rng.normal(0.004, 0.012)),
+                **{f"ret_sh_ib_{s.name}": float(rng.normal(0.004, 0.012)) for s in m.V25_IB_EXIT_GRID if s.mode != "vwap"},
+                **{f"ret_lg_ib_{s.name}": float(rng.normal(0.004, 0.012)) for s in m.V25_IB_EXIT_GRID if s.mode != "vwap"},
+            })
+    full_df = pd.DataFrame(rows)
+    hist_df = full_df[full_df["d"] < "20230331"].copy()
+    new_day_df = full_df[full_df["d"] == "20230331"].copy()
+
+    enr_p = tmp_path / "enr.parquet"
+    hist_df.to_parquet(enr_p, index=False)
+    out_dir = tmp_path / "cache"
+    models_dir = tmp_path / "models"
+
+    m.run_v25_training_pipeline(
+        enr_p, out_dir, models_dir,
+        embargo_td=5, epochs=2, seeds=(42, 102), smoke_folds=1,
+    )
+
+    sig_before = pd.read_parquet(out_dir / "vanguard_intraday_signals.parquet")
+    wf_before = pd.read_parquet(out_dir / "vanguard_preds_wf.parquet")
+
+    # Append 20230331 twice to verify idempotency & zero mutation of prior history!
+    r1 = m.append_post_close_intraday_day(new_day_df, out_dir=out_dir, models_dir=models_dir, include_long=True)
+    wf_after1 = pd.read_parquet(out_dir / "vanguard_preds_wf.parquet")
+    sig_after1 = pd.read_parquet(out_dir / "vanguard_intraday_signals.parquet")
+
+    r2 = m.append_post_close_intraday_day(new_day_df, out_dir=out_dir, models_dir=models_dir, include_long=True)
+    wf_after2 = pd.read_parquet(out_dir / "vanguard_preds_wf.parquet")
+    sig_after2 = pd.read_parquet(out_dir / "vanguard_intraday_signals.parquet")
+
+    assert r1["status"] == "ok" and r1 == r2
+    assert len(wf_after1) == len(wf_before) + len(new_day_df)
+    pd.testing.assert_frame_equal(wf_after1, wf_after2)
+    pd.testing.assert_frame_equal(sig_after1, sig_after2)
+
+    # Prior dates (< 20230331) MUST remain bit-identical!
+    pd.testing.assert_frame_equal(
+        sig_before.reset_index(drop=True),
+        sig_after1[sig_after1["d"] < "20230331"].reset_index(drop=True),
+    )
+
+    # Verify causal ml_z on 20230331 matches full-table compute_causal_expanding_ml_z within <= 1e-6!
+    z_full = m.compute_causal_expanding_ml_z(wf_after1, ("pred_cat_short", "pred_lgb_short", "pred_gate_short"))
+    d_sig_sh = sig_after1[(sig_after1["d"] == "20230331") & (sig_after1["side"] == "SHORT")]
+    if not d_sig_sh.empty:
+        wf_day = wf_after1[wf_after1["d"] == "20230331"].copy()
+        wf_day["z_ref"] = z_full.loc[wf_day.index]
+        chk = d_sig_sh.merge(wf_day[["sym", "z_ref"]], on="sym")
+        assert np.max(np.abs(chk["ml_z"].to_numpy() - chk["z_ref"].to_numpy())) <= 1e-6
