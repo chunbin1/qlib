@@ -1,15 +1,16 @@
-"""US Vanguard Step 4: Dual-Direction (`SHORT` + `L_DipHammer LONG`) Pessimistic 5m Stop+Trail Builder & Colab L4 18-Fold Trainer.
+"""US Vanguard Step 4: Dual-Direction (`SHORT` + `S_Long_CatRev LONG`) Pessimistic 5m Stop+VWAP Builder & Colab GPU 18-Fold Trainer.
 
 Strict PIT & OOS Discipline:
 1. All features are strictly causal `<= 09:35:00 ET` (lagged `D-1` daily/regime features, `< 09:25:00 ET` premarket news,
    `09:30` open gap, and `09:30..09:35 ET` first 5m bar). Post-09:35 columns (`09:45`, `10:00`, `morn_*`) are physically dropped.
-2. 5m bar-by-bar execution labels (`09:35:00 -> 15:55:00 ET`) enforce pessimistic intra-bar ordering:
-   protective stop-loss (`low <= stop_px` / `high >= stop_px` with gap-through fill) is ALWAYS checked BEFORE trailing profit.
-3. Trailing stop & ML conviction thresholds are selected STRICTLY on IS (`2018-01-02 .. 2022-12-30`) maximizing 2x-slippage
-   (`24 bps` round-trip) daily Sharpe, NEVER viewing `2023-2026` OOS.
+2. 5m bar-by-bar execution labels (`09:35:00 -> 15:55:00 ET`, with cumulative intraday VWAP starting from the `09:35` bar)
+   enforce pessimistic intra-bar ordering:
+   protective stop-loss (`low <= stop_px` / `high >= stop_px` with gap-through fill) is ALWAYS checked BEFORE VWAP exit.
+3. Exit (VWAP arm/min-time) & ML conviction thresholds are selected STRICTLY on IS (`2018-01-02 .. 2022-12-30`) maximizing
+   2x-slippage (`24 bps` round-trip) daily Sharpe, NEVER viewing `2023-2026` OOS.
 4. 18-Fold Expanding Walk-Forward (`>= 15` trading-day embargo) trains `LightGBM + CatBoost + 5-seed CenturionEventGateNet`
-   for both `SHORT` and `LONG` on Colab `L4` GPU, exports `~/.qlib/us_centurion_cache/vanguard_intraday_signals.parquet`
-   (never overwriting `centurion_intraday_signals.parquet`), `vanguard_model_meta.json`, and `~/.qlib/us_centurion_models/vanguard_*`.
+   for both `SHORT` and `LONG` (`S_Long_CatRev`) on Colab GPU, exports `vanguard_intraday_signals.parquet`
+   (never overwriting `centurion_intraday_signals.parquet`), `vanguard_model_meta.json`, and `vanguard_*` live weights.
 """
 from __future__ import annotations
 
@@ -47,7 +48,7 @@ EMBARGO_TD_DEFAULT = 15
 SLIP_RT_1X = 0.0012
 SLIP_RT_2X = 0.0024
 
-# Candidate (trail_arm_pct, trail_giveback) grid evaluated strictly on 2018-2022 IS
+# Candidate (trail_arm_pct, trail_giveback) legacy grid
 TRAIL_GRID: tuple[tuple[float, float], ...] = (
     (0.0, 0.0),      # Hold to 15:55 close (pure protective stop)
     (0.015, 0.45),   # Arm at +1.5% profit, exit on 45% giveback from peak
@@ -56,7 +57,17 @@ TRAIL_GRID: tuple[tuple[float, float], ...] = (
     (0.030, 0.40),   # Arm at +3.0% profit, exit on 40% giveback from peak
 )
 
-ML_THR_GRID: tuple[float, ...] = (-0.20, 0.0, 0.15, 0.30)
+# Candidate (vwap_arm_pct, vwap_min_time) grid evaluated strictly on 2018-2022 IS
+VWAP_GRID: tuple[tuple[float, str], ...] = (
+    (0.0, "09:40"),     # Hold to 15:55 close (pure protective stop)
+    (0.010, "09:40"),   # Arm at +1.0% peak gain, exit on bar close breaching intraday cumulative VWAP
+    (0.015, "09:40"),   # Arm at +1.5% peak gain, exit on bar close breaching intraday cumulative VWAP
+    (0.015, "10:30"),   # Arm at +1.5% peak gain, VWAP exit active from 10:30 ET
+    (0.020, "10:30"),   # Arm at +2.0% peak gain, VWAP exit active from 10:30 ET
+    (0.025, "11:30"),   # Arm at +2.5% peak gain, VWAP exit active from 11:30 ET
+)
+
+ML_THR_GRID: tuple[float, ...] = (-0.20, 0.0, 0.15, 0.30, 0.50)
 
 SEMI_ANNUAL_TEST_WINDOWS: tuple[tuple[str, str], ...] = (
     ("20180102", "20180629"),
@@ -88,11 +99,13 @@ FEATS_VANGUARD_0935: tuple[str, ...] = (
     "gap_x_qw", "b1_x_qw",
 )
 
-# Strictly <= 09:35:00 ET causal features for LONG (dip/hammer reversal)
+# Strictly <= 09:35:00 ET causal features for LONG (`S_Long_CatRev` catalytic under-reacted breakout)
 FEATS_VANGUARD_LONG_0935: tuple[str, ...] = (
     *FEATS_VANGUARD_0935,
     "hammer_strength",
     "dip_oversold",
+    "cat_underreact",
+    "base_headroom",
     "spy_above_sma200",
     "spy_mom_20d",
     "spx_breadth_50",
@@ -103,11 +116,19 @@ MKT_COLS_DEFAULT: tuple[str, ...] = (
 )
 
 MONO_SHORT: dict[str, int] = {"pre_qm": -1, "pre_qmin": -1, "gap_no_news": 1}
-MONO_LONG: dict[str, int] = {"pre_qmin": 1, "cloc5": 1, "hammer_strength": 1}
+MONO_LONG: dict[str, int] = {
+    "pre_qm": 1,
+    "pre_qmin": 1,
+    "b1_z": 1,
+    "cloc5": 1,
+    "pos_20d": -1,
+    "mom_20d": -1,
+}
 
 REQUIRED_SIGNAL_COLS: tuple[str, ...] = (
     "d", "sym", "side", "open_0940", "ret_exec", "prio", "ml_z",
     "gap", "gap_z", "dv20", "leg_tag", "stop_pct", "trail_arm_pct", "trail_giveback",
+    "vwap_arm_pct", "vwap_min_time",
 )
 
 REQUIRED_VANGUARD_LIVE_WEIGHTS: tuple[str, ...] = (
@@ -181,8 +202,11 @@ def cost_aware_topk_loss(
     cnt = valid_mask.sum(dim=-1, keepdim=True).clamp(min=1).float()
     s_dm = (score - (score * valid_mask).sum(dim=-1, keepdim=True) / cnt) * valid_mask
     y_dm = (y_target - (y_target * valid_mask).sum(dim=-1, keepdim=True) / cnt) * valid_mask
-    ic = (s_dm * y_dm).sum(dim=-1) / (torch.sqrt((s_dm ** 2).sum(dim=-1) * (y_dm ** 2).sum(dim=-1)) + 1e-8)
-    return -(mean_r / std_r) - 2.0 * mean_r - 0.5 * ic.mean()
+    valid_ic = valid_mask.sum(dim=-1) >= 2
+    denom = torch.sqrt(((s_dm ** 2).sum(dim=-1) * (y_dm ** 2).sum(dim=-1)).clamp(min=0.0) + 1e-12)
+    ic_day = torch.where(valid_ic, (s_dm * y_dm).sum(dim=-1) / denom, torch.zeros_like(denom))
+    ic_mean = ic_day.sum() / valid_ic.float().sum().clamp(min=1.0)
+    return -(mean_r / std_r) - 2.0 * mean_r - 0.5 * ic_mean
 
 
 def simulate_bar_by_bar_stop_and_trail(
@@ -272,6 +296,102 @@ def simulate_bar_by_bar_stop_and_trail(
     return ex / ent - 1.0
 
 
+def simulate_bar_by_bar_stop_and_vwap(
+    o_arr: np.ndarray,
+    h_arr: np.ndarray,
+    l_arr: np.ndarray,
+    c_arr: np.ndarray,
+    v_arr: np.ndarray,
+    t_arr: Sequence[str] | np.ndarray,
+    start_idx: int,
+    stop_pct: float,
+    vwap_arm_pct: float,
+    vwap_min_time: str,
+    side: str,
+) -> float:
+    """Simulate pessimistic 5m bar-by-bar protective stop + cumulative intraday VWAP exit.
+
+    Cumulative VWAP is computed causally from bar 0 (`09:35` = `09:30..09:35 ET`) with `cum_v > 0` protection.
+    On every 5m bar `j >= start_idx`:
+    1. Hard protective stop is ALWAYS checked FIRST (`low <= stop_px` for LONG, `high >= stop_px` for SHORT)
+       with gap-through fill (`min(stop_px, bar_open)` / `max(stop_px, bar_open)`).
+    2. If VWAP exit was ALREADY armed on a prior bar `< j` and `t_arr[j] >= vwap_min_time`, check bar close
+       breaching `vwap[j]` BEFORE updating peak gain on bar `j`.
+    3. Update peak excursion on bar `j`; once `peak_gain >= vwap_arm_pct`, arm VWAP exit; if `t_arr[j] >= vwap_min_time`
+       and bar `j` close already breached `vwap[j]`, exit pessimistically at `bar_close`.
+    """
+    if start_idx < 0 or start_idx >= len(o_arr):
+        return 0.0
+    ent = float(o_arr[start_idx])
+    if not np.isfinite(ent) or ent <= 0.0:
+        return 0.0
+
+    tp = (np.asarray(h_arr, dtype=np.float64) + np.asarray(l_arr, dtype=np.float64) + np.asarray(c_arr, dtype=np.float64)) / 3.0
+    vol = np.maximum(np.asarray(v_arr, dtype=np.float64), 0.0)
+    cum_pv = np.cumsum(tp * vol)
+    cum_v = np.cumsum(vol)
+    vwap = np.where(cum_v > 0.0, cum_pv / np.where(cum_v > 0.0, cum_v, 1.0), np.asarray(c_arr, dtype=np.float64))
+
+    is_short = side.strip().upper() == "SHORT"
+    use_vwap = float(vwap_arm_pct) > 0.0
+    min_t = str(vwap_min_time or "09:40")
+
+    if is_short:
+        stop_px = ent * (1.0 + float(stop_pct))
+        trough_px = ent
+        armed = False
+        ex = float(c_arr[-1])
+        for j in range(start_idx, len(o_arr)):
+            bo = float(o_arr[j])
+            bh = float(h_arr[j])
+            bl = float(l_arr[j])
+            bc = float(c_arr[j])
+            bt = str(t_arr[j])
+            if bh >= stop_px:
+                ex = max(stop_px, bo)
+                break
+            if use_vwap and armed and bt >= min_t and bc >= float(vwap[j]):
+                ex = bc
+                break
+            if use_vwap:
+                if bl < trough_px:
+                    trough_px = bl
+                peak_gain = 1.0 - trough_px / ent
+                if peak_gain >= float(vwap_arm_pct):
+                    armed = True
+                    if bt >= min_t and bc >= float(vwap[j]):
+                        ex = bc
+                        break
+        return -(ex / ent - 1.0)
+
+    stop_px = ent * (1.0 - float(stop_pct))
+    peak_px = ent
+    armed = False
+    ex = float(c_arr[-1])
+    for j in range(start_idx, len(o_arr)):
+        bo = float(o_arr[j])
+        bh = float(h_arr[j])
+        bl = float(l_arr[j])
+        bc = float(c_arr[j])
+        bt = str(t_arr[j])
+        if bl <= stop_px:
+            ex = min(stop_px, bo)
+            break
+        if use_vwap and armed and bt >= min_t and bc <= float(vwap[j]):
+            ex = bc
+            break
+        if use_vwap:
+            if bh > peak_px:
+                peak_px = bh
+            peak_gain = peak_px / ent - 1.0
+            if peak_gain >= float(vwap_arm_pct):
+                armed = True
+                if bt >= min_t and bc <= float(vwap[j]):
+                    ex = bc
+                    break
+    return ex / ent - 1.0
+
+
 def add_vanguard_0935_features(df: pd.DataFrame) -> pd.DataFrame:
     """Attach strictly <= 09:35:00 ET derived features without mutating caller DataFrame."""
     out = df.copy()
@@ -292,14 +412,15 @@ def add_vanguard_0935_features(df: pd.DataFrame) -> pd.DataFrame:
     out["b1_x_qw"] = (b1_z * pre_qm).astype(np.float32)
     out["hammer_strength"] = (b1_z * cloc5).astype(np.float32)
     out["dip_oversold"] = ((-out["gap_z"]).clip(0.0, 10.0) * (1.0 - pos_20d.clip(0.0, 1.0))).astype(np.float32)
+    out["cat_underreact"] = (pre_qm * (1.0 - pos_20d.clip(0.0, 1.0))).astype(np.float32)
+    out["base_headroom"] = (1.5 - out["gap_z"]).clip(0.0, 5.0).astype(np.float32)
     return out
 
 
 def compute_vanguard_trigger_masks(df: pd.DataFrame) -> dict[str, pd.Series]:
-    """Compute strictly <= 09:35:00 ET boolean trigger masks for `S1/S2/S3` (SHORT) and `L_DipHammer` (LONG).
+    """Compute strictly <= 09:35:00 ET boolean trigger masks for `S1/S2/S3` (SHORT), `S_Long_CatRev` (LONG), and legacy `L_DipHammer`.
 
-    When `"news_ok"` is present and False on a row, both `S2` (relies on absence of strong positive news)
-    and `L_DipHammer` (relies on absence of bad premarket news `pre_qmin >= -0.15`) are strictly masked False.
+    When `"news_ok"` is present and False on a row, `S2`, `L_DipHammer`, and `S_Long_CatRev` are all strictly masked False.
     """
     if "news_ok" in df.columns:
         news_ok = df["news_ok"].fillna(False).astype(bool)
@@ -320,7 +441,7 @@ def compute_vanguard_trigger_masks(df: pd.DataFrame) -> dict[str, pd.Series]:
     c_s2 = news_ok & (df["gap_z"] > 2.2) & (pre_qmax < 0.35) & (mom_5d > 0.02) & (df["b1_ret"] < -0.002)
     c_s3 = (df["gap_z"] > 3.0) & (df["b1_ret"] < -0.003)
 
-    # LONG leg: Spec 4.1 L_DipHammer domain + news_ok guard
+    # Legacy LONG leg: L_DipHammer (kept for reference/compat)
     non_bear = (spy_above > -0.03) | (spy_mom20 > 0.0)
     c_l_dip = (
         news_ok
@@ -333,6 +454,19 @@ def compute_vanguard_trigger_masks(df: pd.DataFrame) -> dict[str, pd.Series]:
         & (df["b1_ret"] > 0.0030)
         & (df["cloc5"] >= 0.65)
     )
+
+    # Stage 2 LONG leg: S_Long_CatRev (catalyst-backed under-reacted low-base breakout)
+    c_s_long = (
+        news_ok
+        & (df["dv20"] >= 5e7)
+        & (pre_cnt > 0.0)
+        & (pre_qm >= 0.30)
+        & (pre_qmin >= 0.0)
+        & (pos_20d < 0.30)
+        & (df["gap_z"] <= 1.5)
+        & (df["b1_ret"] > 0.0030)
+        & (df["cloc5"] >= 0.65)
+    )
     return {
         "news_ok": news_ok,
         "c_s1": c_s1.astype(bool),
@@ -340,6 +474,7 @@ def compute_vanguard_trigger_masks(df: pd.DataFrame) -> dict[str, pd.Series]:
         "c_s3": c_s3.astype(bool),
         "c_short": (c_s1 | c_s2 | c_s3).astype(bool),
         "c_l_dip": c_l_dip.astype(bool),
+        "c_s_long": c_s_long.astype(bool),
     }
 
 
@@ -361,6 +496,135 @@ def build_vanguard_walkforward_folds(
         tr_end = cal[i_te - int(embargo_td)]
         out.append((tr_end, te_s, te_e))
     return out
+
+
+def enrich_event_panel_with_5m_vwap_grid(
+    ev_panel: pd.DataFrame,
+    ib_5m_dir: Path,
+    *,
+    alpaca_5m_dir: Path | None = None,
+    vwap_grid: Sequence[tuple[float, str]] = VWAP_GRID,
+    max_workers: int = 8,
+) -> pd.DataFrame:
+    """Attach pessimistic 5m bar-by-bar stop+cumulative-VWAP labels for `vwap_grid` onto `is_event_0940` rows and strip post-09:35 cols."""
+    if "is_event_0940" in ev_panel.columns:
+        ev = ev_panel[ev_panel["is_event_0940"].fillna(False).astype(bool)].copy()
+    else:
+        m = (ev_panel["gap_z"].abs() >= 1.1) | (ev_panel["rvol5"] >= 1.6) | (ev_panel["pre_cnt"] > 0)
+        ev = ev_panel[m].copy()
+
+    ev["d"] = ev["d"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+    ev = ev.sort_values(["d", "sym"]).reset_index(drop=True)
+    ev["stop_pct_dec"] = np.maximum(0.025, 2.0 * ev["vol20"].fillna(0.02).to_numpy(dtype=np.float64)).astype(np.float32)
+
+    sh_base = ev["sh_0940_20"].fillna(0.0).to_numpy(dtype=np.float32) if "sh_0940_20" in ev.columns else np.zeros(len(ev), dtype=np.float32)
+    lg_base = ev["lg_0940_20"].fillna(0.0).to_numpy(dtype=np.float32) if "lg_0940_20" in ev.columns else np.zeros(len(ev), dtype=np.float32)
+    sh_cols = {k: sh_base.copy() for k in range(len(vwap_grid))}
+    lg_cols = {k: lg_base.copy() for k in range(len(vwap_grid))}
+
+    sym_groups: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+    for sym, grp in ev.groupby("sym", sort=False):
+        sym_groups.append(
+            (
+                str(sym),
+                grp.index.to_numpy(dtype=np.int64),
+                grp["d"].to_numpy(),
+                grp["stop_pct_dec"].to_numpy(dtype=np.float64),
+            )
+        )
+
+    alp_dir = alpaca_5m_dir if alpaca_5m_dir is not None else (ib_5m_dir.parent / "alpaca")
+
+    def _scan_one(item: tuple[str, np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        sym, row_idxs, d_arr, stp_arr = item
+        p = ib_5m_dir / f"{sym}_5m_raw.csv"
+        if not p.is_file():
+            p = alp_dir / f"{sym}_5m.csv"
+        if not p.is_file():
+            return None
+        try:
+            bdf = pd.read_csv(p, usecols=["date", "open", "high", "low", "close", "volume"])
+        except Exception:
+            return None
+        if bdf.empty:
+            return None
+        d_s = bdf["date"].str.slice(0, 8)
+        target_set = set(d_arr.tolist())
+        m_d = d_s.isin(target_set)
+        if not m_d.any():
+            return None
+        bdf = bdf.loc[m_d].copy()
+        t_s = bdf["date"].str.slice(9, 14)
+        # Keep 09:35..15:55 so cumulative VWAP includes the opening 09:30..09:35 bar!
+        m_t = (t_s >= "09:35") & (t_s <= "15:55")
+        if not m_t.any():
+            return None
+        bdf = bdf.loc[m_t].copy()
+        bdf["d"] = bdf["date"].str.slice(0, 8)
+        bdf["t"] = bdf["date"].str.slice(9, 14)
+
+        bars_by_d: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = {}
+        for dv, g in bdf.groupby("d", sort=False):
+            t_a = g["t"].to_numpy()
+            i940_hits = np.where(t_a == "09:40")[0]
+            if len(i940_hits) == 0:
+                continue
+            bars_by_d[str(dv)] = (
+                g["open"].to_numpy(dtype=np.float64),
+                g["high"].to_numpy(dtype=np.float64),
+                g["low"].to_numpy(dtype=np.float64),
+                g["close"].to_numpy(dtype=np.float64),
+                g["volume"].to_numpy(dtype=np.float64),
+                t_a,
+                int(i940_hits[0]),
+            )
+        if not bars_by_d:
+            return None
+
+        n_g = len(vwap_grid)
+        sh_mat = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
+        lg_mat = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
+        for loc_i, (dv, stp) in enumerate(zip(d_arr, stp_arr)):
+            ohlcv = bars_by_d.get(str(dv))
+            if ohlcv is None:
+                continue
+            oa, ha, la, ca, va, ta, i940 = ohlcv
+            for gk, (arm, min_t) in enumerate(vwap_grid):
+                sh_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_vwap(oa, ha, la, ca, va, ta, i940, float(stp), arm, min_t, "SHORT")
+                lg_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_vwap(oa, ha, la, ca, va, ta, i940, float(stp), arm, min_t, "LONG")
+        return row_idxs, sh_mat, lg_mat
+
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        for res in pool.map(_scan_one, sym_groups):
+            if res is None:
+                continue
+            r_idx, sh_m, lg_m = res
+            for gk in range(len(vwap_grid)):
+                v_sh = sh_m[:, gk]
+                ok_sh = np.isfinite(v_sh)
+                if ok_sh.any():
+                    sh_cols[gk][r_idx[ok_sh]] = v_sh[ok_sh]
+                v_lg = lg_m[:, gk]
+                ok_lg = np.isfinite(v_lg)
+                if ok_lg.any():
+                    lg_cols[gk][r_idx[ok_lg]] = v_lg[ok_lg]
+
+    for gk in range(len(vwap_grid)):
+        ev[f"ret_sh_vwap_{gk}"] = sh_cols[gk]
+        ev[f"ret_lg_vwap_{gk}"] = lg_cols[gk]
+
+    # Physically strip any post-09:35 feature/label columns so downstream training can NEVER access >09:35 features
+    forbidden_prefixes = ("morn_",)
+    forbidden_exact = {
+        "cloc15", "rng15", "b3_ret", "cloc30", "b6_ret", "b3_z", "b6_z", "rel_b3", "rel_b6",
+        "mkt_b3", "mkt_b6", "raw_0950", "raw_1005", "sh_0950_20", "lg_0950_20", "sh_1005_20", "lg_1005_20",
+        "y_ex_0950", "y_ex_1005", "mkt_0950", "mkt_1005",
+    }
+    keep_cols = [
+        c for c in ev.columns
+        if c not in forbidden_exact and not any(c.startswith(p) for p in forbidden_prefixes)
+    ]
+    return ev[keep_cols].copy()
 
 
 def enrich_event_panel_with_5m_trail_grid(
@@ -497,6 +761,67 @@ def _daily_net_sharpe(df: pd.DataFrame, ret_col: str, slip_rt: float = SLIP_RT_2
     sd = float(by_d.std(ddof=0))
     sh = (mu / sd) * math.sqrt(252.0) if sd > 1e-12 else 0.0
     return float(sh), float(np.mean(net)), int(len(df))
+
+
+def select_is_vwap_configs(
+    ev: pd.DataFrame,
+    vwap_grid: Sequence[tuple[float, str]] = VWAP_GRID,
+    *,
+    is_start: str = IS_START_YMD,
+    is_end: str = IS_END_YMD,
+    slip_rt_2x: float = SLIP_RT_2X,
+    long_mode: str = "s_long_catrev",
+) -> dict[str, Any]:
+    """Select `(vwap_arm_pct, vwap_min_time)` for SHORT and LONG STRICTLY on IS (`is_start .. is_end`)."""
+    is_df = ev[(ev["d"] >= is_start) & (ev["d"] <= is_end)].copy()
+    masks = compute_vanguard_trigger_masks(is_df)
+    sh_df = is_df[masks["c_short"]]
+    lg_mask_key = "c_s_long" if long_mode == "s_long_catrev" else "c_l_dip"
+    lg_df = is_df[masks[lg_mask_key]]
+
+    best_sh = (0, vwap_grid[0], -999.0, 0.0, 0)
+    sh_diagnostics: list[dict[str, Any]] = []
+    for gk, cfg in enumerate(vwap_grid):
+        col = f"ret_sh_vwap_{gk}"
+        if col not in is_df.columns:
+            continue
+        sh_score, mean_net, cnt = _daily_net_sharpe(sh_df, col, slip_rt=slip_rt_2x)
+        sh_diagnostics.append({
+            "idx": gk, "arm": cfg[0], "min_time": cfg[1],
+            "is_sharpe_2x": round(sh_score, 4), "is_mean_net_2x": round(mean_net, 6), "n": cnt,
+        })
+        if sh_score > best_sh[2]:
+            best_sh = (gk, cfg, sh_score, mean_net, cnt)
+
+    best_lg = (0, vwap_grid[0], -999.0, 0.0, 0)
+    lg_diagnostics: list[dict[str, Any]] = []
+    for gk, cfg in enumerate(vwap_grid):
+        col = f"ret_lg_vwap_{gk}"
+        if col not in is_df.columns:
+            continue
+        lg_score, mean_net, cnt = _daily_net_sharpe(lg_df, col, slip_rt=slip_rt_2x)
+        lg_diagnostics.append({
+            "idx": gk, "arm": cfg[0], "min_time": cfg[1],
+            "is_sharpe_2x": round(lg_score, 4), "is_mean_net_2x": round(mean_net, 6), "n": cnt,
+        })
+        if lg_score > best_lg[2]:
+            best_lg = (gk, cfg, lg_score, mean_net, cnt)
+
+    return {
+        "is_window": f"{is_start}..{is_end}",
+        "exit_mode": "cumulative_vwap",
+        "long_mode": long_mode,
+        "short_idx": int(best_sh[0]),
+        "short_ret_col": f"ret_sh_vwap_{best_sh[0]}",
+        "short_vwap": (float(best_sh[1][0]), str(best_sh[1][1])),
+        "short_is_sharpe_2x": round(float(best_sh[2]), 4),
+        "short_grid": sh_diagnostics,
+        "long_idx": int(best_lg[0]),
+        "long_ret_col": f"ret_lg_vwap_{best_lg[0]}",
+        "long_vwap": (float(best_lg[1][0]), str(best_lg[1][1])),
+        "long_is_sharpe_2x": round(float(best_lg[2]), 4),
+        "long_grid": lg_diagnostics,
+    }
 
 
 def select_is_trail_configs(
@@ -655,8 +980,12 @@ def train_5seed_gate(
                 opt.step()
 
         net.eval()
+        state_cpu = {k: v.detach().cpu() for k, v in net.state_dict().items()}
+        for pname, tensor in state_cpu.items():
+            if not torch.isfinite(tensor).all():
+                raise RuntimeError(f"Non-finite parameter {pname!r} detected in CenturionEventGateNet (seed={sd})")
         if save_path is not None:
-            saved_states.append({k: v.detach().cpu() for k, v in net.state_dict().items()})
+            saved_states.append(state_cpu)
         if has_te:
             assert te_df is not None
             fold_p = np.zeros(len(te_df), dtype=np.float32)
@@ -668,14 +997,62 @@ def train_5seed_gate(
                     for loc_t in range(j - i):
                         st, ed, cnt = sl_te[i + loc_t]
                         fold_p[st:ed] = sc[loc_t, :cnt]
+            if not np.isfinite(fold_p).all():
+                raise RuntimeError(f"Non-finite test predictions detected in CenturionEventGateNet (seed={sd})")
             preds_all += fold_p / len(SEEDS)
 
+    if has_te and not np.isfinite(preds_all).all():
+        raise RuntimeError("Non-finite blended predictions detected in train_5seed_gate")
     if save_path is not None:
         save_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = save_path.with_name(f".{save_path.name}.tmp.{os.getpid()}")
         torch.save({"d_feat": d_feat, "d_mkt": d_mkt, "states": saved_states}, tmp_path)
         os.replace(tmp_path, save_path)
     return preds_all
+
+
+def compute_causal_z_for_day(
+    hist_df: pd.DataFrame,
+    raw_preds: dict[str, np.ndarray],
+    cols: tuple[str, str, str],
+    *,
+    domain_mask: pd.Series | None = None,
+    min_days: int = 10,
+    weights: tuple[float, float, float] = (0.45, 0.30, 0.25),
+) -> np.ndarray:
+    """Compute strictly `< target_d` causal expanding Z-score blend for a single live day.
+
+    Uses the EXACT same daily mean / `std().replace(0.0, np.nan)` / `expanding(min_days).mean()`
+    normalizer as `compute_causal_expanding_ml_z` so live and offline backtest `ml_z` match to <=1e-6.
+    Raises `ValueError` if any historical prediction column is 100% NaN or live predictions are non-finite.
+    """
+    n_rows = len(next(iter(raw_preds.values()))) if raw_preds else 0
+    if n_rows == 0 or hist_df.empty:
+        return np.zeros(n_rows, dtype=np.float32)
+
+    ref_df = hist_df[domain_mask.reindex(hist_df.index).fillna(False)] if domain_mask is not None else hist_df
+    if ref_df.empty:
+        return np.zeros(n_rows, dtype=np.float32)
+
+    blend = np.zeros(n_rows, dtype=np.float32)
+    for w, col in zip(weights, cols):
+        raw = np.asarray(raw_preds[col], dtype=np.float32)
+        if not np.isfinite(raw).all():
+            raise ValueError(f"Non-finite live predictions in {col!r}; refusing silent zero fallback")
+        if col not in ref_df.columns or not np.isfinite(pd.to_numeric(ref_df[col], errors="coerce").to_numpy()).any():
+            raise ValueError(f"Historical prediction column {col!r} has no finite values (broken/NaN model)")
+        d_mu = ref_df.groupby("d", sort=True)[col].mean()
+        d_sd = ref_df.groupby("d", sort=True)[col].std().replace(0.0, np.nan)
+        exp_mu = d_mu.expanding(min_days).mean().ffill()
+        exp_sd = d_sd.expanding(min_days).mean().ffill()
+        mu_v = float(exp_mu.iloc[-1]) if not exp_mu.empty and pd.notna(exp_mu.iloc[-1]) else float("nan")
+        sd_v = float(exp_sd.iloc[-1]) if not exp_sd.empty and pd.notna(exp_sd.iloc[-1]) else float("nan")
+        if np.isfinite(mu_v) and np.isfinite(sd_v) and sd_v > 1e-6:
+            z = ((raw - np.float32(mu_v)) / np.float32(sd_v + 1e-6)).astype(np.float32)
+        else:
+            z = np.zeros(n_rows, dtype=np.float32)
+        blend += np.float32(w) * z
+    return blend
 
 
 def compute_causal_expanding_ml_z(
@@ -688,6 +1065,7 @@ def compute_causal_expanding_ml_z(
     """Compute strictly `< d` causal expanding Z-score blend (`0.45*cat + 0.30*lgb + 0.25*gate`).
 
     Zero lookahead guarantee: day `D`'s mean/std normalizer uses ONLY prior days strictly `< D` (`.shift(1)`).
+    Raises `ValueError` if any prediction column is entirely NaN in `ref_df` (never silently masks broken weights as z=0).
     """
     df_sorted = wf_df.sort_values(["d", "sym"]).copy()
     ref_df = df_sorted[domain_mask.reindex(df_sorted.index).fillna(False)] if domain_mask is not None else df_sorted
@@ -697,6 +1075,8 @@ def compute_causal_expanding_ml_z(
     for w, col in zip(weights, cols):
         if ref_df.empty:
             continue
+        if col not in ref_df.columns or not np.isfinite(pd.to_numeric(ref_df[col], errors="coerce").to_numpy()).any():
+            raise ValueError(f"Column {col!r} in compute_causal_expanding_ml_z has no finite values (broken/NaN model)")
         d_mu = ref_df.groupby("d", sort=True)[col].mean()
         d_sd = ref_df.groupby("d", sort=True)[col].std().replace(0.0, np.nan)
         exp_mu = d_mu.expanding(min_days).mean().shift(1)
@@ -714,6 +1094,18 @@ def compute_causal_expanding_ml_z(
     return pd.Series(blend, index=wf_df.index, dtype=np.float32)
 
 
+def _long_domain_mask(df: pd.DataFrame, long_mode: str = "s_long_catrev") -> pd.Series:
+    if "dv20" not in df.columns:
+        return pd.Series(False, index=df.index, dtype=bool)
+    if long_mode == "l_dip_hammer":
+        if "gap_z" not in df.columns:
+            return pd.Series(False, index=df.index, dtype=bool)
+        return (df["gap_z"] < 0.0) & (df["dv20"] >= 3e7)
+    pre_cnt = df["pre_cnt"].fillna(0.0) if "pre_cnt" in df.columns else pd.Series(0.0, index=df.index)
+    pre_qm = df["pre_qm"].fillna(0.0) if "pre_qm" in df.columns else pd.Series(0.0, index=df.index)
+    return (pre_cnt > 0.0) & (pre_qm >= 0.15) & (df["dv20"] >= 3e7)
+
+
 def select_is_ml_thresholds(
     wf_df: pd.DataFrame,
     *,
@@ -723,47 +1115,55 @@ def select_is_ml_thresholds(
     is_start: str = IS_START_YMD,
     is_end: str = IS_END_YMD,
     slip_rt_2x: float = SLIP_RT_2X,
+    long_mode: str = "s_long_catrev",
 ) -> dict[str, Any]:
     """Select `ml_thr_short` and `ml_thr_long` STRICTLY on IS (`is_start .. is_end`) under 2x slippage."""
     df = wf_df.sort_values(["d", "sym"]).reset_index(drop=True)
     df["ml_z_short"] = compute_causal_expanding_ml_z(
         df, ("pred_cat_short", "pred_lgb_short", "pred_gate_short")
     )
-    dip_dom = (df["gap_z"] < 0.0) & (df["dv20"] >= 3e7)
+    lg_dom = _long_domain_mask(df, long_mode=long_mode)
     df["ml_z_long"] = compute_causal_expanding_ml_z(
-        df, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"), domain_mask=dip_dom
+        df, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"), domain_mask=lg_dom
     )
 
     is_df = df[(df["d"] >= is_start) & (df["d"] <= is_end)].copy()
     masks = compute_vanguard_trigger_masks(is_df)
     sh_is = is_df[masks["c_short"]]
-    lg_is = is_df[masks["c_l_dip"]]
+    lg_is = is_df[masks["c_s_long" if long_mode == "s_long_catrev" else "c_l_dip"]]
 
     best_thr_sh = (float(thr_grid[0]), -999.0, 0)
+    sh_thr_grid_diag: list[dict[str, Any]] = []
     for thr in thr_grid:
         sub = sh_is[sh_is["ml_z_short"] >= float(thr)]
         if len(sub) < max(50, int(0.35 * len(sh_is))):
             continue
-        sh_val, _, cnt = _daily_net_sharpe(sub, short_ret_col, slip_rt=slip_rt_2x)
+        sh_val, sh_mu, cnt = _daily_net_sharpe(sub, short_ret_col, slip_rt=slip_rt_2x)
+        sh_thr_grid_diag.append({"thr": float(thr), "is_sharpe_2x": round(sh_val, 4), "is_mean_net_2x": round(sh_mu, 6), "n": cnt})
         if sh_val > best_thr_sh[1]:
             best_thr_sh = (float(thr), sh_val, cnt)
 
     best_thr_lg = (float(thr_grid[0]), -999.0, 0)
+    lg_thr_grid_diag: list[dict[str, Any]] = []
     for thr in thr_grid:
         sub = lg_is[lg_is["ml_z_long"] >= float(thr)]
-        if len(sub) < max(30, int(0.35 * len(lg_is))):
+        if len(sub) < max(30, int(0.25 * len(lg_is))):
             continue
-        lg_val, _, cnt = _daily_net_sharpe(sub, long_ret_col, slip_rt=slip_rt_2x)
+        lg_val, lg_mu, cnt = _daily_net_sharpe(sub, long_ret_col, slip_rt=slip_rt_2x)
+        lg_thr_grid_diag.append({"thr": float(thr), "is_sharpe_2x": round(lg_val, 4), "is_mean_net_2x": round(lg_mu, 6), "n": cnt})
         if lg_val > best_thr_lg[1]:
             best_thr_lg = (float(thr), lg_val, cnt)
 
     return {
+        "long_mode": long_mode,
         "ml_thr_short": best_thr_sh[0],
         "short_is_sharpe_2x_filtered": round(best_thr_sh[1], 4),
         "short_is_trades": best_thr_sh[2],
+        "short_thr_grid": sh_thr_grid_diag,
         "ml_thr_long": best_thr_lg[0],
         "long_is_sharpe_2x_filtered": round(best_thr_lg[1], 4),
         "long_is_trades": best_thr_lg[2],
+        "long_thr_grid": lg_thr_grid_diag,
     }
 
 
@@ -772,10 +1172,13 @@ def build_vanguard_signal_table(
     *,
     short_ret_col: str,
     long_ret_col: str,
-    short_trail: tuple[float, float],
-    long_trail: tuple[float, float],
+    short_trail: tuple[float, float] = (0.0, 0.0),
+    long_trail: tuple[float, float] = (0.0, 0.0),
+    short_vwap: tuple[float, str] = (0.0, "09:40"),
+    long_vwap: tuple[float, str] = (0.0, "09:40"),
     ml_thr_short: float,
     ml_thr_long: float,
+    long_mode: str = "s_long_catrev",
 ) -> pd.DataFrame:
     """Build final strictly causal dual-direction `vanguard_intraday_signals` DataFrame."""
     df = wf_df.sort_values(["d", "sym"]).reset_index(drop=True)
@@ -785,9 +1188,9 @@ def build_vanguard_signal_table(
     df["ml_z_short"] = compute_causal_expanding_ml_z(
         df, ("pred_cat_short", "pred_lgb_short", "pred_gate_short")
     )
-    dip_dom = (df["gap_z"] < 0.0) & (df["dv20"] >= 3e7)
+    lg_dom = _long_domain_mask(df, long_mode=long_mode)
     df["ml_z_long"] = compute_causal_expanding_ml_z(
-        df, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"), domain_mask=dip_dom
+        df, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"), domain_mask=lg_dom
     )
 
     if "open_0940" not in df.columns:
@@ -815,24 +1218,40 @@ def build_vanguard_signal_table(
         sh_sub["leg_tag"] = np.where(c_s2_sub, "S2_Overheat", np.where(c_s3_sub, "S3_ExtGap", "S1_BadNews"))
         sh_sub["trail_arm_pct"] = np.float32(short_trail[0])
         sh_sub["trail_giveback"] = np.float32(short_trail[1])
+        sh_sub["vwap_arm_pct"] = np.float32(short_vwap[0])
+        sh_sub["vwap_min_time"] = str(short_vwap[1])
 
-    # 2. LONG (L_DipHammer) candidates
-    m_lg = masks["c_l_dip"] & (df["ml_z_long"] >= float(ml_thr_long))
+    # 2. LONG candidates (`S_Long_CatRev` default, legacy `L_DipHammer` optional)
+    is_catrev = long_mode == "s_long_catrev"
+    m_lg = masks["c_s_long" if is_catrev else "c_l_dip"] & (df["ml_z_long"] >= float(ml_thr_long))
     lg_sub = df.loc[m_lg].copy()
     if not lg_sub.empty:
         lg_sub["side"] = "LONG"
         lg_sub["ml_z"] = lg_sub["ml_z_long"].astype(np.float32)
         lg_sub["ret_exec"] = lg_sub[long_ret_col].astype(np.float32)
-        pos20_l = lg_sub["pos_20d"].fillna(0.25) if "pos_20d" in lg_sub.columns else pd.Series(0.25, index=lg_sub.index)
-        lg_sub["prio"] = (
-            lg_sub["gap_z"].abs()
-            * (1.5 + (0.25 - pos20_l).clip(0.0, 0.25) * 4.0)
-            * (1.0 + 40.0 * lg_sub["b1_ret"].clip(0.0, 0.10))
-            * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
-        ).astype(np.float32)
-        lg_sub["leg_tag"] = "L_DipHammer"
+        if is_catrev:
+            pos20_l = lg_sub["pos_20d"].fillna(0.30) if "pos_20d" in lg_sub.columns else pd.Series(0.30, index=lg_sub.index)
+            pre_qm_l = lg_sub["pre_qm"].fillna(0.30) if "pre_qm" in lg_sub.columns else pd.Series(0.30, index=lg_sub.index)
+            lg_sub["prio"] = (
+                (1.5 + 2.0 * pre_qm_l.clip(0.0, 1.0))
+                * (1.0 + 3.0 * (0.30 - pos20_l).clip(0.0, 0.30))
+                * (1.0 + 25.0 * lg_sub["b1_ret"].clip(0.0, 0.08))
+                * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
+            ).astype(np.float32)
+            lg_sub["leg_tag"] = "S_Long_CatRev"
+        else:
+            pos20_l = lg_sub["pos_20d"].fillna(0.25) if "pos_20d" in lg_sub.columns else pd.Series(0.25, index=lg_sub.index)
+            lg_sub["prio"] = (
+                lg_sub["gap_z"].abs()
+                * (1.5 + (0.25 - pos20_l).clip(0.0, 0.25) * 4.0)
+                * (1.0 + 40.0 * lg_sub["b1_ret"].clip(0.0, 0.10))
+                * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
+            ).astype(np.float32)
+            lg_sub["leg_tag"] = "L_DipHammer"
         lg_sub["trail_arm_pct"] = np.float32(long_trail[0])
         lg_sub["trail_giveback"] = np.float32(long_trail[1])
+        lg_sub["vwap_arm_pct"] = np.float32(long_vwap[0])
+        lg_sub["vwap_min_time"] = str(long_vwap[1])
 
     extra_keep = [
         c for c in ("vol20", "b1_ret", "cloc5", "pre_cnt", "pre_qm", "pre_qmin", "pre_qmax", "mom_5d", "pos_20d", "sh_0940_20", "lg_0940_20", "raw_0940")
@@ -885,17 +1304,37 @@ def run_18fold_training_pipeline(
         mkt_cols = ["mkt_b1"]
     mkt_mat = np.clip(ev[mkt_cols].fillna(0.0).to_numpy(dtype=np.float32), -5.0, 5.0)
 
-    # Step 1: Strictly IS (2018-2022) selection of trailing profit parameters under 2x slippage
-    trail_sel = select_is_trail_configs(ev, TRAIL_GRID, is_start=IS_START_YMD, is_end=IS_END_YMD, slip_rt_2x=SLIP_RT_2X)
-    short_ret_col = str(trail_sel["short_ret_col"])
-    long_ret_col = str(trail_sel["long_ret_col"])
-    short_trail = tuple(trail_sel["short_trail"])
-    long_trail = tuple(trail_sel["long_trail"])
-    print(
-        f"[Vanguard-IS] Selected SHORT trail={short_trail} (IS 2x Sh={trail_sel['short_is_sharpe_2x']}), "
-        f"LONG trail={long_trail} (IS 2x Sh={trail_sel['long_is_sharpe_2x']})",
-        flush=True,
-    )
+    # Step 1: Strictly IS (2018-2022) selection of cumulative VWAP (or legacy trail) exit parameters under 2x slippage
+    long_mode = "s_long_catrev"
+    use_vwap_grid = "ret_sh_vwap_0" in ev.columns and "ret_lg_vwap_0" in ev.columns
+    if use_vwap_grid:
+        exit_sel = select_is_vwap_configs(
+            ev, VWAP_GRID, is_start=IS_START_YMD, is_end=IS_END_YMD, slip_rt_2x=SLIP_RT_2X, long_mode=long_mode
+        )
+        short_ret_col = str(exit_sel["short_ret_col"])
+        long_ret_col = str(exit_sel["long_ret_col"])
+        short_vwap = (float(exit_sel["short_vwap"][0]), str(exit_sel["short_vwap"][1]))
+        long_vwap = (float(exit_sel["long_vwap"][0]), str(exit_sel["long_vwap"][1]))
+        short_trail = (0.0, 0.0)
+        long_trail = (0.0, 0.0)
+        print(
+            f"[Vanguard-IS] Selected SHORT vwap={short_vwap} (IS 2x Sh={exit_sel['short_is_sharpe_2x']}), "
+            f"LONG ({long_mode}) vwap={long_vwap} (IS 2x Sh={exit_sel['long_is_sharpe_2x']})",
+            flush=True,
+        )
+    else:
+        exit_sel = select_is_trail_configs(ev, TRAIL_GRID, is_start=IS_START_YMD, is_end=IS_END_YMD, slip_rt_2x=SLIP_RT_2X)
+        short_ret_col = str(exit_sel["short_ret_col"])
+        long_ret_col = str(exit_sel["long_ret_col"])
+        short_trail = (float(exit_sel["short_trail"][0]), float(exit_sel["short_trail"][1]))
+        long_trail = (float(exit_sel["long_trail"][0]), float(exit_sel["long_trail"][1]))
+        short_vwap = (0.0, "09:40")
+        long_vwap = (0.0, "09:40")
+        print(
+            f"[Vanguard-IS] Selected SHORT trail={short_trail} (IS 2x Sh={exit_sel['short_is_sharpe_2x']}), "
+            f"LONG trail={long_trail} (IS 2x Sh={exit_sel['long_is_sharpe_2x']})",
+            flush=True,
+        )
 
     x_short_all = _cs_rank_norm(ev, feats_short, "d")
     x_long_all = _cs_rank_norm(ev, feats_long, "d")
@@ -904,6 +1343,7 @@ def run_18fold_training_pipeline(
     mono_short_list = [MONO_SHORT.get(c, 0) for c in feats_short]
     mono_long_list = [MONO_LONG.get(c, 0) for c in feats_long]
     cat_task = "GPU" if device.type == "cuda" else "CPU"
+    long_dom_all = _long_domain_mask(ev, long_mode=long_mode).to_numpy()
 
     oos_chunks: list[pd.DataFrame] = []
     for fi, (tr_e, te_s, te_e) in enumerate(folds):
@@ -933,8 +1373,8 @@ def run_18fold_training_pipeline(
             y_sh - SLIP_RT_1X, device, date_col="d", epochs=16,
         )
 
-        # 2) LONG Dip-Reversal 18-fold ensemble (LGBM + CatBoost + 5-seed CenturionEventGateNet)
-        m_tr_lg = m_tr & (ev["gap_z"].to_numpy() < 0.0) & (ev["dv20"].to_numpy() >= 3e7)
+        # 2) LONG Catalytic Under-Reacted Breakout (`S_Long_CatRev`) 18-fold ensemble
+        m_tr_lg = m_tr & long_dom_all
         if m_tr_lg.sum() < 150:
             m_tr_lg = m_tr
         tr_lg_df = ev.loc[m_tr_lg].reset_index(drop=True)
@@ -980,6 +1420,7 @@ def run_18fold_training_pipeline(
         is_start=IS_START_YMD,
         is_end=IS_END_YMD,
         slip_rt_2x=SLIP_RT_2X,
+        long_mode=long_mode,
     )
     ml_thr_short = float(thr_sel["ml_thr_short"])
     ml_thr_long = float(thr_sel["ml_thr_long"])
@@ -990,10 +1431,13 @@ def run_18fold_training_pipeline(
         wf_preds,
         short_ret_col=short_ret_col,
         long_ret_col=long_ret_col,
-        short_trail=(float(short_trail[0]), float(short_trail[1])),
-        long_trail=(float(long_trail[0]), float(long_trail[1])),
+        short_trail=short_trail,
+        long_trail=long_trail,
+        short_vwap=short_vwap,
+        long_vwap=long_vwap,
         ml_thr_short=ml_thr_short,
         ml_thr_long=ml_thr_long,
+        long_mode=long_mode,
     )
     _atomic_to_parquet(sig_df, out_dir / "vanguard_intraday_signals.parquet")
 
@@ -1001,7 +1445,7 @@ def run_18fold_training_pipeline(
     cal_all = sorted(ev["d"].unique())
     live_tr_end = cal_all[max(0, len(cal_all) - 1 - int(embargo_td))]
     m_live_sh = (ev["d"] <= live_tr_end).to_numpy()
-    m_live_lg = m_live_sh & (ev["gap_z"].to_numpy() < 0.0) & (ev["dv20"].to_numpy() >= 3e7)
+    m_live_lg = m_live_sh & long_dom_all
     if m_live_lg.sum() < 150:
         m_live_lg = m_live_sh
 
@@ -1084,13 +1528,14 @@ def run_18fold_training_pipeline(
 
     backend_used = backend_label or ("colab-cuda" if device.type == "cuda" else str(device))
     live_meta = {
-        "schema_version": "us_vanguard.live_meta.v1",
+        "schema_version": "us_vanguard.live_meta.v2",
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "backend": backend_used,
         "device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else str(device),
         "embargo_td": int(embargo_td),
         "live_train_end": live_tr_end,
         "latest_panel_date": cal_all[-1],
+        "long_mode": long_mode,
         "feats_short": feats_short,
         "feats_long": feats_long,
         "mkt_cols": mkt_cols,
@@ -1100,21 +1545,26 @@ def run_18fold_training_pipeline(
         "short_trail_giveback": float(short_trail[1]),
         "long_trail_arm_pct": float(long_trail[0]),
         "long_trail_giveback": float(long_trail[1]),
+        "short_vwap_arm_pct": float(short_vwap[0]),
+        "short_vwap_min_time": str(short_vwap[1]),
+        "long_vwap_arm_pct": float(long_vwap[0]),
+        "long_vwap_min_time": str(long_vwap[1]),
     }
     _atomic_write_text(models_dir / "vanguard_live_meta.json", json.dumps(live_meta, indent=2))
 
     model_meta = {
-        "schema_version": "us_vanguard.model_meta.v1",
+        "schema_version": "us_vanguard.model_meta.v2",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "backend": backend_used,
         "device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else str(device),
+        "long_mode": long_mode,
         "folds": len(folds),
         "embargo_td": int(embargo_td),
         "wf_rows": int(len(wf_preds)),
         "signal_rows": int(len(sig_df)),
         "short_signal_rows": int((sig_df["side"] == "SHORT").sum()),
         "long_signal_rows": int((sig_df["side"] == "LONG").sum()),
-        "is_selection": trail_sel,
+        "is_selection": exit_sel,
         "is_threshold_selection": thr_sel,
         "metrics_summary": metrics_summary,
         "elapsed_sec": round(time.time() - t0, 2),
@@ -1147,6 +1597,8 @@ try:
     out_cache.mkdir(parents=True, exist_ok=True)
     out_models.mkdir(parents=True, exist_ok=True)
 
+    gpu_nm = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    be_lbl = "colab-a100-gpu" if "A100" in gpu_nm.upper() else ("colab-l4-gpu" if "L4" in gpu_nm.upper() else "colab-cuda")
     cmd = [
         sys.executable, "-u", str(work / "04_build_and_train_vanguard.py"),
         "--mode", "train-only",
@@ -1154,7 +1606,7 @@ try:
         "--out-dir", str(out_cache),
         "--models-dir", str(out_models),
         "--embargo-td", str(__EMBARGO_TD__),
-        "--backend-label", "colab-l4-gpu",
+        "--backend-label", be_lbl,
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     assert proc.stdout is not None
@@ -1256,8 +1708,9 @@ def run_colab_18fold_and_install(
                 _secrets=list(auto._secrets),
             )
             auto.handle = rt_handle
-            auto._install_signal_guards()
-            print(f"[Vanguard-Colab] Attached to active Colab GPU runtime ({rt_name} / {accel})", flush=True)
+            if release_runtime:
+                auto._install_signal_guards()
+            print(f"[Vanguard-Colab] Attached to active Colab GPU runtime ({rt_name} / {accel}, keep={not release_runtime})", flush=True)
         else:
             rt_handle = auto.acquire()
             if release_runtime:
@@ -1312,6 +1765,25 @@ def run_colab_18fold_and_install(
             missing_cols = set(REQUIRED_SIGNAL_COLS) - set(sig_check.columns)
             if missing_cols:
                 raise RuntimeError(f"vanguard_intraday_signals.parquet missing required cols: {missing_cols}")
+
+            # Verify WF predictions & .pt gate weights contain zero NaNs before atomic install
+            wf_check = pd.read_parquet(
+                extracted / "cache" / "vanguard_preds_wf.parquet",
+                columns=[
+                    "pred_cat_short", "pred_lgb_short", "pred_gate_short",
+                    "pred_cat_long", "pred_lgb_long", "pred_gate_long",
+                ],
+            )
+            for pcol in wf_check.columns:
+                vals = pd.to_numeric(wf_check[pcol], errors="coerce").to_numpy()
+                if not np.isfinite(vals).any() or np.isnan(vals).any():
+                    raise RuntimeError(f"vanguard_preds_wf.parquet column {pcol!r} contains NaN/non-finite values")
+            for pt_name in ("vanguard_short_gate_5s.pt", "vanguard_long_gate_5s.pt"):
+                pt_obj = torch.load(extracted / "models" / pt_name, map_location="cpu", weights_only=False)
+                for s_idx, st in enumerate(pt_obj.get("states") or []):
+                    for pname, tensor in st.items():
+                        if not torch.isfinite(tensor).all():
+                            raise RuntimeError(f"Non-finite parameter {pname!r} in {pt_name} state[{s_idx}]")
 
             out_dir.mkdir(parents=True, exist_ok=True)
             models_dir.mkdir(parents=True, exist_ok=True)
@@ -1383,15 +1855,25 @@ def run_offline_vanguard_pit_audit(
     s1_ssr_violations = int(((sig["leg_tag"] == "S1_BadNews") & (sig["gap"] <= -0.10)).sum())
 
     trunc_max_diff = 0.0
+    trunc_short_diff = 0.0
+    trunc_long_diff = 0.0
     eff_wf = wf_preds_path if wf_preds_path is not None else (signals_path.parent / "vanguard_preds_wf.parquet")
     if eff_wf.is_file():
         wf = pd.read_parquet(eff_wf)
         cutoff = "20240628"
-        z_full = compute_causal_expanding_ml_z(wf, ("pred_cat_short", "pred_lgb_short", "pred_gate_short"))
         m_cut = wf["d"].astype(str) <= cutoff
-        z_trunc = compute_causal_expanding_ml_z(wf.loc[m_cut].copy(), ("pred_cat_short", "pred_lgb_short", "pred_gate_short"))
         if m_cut.any():
-            trunc_max_diff = float(np.max(np.abs(z_full.loc[m_cut].to_numpy() - z_trunc.to_numpy())))
+            z_full_s = compute_causal_expanding_ml_z(wf, ("pred_cat_short", "pred_lgb_short", "pred_gate_short"))
+            z_trunc_s = compute_causal_expanding_ml_z(wf.loc[m_cut].copy(), ("pred_cat_short", "pred_lgb_short", "pred_gate_short"))
+            trunc_short_diff = float(np.max(np.abs(z_full_s.loc[m_cut].to_numpy() - z_trunc_s.to_numpy())))
+            if {"pred_cat_long", "pred_lgb_long", "pred_gate_long"}.issubset(wf.columns):
+                dom_full = _long_domain_mask(wf, long_mode="s_long_catrev")
+                wf_cut = wf.loc[m_cut].copy()
+                dom_cut = _long_domain_mask(wf_cut, long_mode="s_long_catrev")
+                z_full_l = compute_causal_expanding_ml_z(wf, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"), domain_mask=dom_full)
+                z_trunc_l = compute_causal_expanding_ml_z(wf_cut, ("pred_cat_long", "pred_lgb_long", "pred_gate_long"), domain_mask=dom_cut)
+                trunc_long_diff = float(np.max(np.abs(z_full_l.loc[m_cut].to_numpy() - z_trunc_l.to_numpy())))
+            trunc_max_diff = max(trunc_short_diff, trunc_long_diff)
 
     return {
         "passed": bool(
@@ -1404,6 +1886,8 @@ def run_offline_vanguard_pit_audit(
         "same_day_match_rate": round(same_mom5, 6),
         "same_day_pos20_match_rate": round(same_pos20, 6),
         "truncation_max_diff": round(trunc_max_diff, 8),
+        "truncation_short_max_diff": round(trunc_short_diff, 8),
+        "truncation_long_max_diff": round(trunc_long_diff, 8),
         "sample_rows": int(len(sample)),
         "signal_rows": int(len(sig)),
         "short_rows": int((sig["side"] == "SHORT").sum()),
@@ -1455,10 +1939,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FileNotFoundError(f"Missing intraday_event_panel.parquet at {ev_path}")
 
     t0 = time.time()
-    print(f"[Vanguard-Build] Loading {ev_path} and scanning 5m bars in {args.ib_5m_dir}...", flush=True)
+    print(f"[Vanguard-Build] Loading {ev_path} and scanning 5m bars (09:35..15:55 VWAP) in {args.ib_5m_dir}...", flush=True)
     ev_raw = pd.read_parquet(ev_path)
-    enriched = enrich_event_panel_with_5m_trail_grid(ev_raw, Path(args.ib_5m_dir).expanduser())
-    print(f"[Vanguard-Build] Built enriched <=09:35 panel {enriched.shape} in {time.time() - t0:.1f}s", flush=True)
+    enriched = enrich_event_panel_with_5m_vwap_grid(ev_raw, Path(args.ib_5m_dir).expanduser())
+    print(f"[Vanguard-Build] Built enriched <=09:35 VWAP panel {enriched.shape} in {time.time() - t0:.1f}s", flush=True)
 
     if args.mode == "build-only":
         dst = Path(args.enriched_panel).expanduser() if args.enriched_panel else (out_dir / "vanguard_enriched_0935.parquet")
