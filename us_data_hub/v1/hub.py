@@ -1,12 +1,13 @@
 """Unified US Data Hub (`us_data_hub/v1`) — Silver/Gold Store, Compatibility Views & Private Google Drive Mirror.
 
 Consolidates canonical US training & inference artifacts from:
-- `~/.qlib/us_apex_cache/`     -> `silver/{bars_wide,intraday,news,regime}/` & `gold/us_apex/`
+- `~/.qlib/us_apex_cache/`      -> `silver/{bars_wide,intraday,news,regime}/` & `gold/us_apex/`
 - `~/.qlib/us_centurion_cache/` -> `gold/us_centurion/`
+- `~/.qlib/us_supercore_cache/` -> `gold/us_supercore/`
 
 Zero-disruption compatibility:
 - NEVER deletes or mutates legacy `~/.qlib/us_apex_cache/` or `~/.qlib/us_centurion_cache/`.
-- Maintains `views/{us_apex_cache,us_centurion_cache}/` compatibility symlinks inside `us_hub_v1`.
+- Maintains `views/{us_apex_cache,us_centurion_cache,us_supercore_cache}/` compatibility symlinks inside `us_hub_v1`.
 - Maintains `manifest.json` (SHA-256, `latest_trade_date`, `n_symbols`, `total_mb`) and
   `gdrive_sync_state.json` (private Google Drive folder `qlib_us_hub_v1`, zero public sharing).
 """
@@ -39,6 +40,7 @@ DEFAULT_US_HUB_ROOT = Path(
 DEFAULT_US_GDRIVE_FOLDER = "qlib_us_hub_v1"
 LEGACY_APEX_CACHE = Path("~/.qlib/us_apex_cache").expanduser()
 LEGACY_CENTURION_CACHE = Path("~/.qlib/us_centurion_cache").expanduser()
+LEGACY_SUPERCORE_CACHE = Path("~/.qlib/us_supercore_cache").expanduser()
 
 # Canonical mapping: (source_domain, filename) -> relative path inside us_hub_v1
 APEX_FILE_MAP: dict[str, str] = {
@@ -84,6 +86,15 @@ CENTURION_FILE_MAP: dict[str, str] = {
     "live_centurion_morning_signals.json": "gold/us_centurion/live_centurion_morning_signals.json",
     "live_vanguard_morning_signals.json": "gold/us_centurion/live_vanguard_morning_signals.json",
     "live_vanguard_short_morning_signals.json": "gold/us_centurion/live_vanguard_short_morning_signals.json",
+}
+
+SUPERCORE_FILE_MAP: dict[str, str] = {
+    "supercore_overnight_signals.parquet": "gold/us_supercore/supercore_overnight_signals.parquet",
+    "supercore_macro_gate_d1.parquet": "gold/us_supercore/supercore_macro_gate_d1.parquet",
+    "supercore_intraday_be_signals.parquet": "gold/us_supercore/supercore_intraday_be_signals.parquet",
+    "supercore_v25_short_signals.parquet": "gold/us_supercore/supercore_v25_short_signals.parquet",
+    "supercore_model_meta.json": "gold/us_supercore/supercore_model_meta.json",
+    "supercore_refresh_status.json": "gold/us_supercore/supercore_refresh_status.json",
 }
 
 SCAN_LAYERS: tuple[str, ...] = ("silver", "gold")
@@ -176,11 +187,18 @@ def _copy_if_changed(src: Path, dst: Path) -> bool:
 
 
 def _refresh_compat_views(hub_root: Path) -> None:
-    """Create/update ``views/{us_apex_cache,us_centurion_cache}/`` symlinks to canonical hub files."""
+    """Create/update ``views/{us_apex_cache,us_centurion_cache,us_supercore_cache}/`` symlinks to canonical hub files."""
     for view_name, mapping in (
         ("us_apex_cache", APEX_FILE_MAP),
         ("us_centurion_cache", CENTURION_FILE_MAP),
+        ("us_supercore_cache", SUPERCORE_FILE_MAP),
     ):
+        if view_name == "us_supercore_cache":
+            # Only create us_supercore_cache view dir when at least one supercore gold or view file exists
+            has_any = any((hub_root / rel_target).is_file() for rel_target in mapping.values())
+            vdir_chk = hub_root / "views" / view_name
+            if not has_any and not vdir_chk.is_dir():
+                continue
         vdir = hub_root / "views" / view_name
         vdir.mkdir(parents=True, exist_ok=True)
         for fname, rel_target in mapping.items():
@@ -262,6 +280,7 @@ def build_us_manifest(
                 "silver/bars_wide/wide_close.parquet",
                 "gold/us_apex/us_apex_panel.parquet",
                 "gold/us_centurion/centurion_ultra_daily.parquet",
+                "gold/us_supercore/supercore_overnight_signals.parquet",
             ):
                 latest_dates.append(max_date)
 
@@ -310,14 +329,21 @@ def build_us_hub(
     *,
     apex_cache: Path | str = LEGACY_APEX_CACHE,
     centurion_cache: Path | str = LEGACY_CENTURION_CACHE,
+    supercore_cache: Path | str | None = None,
     use_lock: bool = True,
 ) -> dict[str, Any]:
-    """Consolidate US Apex & US Centurion datasets into ``hub_root`` (zero legacy disruption)."""
+    """Consolidate US Apex, US Centurion & US SuperCore datasets into ``hub_root`` (zero legacy disruption)."""
     t0 = time.monotonic()
     root = Path(hub_root).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     apex_dir = Path(apex_cache).expanduser()
     cent_dir = Path(centurion_cache).expanduser()
+    if supercore_cache is not None:
+        sc_dir: Path | None = Path(supercore_cache).expanduser()
+    elif apex_dir == LEGACY_APEX_CACHE and cent_dir == LEGACY_CENTURION_CACHE:
+        sc_dir = LEGACY_SUPERCORE_CACHE
+    else:
+        sc_dir = None
 
     def _work() -> dict[str, Any]:
         copied: list[str] = []
@@ -329,6 +355,7 @@ def build_us_hub(
         for view_name, mapping in (
             ("us_apex_cache", APEX_FILE_MAP),
             ("us_centurion_cache", CENTURION_FILE_MAP),
+            ("us_supercore_cache", SUPERCORE_FILE_MAP),
         ):
             vdir = root / "views" / view_name
             if not vdir.is_dir():
@@ -339,14 +366,18 @@ def build_us_hub(
                     if _copy_if_changed(vfp, root / rel_dst):
                         copied.append(rel_dst)
 
-        for src_dir, mapping in (
-            (apex_dir, APEX_FILE_MAP),
-            (cent_dir, CENTURION_FILE_MAP),
-        ):
+        src_mappings: list[tuple[Path, dict[str, str], bool]] = [
+            (apex_dir, APEX_FILE_MAP, True),
+            (cent_dir, CENTURION_FILE_MAP, True),
+        ]
+        if sc_dir is not None and sc_dir.is_dir():
+            src_mappings.append((sc_dir, SUPERCORE_FILE_MAP, False))
+
+        for src_dir, mapping, track_missing in src_mappings:
             for fname, rel_dst in mapping.items():
                 src_fp = src_dir / fname
                 if not src_fp.is_file():
-                    if not (root / rel_dst).is_file():
+                    if track_missing and not (root / rel_dst).is_file():
                         missing_src.append(rel_dst)
                     continue
                 if _copy_if_changed(src_fp, root / rel_dst):
@@ -673,16 +704,18 @@ def sync_daily_us_hub(
     *,
     apex_cache: Path | str = LEGACY_APEX_CACHE,
     centurion_cache: Path | str = LEGACY_CENTURION_CACHE,
+    supercore_cache: Path | str | None = None,
     push_cloud: bool = False,
     dry_run: bool = False,
     client: GDriveClient | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Incrementally sync latest US Apex & Centurion artifacts into ``us_hub_v1`` and optionally push to Drive."""
+    """Incrementally sync latest US Apex, Centurion & SuperCore artifacts into ``us_hub_v1`` and optionally push to Drive."""
     build_res = build_us_hub(
         hub_root,
         apex_cache=apex_cache,
         centurion_cache=centurion_cache,
+        supercore_cache=supercore_cache,
         use_lock=True,
     )
     verify_res = verify_us_manifest(hub_root)
@@ -695,6 +728,11 @@ def sync_daily_us_hub(
             root_resolved / "views" / "us_centurion_cache" / "centurion_ultra_daily.parquet"
         ).is_file(),
     }
+    sc_ready = (
+        root_resolved / "views" / "us_supercore_cache" / "supercore_overnight_signals.parquet"
+    ).is_file()
+    if supercore_cache is not None or sc_ready:
+        views_ready["us_supercore_cache"] = sc_ready
     local_ok = bool(build_res.get("ok") and verify_res.get("ok"))
     cloud_res: dict[str, Any] | None = None
     if push_cloud and local_ok:
