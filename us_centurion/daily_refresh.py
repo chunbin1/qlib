@@ -338,14 +338,23 @@ def run_morning_0935(
     *,
     live_strict: bool = False,
     include_vanguard_long: bool = False,
+    use_vanguard_short: bool = False,
 ) -> dict[str, Any]:
     """早盘 09:35 ET 秒级因果推理：严格仅用 < D 历史分布做因果扩展 Z-score；live_strict=True 时严禁回退历史面板。
 
-    当 `include_vanguard_long=True` 时，加载 `vanguard_*` 双态实盘权重同时输出 `SHORT` 与 `L_DipHammer LONG` 候选；
-    若某行 `news_ok` 为 `False`，严格屏蔽依赖“无新闻/无利空”的 `S2` 与 `L_DipHammer` 防止新闻接口故障时误判接飞刀。
+    - 当 `include_vanguard_long=True` 时，加载 `vanguard_*` 双态实盘权重同时输出 `SHORT` 与 `S_Long_CatRev`（兼容旧 `L_DipHammer`）候选；
+    - 当 `use_vanguard_short=True`（且 `include_vanguard_long=False`）时，加载 `vanguard_live_meta.json` + `vanguard_preds_wf.parquet` + `vanguard_short_*` 仅推理输出 `V2_ShortOnly` `SHORT` 候选；
+    - 若某行 `news_ok` 为 `False`，严格屏蔽依赖新闻状态的 `S2` 与 `S_Long_CatRev` / `L_DipHammer` 候选。
     """
     t0 = time.time()
-    if include_vanguard_long:
+    eff_v2_short = bool(use_vanguard_short and not include_vanguard_long)
+    use_vanguard_models = bool(include_vanguard_long or eff_v2_short)
+    mode_fn = (
+        "live_vanguard_morning_signals.json"
+        if include_vanguard_long
+        else ("live_vanguard_short_morning_signals.json" if eff_v2_short else "live_centurion_morning_signals.json")
+    )
+    if use_vanguard_models:
         v_meta_p = MODELS_DIR / "vanguard_live_meta.json"
         if not v_meta_p.is_file():
             raise FileNotFoundError(
@@ -353,7 +362,7 @@ def run_morning_0935(
             )
         v_meta = json.loads(v_meta_p.read_text(encoding="utf-8"))
         feats_short: list[str] = list(v_meta["feats_short"])
-        feats_long: list[str] = list(v_meta["feats_long"])
+        feats_long: list[str] = list(v_meta["feats_long"]) if include_vanguard_long else []
         mkt_cols = list(v_meta["mkt_cols"])
         feats_0940 = feats_short
     else:
@@ -367,8 +376,8 @@ def run_morning_0935(
         mkt_cols = list(meta["mkt_cols"])
 
     ev_p = CACHE_DIR / "intraday_event_panel.parquet"
-    pi_p = CACHE_DIR / ("vanguard_preds_wf.parquet" if include_vanguard_long else "preds_intraday_wf.parquet")
-    if include_vanguard_long and not pi_p.is_file():
+    pi_p = CACHE_DIR / ("vanguard_preds_wf.parquet" if use_vanguard_models else "preds_intraday_wf.parquet")
+    if use_vanguard_models and not pi_p.is_file():
         # 兼容尚未执行过新版 us_hub_v1 sync 的历史环境：仅当当前 CACHE_DIR 位于默认 us_hub_v1 内时回退读旧缓存
         try:
             in_default_hub = CACHE_DIR.resolve().is_relative_to(DEFAULT_US_HUB_V1_DIR.resolve())
@@ -395,11 +404,16 @@ def run_morning_0935(
                 "d": target_d,
                 "source": "live_bars_json",
                 "include_vanguard_long": bool(include_vanguard_long),
+                "use_vanguard_short": eff_v2_short,
+                "model_source": (
+                    "vanguard_v2_dual"
+                    if include_vanguard_long
+                    else ("vanguard_v2_short" if eff_v2_short else "centurion_legacy_short")
+                ),
                 "candidates": [],
                 "elapsed_sec": round(time.time() - t0, 2),
                 "generated_at": datetime.now().isoformat(timespec="seconds"),
             }
-            mode_fn = "live_vanguard_morning_signals.json" if include_vanguard_long else "live_centurion_morning_signals.json"
             payload_s = json.dumps(out, indent=2, ensure_ascii=False)
             _atomic_write_text(CACHE_DIR / mode_fn, payload_s)
             _atomic_write_text(CACHE_DIR / "live_morning_signals.json", payload_s)
@@ -434,6 +448,9 @@ def run_morning_0935(
     pos20_s = day_df["pos_20d"].fillna(0.5) if "pos_20d" in day_df.columns else pd.Series(0.5, index=day_df.index)
     day_df["hammer_strength"] = (day_df["b1_z"].fillna(0.0) * cloc5_s).astype(np.float32)
     day_df["dip_oversold"] = ((-day_df["gap_z"]).clip(0.0, 10.0) * (1.0 - pos20_s.clip(0.0, 1.0))).astype(np.float32)
+    pre_qm_s = day_df["pre_qm"].fillna(0.0) if "pre_qm" in day_df.columns else pd.Series(0.0, index=day_df.index)
+    day_df["cat_underreact"] = (pre_qm_s * (1.0 - pos20_s.clip(0.0, 1.0))).astype(np.float32)
+    day_df["base_headroom"] = (1.5 - day_df["gap_z"]).clip(0.0, 5.0).astype(np.float32)
 
     if "is_event_0940" in day_df.columns:
         day_df = day_df[day_df["is_event_0940"].astype(bool)].copy()
@@ -466,16 +483,27 @@ def run_morning_0935(
             pred_l = m_lgb.predict(x_mat).astype(np.float32)
             pred_c = np.asarray(m_cat.predict(x_mat), dtype=np.float32)
             ckpt = torch.load(gate_path, map_location="cpu", weights_only=False)
+            states = list(ckpt.get("states") or [])
+            if not states:
+                raise RuntimeError(f"Gate checkpoint {gate_path.name} has empty states")
+            for s_idx, state in enumerate(states):
+                for pname, tensor in state.items():
+                    if not torch.isfinite(tensor).all():
+                        raise RuntimeError(
+                            f"Non-finite weight {pname!r} in {gate_path.name} state[{s_idx}]; refusing silent degradation"
+                        )
             xt = torch.from_numpy(x_mat).float().unsqueeze(0)
             mt = torch.from_numpy(mkt_940[0:1]).float()
             pad = torch.zeros((1, len(day_df)), dtype=torch.bool)
             pred_g = np.zeros(len(day_df), dtype=np.float32)
             with torch.no_grad():
-                for state in ckpt["states"]:
+                for state in states:
                     net = train_mod.CenturionEventGateNet(int(ckpt["d_feat"]), int(ckpt["d_mkt"]), d_model=32, nhead=4, dropout=0.25)
                     net.load_state_dict(state)
                     net.eval()
-                    pred_g += net(xt, mt, pad).squeeze(0).cpu().numpy().astype(np.float32) / max(len(ckpt["states"]), 1)
+                    pred_g += net(xt, mt, pad).squeeze(0).cpu().numpy().astype(np.float32) / max(len(states), 1)
+            if not np.isfinite(pred_g).all():
+                raise RuntimeError(f"Non-finite gate predictions produced by {gate_path.name}")
             return pred_c, pred_l, pred_g
 
         def _causal_z_from_hist(hist_df: pd.DataFrame, raw_vals: np.ndarray, col: str) -> np.ndarray:
@@ -487,7 +515,7 @@ def run_morning_0935(
                 d_sd = 1.0
             return ((raw_vals - d_mu) / (d_sd + 1e-6)).astype(np.float32)
 
-        if not include_vanguard_long:
+        if not use_vanguard_models:
             p_cat, p_lgb, p_gate = _predict_ensemble(
                 feats_0940,
                 MODELS_DIR / "lgb_0940.txt",
@@ -545,6 +573,8 @@ def run_morning_0935(
                     "stop_price": round(px * (1.0 + stop_pct / 100.0), 2),
                 })
         else:
+            import pyarrow.parquet as pq
+
             vmod = _load_module("vanguard_04", US_CENTURION_DIR / "04_build_and_train_vanguard.py")
             p_cat_s, p_lgb_s, p_gate_s = _predict_ensemble(
                 feats_0940,
@@ -552,36 +582,61 @@ def run_morning_0935(
                 MODELS_DIR / "vanguard_short_cat.cbm",
                 MODELS_DIR / "vanguard_short_gate_5s.pt",
             )
-            p_cat_l, p_lgb_l, p_gate_l = _predict_ensemble(
-                feats_long,
-                MODELS_DIR / "vanguard_long_lgb.txt",
-                MODELS_DIR / "vanguard_long_cat.cbm",
-                MODELS_DIR / "vanguard_long_gate_5s.pt",
-            )
-            vh = pd.read_parquet(pi_p)
+            avail_vh_cols = set(pq.read_schema(pi_p).names)
+            want_vh_cols = [
+                c
+                for c in (
+                    "d",
+                    "is_event_0940",
+                    "pre_cnt",
+                    "pre_qm",
+                    "dv20",
+                    "gap_z",
+                    "pred_cat_short",
+                    "pred_lgb_short",
+                    "pred_gate_short",
+                    "pred_cat_long",
+                    "pred_lgb_long",
+                    "pred_gate_long",
+                )
+                if c in avail_vh_cols
+            ]
+            vh = pd.read_parquet(pi_p, columns=want_vh_cols or None)
             vh = vh[vh["d"].astype(str) < target_d]
             if "is_event_0940" in vh.columns:
                 vh = vh[vh["is_event_0940"].fillna(True).astype(bool)]
-            vh_dip = vh[(vh["gap_z"] < 0.0) & (vh["dv20"] >= 3e7)] if ("gap_z" in vh.columns and "dv20" in vh.columns) else vh
-            if vh_dip.empty:
-                vh_dip = vh
 
-            ml_z_short = (
-                0.45 * _causal_z_from_hist(vh, p_cat_s, "pred_cat_short")
-                + 0.30 * _causal_z_from_hist(vh, p_lgb_s, "pred_lgb_short")
-                + 0.25 * _causal_z_from_hist(vh, p_gate_s, "pred_gate_short")
-            ).astype(np.float32)
-            ml_z_long = (
-                0.45 * _causal_z_from_hist(vh_dip, p_cat_l, "pred_cat_long")
-                + 0.30 * _causal_z_from_hist(vh_dip, p_lgb_l, "pred_lgb_long")
-                + 0.25 * _causal_z_from_hist(vh_dip, p_gate_l, "pred_gate_long")
-            ).astype(np.float32)
-
+            ml_z_short = vmod.compute_causal_z_for_day(
+                vh,
+                {"pred_cat_short": p_cat_s, "pred_lgb_short": p_lgb_s, "pred_gate_short": p_gate_s},
+                ("pred_cat_short", "pred_lgb_short", "pred_gate_short"),
+                min_days=10,
+            )
             day_df["ml_z_short"] = ml_z_short
-            day_df["ml_z_long"] = ml_z_long
+
+            long_mode = str(v_meta.get("long_mode") or "l_dip_hammer")
+            if include_vanguard_long:
+                p_cat_l, p_lgb_l, p_gate_l = _predict_ensemble(
+                    feats_long,
+                    MODELS_DIR / "vanguard_long_lgb.txt",
+                    MODELS_DIR / "vanguard_long_cat.cbm",
+                    MODELS_DIR / "vanguard_long_gate_5s.pt",
+                )
+                lg_dom = vmod._long_domain_mask(vh, long_mode=long_mode) if not vh.empty else pd.Series(dtype=bool)
+                ml_z_long = vmod.compute_causal_z_for_day(
+                    vh,
+                    {"pred_cat_long": p_cat_l, "pred_lgb_long": p_lgb_l, "pred_gate_long": p_gate_l},
+                    ("pred_cat_long", "pred_lgb_long", "pred_gate_long"),
+                    domain_mask=lg_dom,
+                    min_days=10,
+                )
+                day_df["ml_z_long"] = ml_z_long
+            else:
+                day_df["ml_z_long"] = np.full(len(day_df), -99.0, dtype=np.float32)
+
             masks = vmod.compute_vanguard_trigger_masks(day_df)
             ml_thr_sh = float(v_meta.get("ml_thr_short", -0.20))
-            ml_thr_lg = float(v_meta.get("ml_thr_long", -0.20))
+            ml_thr_lg = float(v_meta.get("ml_thr_long", 0.15))
 
             raw_items: list[dict[str, Any]] = []
             m_sh = masks["c_short"] & (day_df["ml_z_short"] >= ml_thr_sh)
@@ -617,39 +672,59 @@ def run_morning_0935(
                     "stop_price": round(px * (1.0 + stop_pct / 100.0), 2),
                     "trail_arm_pct": float(v_meta.get("short_trail_arm_pct", 0.0)),
                     "trail_giveback": float(v_meta.get("short_trail_giveback", 0.0)),
+                    "vwap_arm_pct": float(v_meta.get("short_vwap_arm_pct", 0.0)),
+                    "vwap_min_time": str(v_meta.get("short_vwap_min_time", "09:40")),
                 })
 
-            m_lg = masks["c_l_dip"] & (day_df["ml_z_long"] >= ml_thr_lg)
-            for idx, r in day_df.loc[m_lg].iterrows():
-                px = float(r.get("open_0940") or r.get("open_1d") or 0.0)
-                if px <= 0 and "open_1d" in r:
-                    px = float(r["open_1d"]) * (1.0 + float(r.get("b1_ret") or 0.0))
-                stop_pct = round(max(2.5, 200.0 * float(r["vol20"])), 2)
-                mz = float(r["ml_z_long"])
-                pos20_v = float(r.get("pos_20d", 0.25))
-                b1_v = max(0.0, min(0.10, float(r.get("b1_ret", 0.0))))
-                pr = float(
-                    abs(r["gap_z"])
-                    * (1.5 + min(0.25, max(0.0, 0.25 - pos20_v)) * 4.0)
-                    * (1.0 + 40.0 * b1_v)
-                    * (1.0 + 0.4 * min(3.0, max(-1.0, mz)))
-                )
-                raw_items.append({
-                    "symbol": str(r["sym"]),
-                    "side": "LONG",
-                    "trigger": "L_DipHammer_超跌锤子反转",
-                    "leg_tag": "L_DipHammer",
-                    "news_ok": bool(masks["news_ok"].loc[idx]),
-                    "gap_pct": round(float(r["gap"]) * 100.0, 2),
-                    "gap_z": round(float(r["gap_z"]), 2),
-                    "ml_z": round(mz, 3),
-                    "prio": round(pr, 3),
-                    "entry_px": round(px, 4),
-                    "stop_pct": stop_pct,
-                    "stop_price": round(px * (1.0 - stop_pct / 100.0), 2),
-                    "trail_arm_pct": float(v_meta.get("long_trail_arm_pct", 0.0)),
-                    "trail_giveback": float(v_meta.get("long_trail_giveback", 0.0)),
-                })
+            if include_vanguard_long:
+                is_catrev = long_mode == "s_long_catrev"
+                m_lg = masks["c_s_long" if is_catrev else "c_l_dip"] & (day_df["ml_z_long"] >= ml_thr_lg)
+                for idx, r in day_df.loc[m_lg].iterrows():
+                    px = float(r.get("open_0940") or r.get("open_1d") or 0.0)
+                    if px <= 0 and "open_1d" in r:
+                        px = float(r["open_1d"]) * (1.0 + float(r.get("b1_ret") or 0.0))
+                    stop_pct = round(max(2.5, 200.0 * float(r["vol20"])), 2)
+                    mz = float(r["ml_z_long"])
+                    b1_v = max(0.0, min(0.10, float(r.get("b1_ret", 0.0))))
+                    if is_catrev:
+                        pos20_v = float(r.get("pos_20d", 0.30))
+                        qm_v = min(1.0, max(0.0, float(r.get("pre_qm", 0.30))))
+                        pr = float(
+                            (1.5 + 2.0 * qm_v)
+                            * (1.0 + 3.0 * min(0.30, max(0.0, 0.30 - pos20_v)))
+                            * (1.0 + 25.0 * min(0.08, b1_v))
+                            * (1.0 + 0.4 * min(3.0, max(-1.0, mz)))
+                        )
+                        trig_txt = "S_Long_CatRev_催化低位突破"
+                        l_tag = "S_Long_CatRev"
+                    else:
+                        pos20_v = float(r.get("pos_20d", 0.25))
+                        pr = float(
+                            abs(r["gap_z"])
+                            * (1.5 + min(0.25, max(0.0, 0.25 - pos20_v)) * 4.0)
+                            * (1.0 + 40.0 * b1_v)
+                            * (1.0 + 0.4 * min(3.0, max(-1.0, mz)))
+                        )
+                        trig_txt = "L_DipHammer_超跌锤子反转"
+                        l_tag = "L_DipHammer"
+                    raw_items.append({
+                        "symbol": str(r["sym"]),
+                        "side": "LONG",
+                        "trigger": trig_txt,
+                        "leg_tag": l_tag,
+                        "news_ok": bool(masks["news_ok"].loc[idx]),
+                        "gap_pct": round(float(r["gap"]) * 100.0, 2),
+                        "gap_z": round(float(r["gap_z"]), 2),
+                        "ml_z": round(mz, 3),
+                        "prio": round(pr, 3),
+                        "entry_px": round(px, 4),
+                        "stop_pct": stop_pct,
+                        "stop_price": round(px * (1.0 - stop_pct / 100.0), 2),
+                        "trail_arm_pct": float(v_meta.get("long_trail_arm_pct", 0.0)),
+                        "trail_giveback": float(v_meta.get("long_trail_giveback", 0.0)),
+                        "vwap_arm_pct": float(v_meta.get("long_vwap_arm_pct", 0.0)),
+                        "vwap_min_time": str(v_meta.get("long_vwap_min_time", "09:40")),
+                    })
 
             raw_items.sort(key=lambda item: (-float(item["prio"]), str(item["symbol"])))
             seen_syms: set[str] = set()
@@ -664,11 +739,16 @@ def run_morning_0935(
         "d": target_d,
         "source": "live_bars_json" if bars_json else "intraday_event_panel",
         "include_vanguard_long": bool(include_vanguard_long),
+        "use_vanguard_short": eff_v2_short,
+        "model_source": (
+            "vanguard_v2_dual"
+            if include_vanguard_long
+            else ("vanguard_v2_short" if eff_v2_short else "centurion_legacy_short")
+        ),
         "candidates": candidates,
         "elapsed_sec": round(time.time() - t0, 2),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }
-    mode_fn = "live_vanguard_morning_signals.json" if include_vanguard_long else "live_centurion_morning_signals.json"
     payload_s = json.dumps(out, indent=2, ensure_ascii=False)
     _atomic_write_text(CACHE_DIR / mode_fn, payload_s)
     _atomic_write_text(CACHE_DIR / "live_morning_signals.json", payload_s)
@@ -681,7 +761,8 @@ def main() -> None:
     parser.add_argument("--as-of", default=None, help="信号日 YYYY-MM-DD 或 YYYYMMDD")
     parser.add_argument("--bars-json", default=None, help="morning_0935 实时传入的 09:35 首根 5m K 线特征 JSON 路径")
     parser.add_argument("--live-strict", action="store_true", help="实盘/模拟盘严格模式：要求实时 bars_json 且拒绝历史回退")
-    parser.add_argument("--include-vanguard-long", action="store_true", help="启用 Vanguard 双态模式（同时输出 SHORT 与 L_DipHammer LONG 候选）")
+    parser.add_argument("--include-vanguard-long", action="store_true", help="启用 Vanguard 双态模式（同时输出 SHORT 与 S_Long_CatRev/L_DipHammer LONG 候选）")
+    parser.add_argument("--use-vanguard-short", action="store_true", help="启用 Vanguard V2 纯做空模式（使用 vanguard_short_* 与 vanguard_preds_wf 仅输出 SHORT 候选）")
     parser.add_argument("--skip-apex-refresh", action="store_true", help="跳过前置 us_apex_cache 刷新")
     args = parser.parse_args()
 
@@ -702,6 +783,7 @@ def main() -> None:
                 bars_json=args.bars_json,
                 live_strict=bool(args.live_strict),
                 include_vanguard_long=bool(args.include_vanguard_long),
+                use_vanguard_short=bool(args.use_vanguard_short),
             )
     if post_close_ok and os.environ.get("QLIB_SKIP_SIGNAL_HEALTH") != "1":
         try:

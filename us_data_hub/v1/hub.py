@@ -61,6 +61,10 @@ APEX_FILE_MAP: dict[str, str] = {
     "pred_trees_h10.parquet": "gold/us_apex/pred_trees_h10.parquet",
     "pred_trees_h20.parquet": "gold/us_apex/pred_trees_h20.parquet",
     "latest_recommendation.json": "gold/us_apex/latest_recommendation.json",
+    # Optional Stage-3 orthogonal shards (100% backward compatible; skipped gracefully when absent)
+    "market_opt_iv_d1.parquet": "silver/regime/market_opt_iv_d1.parquet",
+    "stage3_orthogonal_panel.parquet": "silver/fundamentals/stage3_orthogonal_panel.parquet",
+    "pred_opt_iv.parquet": "gold/us_apex/pred_opt_iv.parquet",
 }
 
 CENTURION_FILE_MAP: dict[str, str] = {
@@ -77,7 +81,9 @@ CENTURION_FILE_MAP: dict[str, str] = {
     "centurion_model_meta.json": "gold/us_centurion/centurion_model_meta.json",
     "live_post_close_status.json": "gold/us_centurion/live_post_close_status.json",
     "live_morning_signals.json": "gold/us_centurion/live_morning_signals.json",
+    "live_centurion_morning_signals.json": "gold/us_centurion/live_centurion_morning_signals.json",
     "live_vanguard_morning_signals.json": "gold/us_centurion/live_vanguard_morning_signals.json",
+    "live_vanguard_short_morning_signals.json": "gold/us_centurion/live_vanguard_short_morning_signals.json",
 }
 
 SCAN_LAYERS: tuple[str, ...] = ("silver", "gold")
