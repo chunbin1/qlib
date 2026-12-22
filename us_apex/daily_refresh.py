@@ -314,7 +314,7 @@ def _incremental_ib_duration(last_ymd: str, expected_ymd: str, target_years: int
 
 
 def _classify_ib_abort_error(exc: BaseException) -> tuple[bool, int | None]:
-    """识别 IB Gateway 不可达、断线或 client_id=28 冲突（326）：此类错误代表其余标的请求结果为“未知”，必须立即中止。"""
+    """识别 IB Gateway 不可达、断线、HMDS 请求超时或 client_id=28 冲突（326）：此类错误代表其余标的请求结果为“未知”，必须立即中止。"""
     raw_code = getattr(exc, "code", None)
     code = int(raw_code) if isinstance(raw_code, int) else None
     msg = str(exc)
@@ -323,6 +323,13 @@ def _classify_ib_abort_error(exc: BaseException) -> tuple[bool, int | None]:
         code = 326
     if code in IB_CONNECTIVITY_AND_COLLISION_CODES:
         return True, code
+    if isinstance(exc, TimeoutError) or (
+        "no response received" in low
+        or "responsetimeout" in low
+        or "timed out" in low
+        or "超时" in msg
+    ):
+        return True, code or 504
     if (
         "客户号码已被使用" in msg
         or "client id is already in use" in low

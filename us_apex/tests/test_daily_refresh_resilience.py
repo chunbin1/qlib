@@ -199,3 +199,20 @@ def test_peer_transient_failure_cooldown_and_symlink_safe_atomic_parquet(tmp_pat
     assert link_file.resolve() == real_file.resolve()
     out_df = pd.read_parquet(real_file)
     assert list(out_df["symbol"]) == ["NVDA"]
+
+
+def test_classify_ib_abort_error_catches_hmds_response_timeout() -> None:
+    dr = _load_daily_refresh_mod()
+
+    is_abort, code = dr._classify_ib_abort_error(
+        RuntimeError("IB 取 AAPL 日线失败：No response received for historical_data_10000002 within 90 seconds")
+    )
+    assert is_abort is True
+    assert code == 504
+
+    is_abort_to, code_to = dr._classify_ib_abort_error(TimeoutError("historical_data request timed out"))
+    assert is_abort_to is True
+    assert code_to == 504
+
+    is_abort_not_found, _ = dr._classify_ib_abort_error(RuntimeError("IB 取 XYZ 日线失败：找不到合约"))
+    assert is_abort_not_found is False
