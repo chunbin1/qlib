@@ -508,6 +508,13 @@ def test_us_hub_registers_supercore_gold_and_view_symlinks(tmp_path: Path) -> No
         }
     )
     _atomic_to_parquet(ov, sc / "supercore_overnight_signals.parquet")
+    _atomic_to_parquet(
+        pd.DataFrame({"date": ["2026-12-21"], "symbol": ["NVDA"], "score_supercore_fund": [2.4]}),
+        sc / "supercore_fundamental_signals.parquet",
+    )
+    (sc / "supercore_supply_chain_map.json").write_text(
+        json.dumps({"ecosystems": {}, "symbol_to_ecosystem": {}}), encoding="utf-8"
+    )
     _atomic_to_parquet(pd.DataFrame({"date": ["2026-12-21"], "ust_2y": [4.8]}), sc / "supercore_macro_gate_d1.parquet")
     _atomic_to_parquet(pd.DataFrame({"d": ["20261218"], "symbol": ["DRI"], "side": ["SHORT"]}), sc / "supercore_intraday_be_signals.parquet")
     _atomic_to_parquet(pd.DataFrame({"d": ["20261218"], "symbol": ["DRI"], "side": ["SHORT"]}), sc / "supercore_v25_short_signals.parquet")
@@ -579,6 +586,8 @@ def test_overnight_persists_internal_panels_for_post_close_without_static_stage4
     from us_supercore.daily_refresh import (
         DEFAULT_SUPERCORE_CACHE_DIR,
         DEFAULT_SUPERCORE_MODELS_DIR,
+        DEFAULT_US_HUB_ROOT,
+        LEGACY_APEX_CACHE,
         run_overnight_refresh,
         run_post_close_refresh,
     )
@@ -588,11 +597,18 @@ def test_overnight_persists_internal_panels_for_post_close_without_static_stage4
     raw_dir = DEFAULT_SUPERCORE_CACHE_DIR / "alphapilot_raw"
     if not (raw_dir / "earnings_us.parquet").is_file():
         pytest.skip("AlphaPilot raw cache not populated in this environment")
+    m5_p = DEFAULT_US_HUB_ROOT / "silver" / "intraday" / "micro_5m.parquet"
+    if not m5_p.is_file():
+        m5_p = LEGACY_APEX_CACHE / "micro_5m.parquet"
+    if not m5_p.is_file():
+        pytest.skip("micro_5m.parquet not available in this environment")
+    m5_iso_set = set(pd.to_datetime(pd.read_parquet(m5_p, columns=["date"])["date"]).dt.strftime("%Y-%m-%d").unique())
 
     cache_dir = tmp_path / "sc_isolated"
     (cache_dir / "internal").mkdir(parents=True, exist_ok=True)
     prod_ov = pd.read_parquet(DEFAULT_SUPERCORE_CACHE_DIR / "supercore_overnight_signals.parquet")
-    recent_dates = sorted(prod_ov["date"].unique())[-3:]
+    common_dates = sorted(d for d in prod_ov["date"].unique() if d in m5_iso_set)
+    recent_dates = common_dates[-3:]
     target_iso = recent_dates[-1]
     target_ymd = target_iso.replace("-", "")
     _atomic_to_parquet(

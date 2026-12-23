@@ -83,6 +83,15 @@ from us_data_hub.v1.hub import (
     build_us_hub,
     verify_us_manifest,
 )
+from us_supercore.fundamental_demand import (
+    DEFAULT_STAGE3_CIK_MAP_PATH,
+    DEFAULT_STAGE3_FACTS_DIR,
+    FUNDAMENTAL_SIGNAL_COLS,
+    PIT_DEMAND_RAW_COLS,
+    build_pit_demand_panel,
+    compute_supply_chain_resonance,
+)
+from us_supercore.supply_chain_graph import export_supply_chain_map, load_supply_chain_map
 
 # ---------------------------------------------------------------------------
 # Paths & Frozen Data Contract Constants
@@ -774,6 +783,233 @@ def _infer_overnight_models_on_dates(
 
     out["s4_g5_ap_full_h20_mg5"] = mg_preds
     return out
+
+
+def _infer_fundamental_models_on_dates(
+    panel_df: pd.DataFrame,
+    mkt_all: pd.DataFrame,
+    target_dates: Sequence[pd.Timestamp],
+    *,
+    models_dir: Path,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Run last-fold `fund_v1` (H40/H20 conditioned-liquidity + PIT demand trees & 5-seed MASTER-Gate).
+
+    Strictly causal:
+    - Cross-sectional feature ranks computed strictly within each individual `date` (zero cross-day leak).
+    - Market-state Z-scores computed via expanding window strictly `<= max(target_dates)`.
+    - Enforces 100% finite checkpoint weights & predictions (fail-closed).
+    """
+    t_set = {pd.Timestamp(d).normalize() for d in target_dates}
+    sub = panel_df[panel_df["date"].isin(t_set)].sort_values(["date", "symbol"]).reset_index(drop=True)
+    if sub.empty:
+        raise SuperCoreRefreshError("No panel rows found for requested fundamental target_dates")
+
+    fdir = Path(models_dir).expanduser() / "fund_v1"
+    meta_p = fdir / "fund_v1_meta.json"
+    if not meta_p.is_file():
+        raise SuperCoreRefreshError(f"Missing fund_v1 model metadata: {meta_p}")
+    fmeta = json.loads(meta_p.read_text(encoding="utf-8"))
+    tree_spec = [(str(f), int(s)) for f, s in fmeta["tree_spec"]]
+    ens_w = {str(k): float(v) for k, v in (fmeta.get("ensemble_weights") or {}).items()}
+    if not ens_w:
+        ens_w = {"z_rule_35": 0.30, "z_tree_cond": 0.35, "z_mg_fund": 0.20, "z_demand_fund": 0.15}
+
+    mg_pt = fdir / "fund_v1_mg_5s.pt"
+    verify_pt_checkpoint_finite(mg_pt)
+    mg_ckpt = torch.load(mg_pt, map_location="cpu", weights_only=False)
+    mg_spec = [(str(f), int(s)) for f, s in mg_ckpt["mono_spec"]]
+    mg_mkt_cols = [str(c) for c in mg_ckpt["mkt_cols"]]
+
+    all_feat_cols = sorted({f for f, _ in tree_spec} | {f for f, _ in mg_spec})
+    rk_df = pd.DataFrame(index=sub.index)
+    grp = sub.groupby("date", sort=False)
+    for c in all_feat_cols:
+        if c not in sub.columns:
+            rk_df[c] = np.float32(0.0)
+        else:
+            rk = grp[c].rank(pct=True)
+            rk_df[c] = (rk * 2.0 - 1.0).fillna(0.0).astype(np.float32)
+
+    out = sub[["date", "symbol"]].copy()
+
+    # 1. H40 & H20 Conditioned-Liquidity + PIT Demand Trees (LGB + CatBoost)
+    t_feats = [f for f, _ in tree_spec]
+    x_tree = rk_df[t_feats].to_numpy(dtype=np.float32)
+    for horizon in ("h40", "h20"):
+        lgb_p = fdir / f"fund_v1_{horizon}_lgb.txt"
+        cat_p = fdir / f"fund_v1_{horizon}_cat.cbm"
+        if not lgb_p.is_file() or not cat_p.is_file():
+            raise SuperCoreRefreshError(f"Missing fund_v1 {horizon} tree weights in {fdir}")
+        m_lgb = lgb.Booster(model_file=str(lgb_p))
+        m_cat = CatBoostRegressor()
+        m_cat.load_model(str(cat_p))
+        p_lgb = np.asarray(m_lgb.predict(x_tree), dtype=np.float32)
+        p_cat = np.asarray(m_cat.predict(x_tree), dtype=np.float32)
+        if not (np.isfinite(p_lgb).all() and np.isfinite(p_cat).all()):
+            raise SuperCoreRefreshError(f"Non-finite fund_v1 {horizon} tree predictions")
+        out[f"fund_v1_{horizon}_lgb"] = p_lgb
+        out[f"fund_v1_{horizon}_cat"] = p_cat
+
+    # 2. 5-Seed MASTER-FactorGate (`fund_v1_mg_5s.pt`)
+    train_start = pd.Timestamp(mg_ckpt.get("train_start_date", "2015-06-01"))
+    max_t = max(t_set)
+    mkt_hist = mkt_all.copy()
+    mkt_hist.index = pd.to_datetime(mkt_hist.index).normalize()
+    mkt_hist = mkt_hist.sort_index()
+    mkt_cal = mkt_hist.index[(mkt_hist.index >= train_start) & (mkt_hist.index <= max_t)]
+    if len(mkt_cal) == 0:
+        raise SuperCoreRefreshError("Empty market state calendar for fund_v1 MASTER-Gate inference")
+    mkt_z_all = _compute_mkt_z_matrix(mkt_hist.loc[mkt_cal], mkt_cal, mg_mkt_cols)
+    mkt_z_by_date = {pd.Timestamp(d).normalize(): mkt_z_all[i] for i, d in enumerate(mkt_cal)}
+
+    states = list(mg_ckpt["state_dicts"])
+    models: list[MASTERFactorGateNet] = []
+    for sd in states:
+        net = MASTERFactorGateNet(
+            d_feat=len(mg_spec),
+            d_mkt=len(mg_mkt_cols),
+            d_model=int(mg_ckpt.get("d_model", 32)),
+            nhead=int(mg_ckpt.get("nhead", 4)),
+            dropout=float(mg_ckpt.get("dropout", 0.2)),
+        )
+        net.load_state_dict(sd)
+        net.eval()
+        models.append(net)
+
+    mg_preds = np.full(len(sub), np.nan, dtype=np.float32)
+    x_mg_all = np.column_stack([rk_df[f].to_numpy(dtype=np.float32) * float(sgn) for f, sgn in mg_spec])
+
+    with torch.no_grad():
+        for d_val, idxs in sub.groupby("date", sort=True).groups.items():
+            d_ts = pd.Timestamp(d_val).normalize()
+            if d_ts not in mkt_z_by_date:
+                raise SuperCoreRefreshError(
+                    f"Market state missing date {d_ts.strftime('%Y-%m-%d')} for fund_v1 MASTER-Gate"
+                )
+            pos = np.asarray(idxs, dtype=np.int64)
+            xt = torch.from_numpy(x_mg_all[pos]).float().unsqueeze(0)
+            mt = torch.from_numpy(mkt_z_by_date[d_ts]).float().unsqueeze(0)
+            pad = torch.zeros((1, len(pos)), dtype=torch.bool)
+            acc = np.zeros(len(pos), dtype=np.float64)
+            for net in models:
+                acc += net(xt, mt, pad).squeeze(0).cpu().numpy().astype(np.float64) / float(len(models))
+            if not np.isfinite(acc).all():
+                raise SuperCoreRefreshError(f"Non-finite fund_v1 MASTER-Gate predictions on {d_ts.strftime('%Y-%m-%d')}")
+            mg_preds[pos] = acc.astype(np.float32)
+
+    out["fund_v1_mg_5s"] = mg_preds
+    return out, ens_w
+
+
+def _compose_fundamental_signals_df(
+    panel_with_sc: pd.DataFrame,
+    preds_df: pd.DataFrame,
+    *,
+    ensemble_weights: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """Assemble exact 22-column frozen contract `supercore_fundamental_signals.parquet`."""
+    w = ensemble_weights or {"z_rule_35": 0.30, "z_tree_cond": 0.35, "z_mg_fund": 0.20, "z_demand_fund": 0.15}
+    df = panel_with_sc.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    df["symbol"] = df["symbol"].astype(str).str.strip().str.upper()
+
+    p = preds_df.copy()
+    p["date"] = pd.to_datetime(p["date"]).dt.normalize()
+    p["symbol"] = p["symbol"].astype(str).str.strip().str.upper()
+
+    merged = df.merge(
+        p[
+            [
+                "date",
+                "symbol",
+                "fund_v1_h40_lgb",
+                "fund_v1_h40_cat",
+                "fund_v1_h20_lgb",
+                "fund_v1_h20_cat",
+                "fund_v1_mg_5s",
+            ]
+        ],
+        on=["date", "symbol"],
+        how="left",
+    ).sort_values(["date", "symbol"]).reset_index(drop=True)
+
+    t40 = 0.5 * (
+        _cs_z_series_by_date(merged, "fund_v1_h40_lgb")
+        + _cs_z_series_by_date(merged, "fund_v1_h40_cat")
+    )
+    t20 = 0.5 * (
+        _cs_z_series_by_date(merged, "fund_v1_h20_lgb")
+        + _cs_z_series_by_date(merged, "fund_v1_h20_cat")
+    )
+    z_tree_cond = (0.5 * t40 + 0.5 * t20).astype(np.float64)
+    z_mg_fund = _cs_z_series_by_date(merged, "fund_v1_mg_5s").astype(np.float64)
+
+    if "z_rule_35" in merged.columns and merged["z_rule_35"].notna().all():
+        z_rule = pd.to_numeric(merged["z_rule_35"], errors="coerce").astype(np.float64)
+    else:
+        merged["_zero_ml_rule"] = _compute_zero_ml_rule(merged, date_col="date")
+        z_rule = _cs_z_series_by_date(merged, "_zero_ml_rule").astype(np.float64)
+
+    z_demand = pd.to_numeric(merged["z_demand_fund"], errors="coerce").fillna(0.0).astype(np.float64)
+
+    score_raw = (
+        float(w.get("z_rule_35", 0.30)) * z_rule
+        + float(w.get("z_tree_cond", 0.35)) * z_tree_cond
+        + float(w.get("z_mg_fund", 0.20)) * z_mg_fund
+        + float(w.get("z_demand_fund", 0.15)) * z_demand
+    ).astype(np.float64)
+
+    qv = (
+        merged["is_quality_vetoed"].fillna(False).astype(bool)
+        if "is_quality_vetoed" in merged.columns
+        else (pd.to_numeric(merged.get("pit_quality_veto", 0.0), errors="coerce").fillna(0.0) > 0.5)
+    )
+    blowoff = merged["is_blowoff_reversal"].fillna(False).astype(bool)
+    veto_any = (qv | blowoff).to_numpy(dtype=bool)
+    score_final = np.where(veto_any, -9.0, score_raw.to_numpy(dtype=np.float64)).astype(np.float64)
+
+    for col_name, arr in (
+        ("z_tree_cond", z_tree_cond.to_numpy(dtype=np.float64)),
+        ("z_demand_fund", z_demand.to_numpy(dtype=np.float64)),
+        ("score_fund_raw_pre_veto", score_raw.to_numpy(dtype=np.float64)),
+        ("score_supercore_fund", score_final),
+    ):
+        bad = int((~np.isfinite(arr)).sum())
+        if bad > 0:
+            raise SuperCoreRefreshError(f"Non-finite values in fundamental signal column {col_name!r}: {bad}/{len(arr)}")
+
+    def _f32(col: str) -> np.ndarray:
+        if col in merged.columns:
+            return pd.to_numeric(merged[col], errors="coerce").to_numpy(dtype=np.float32)
+        return np.full(len(merged), np.nan, dtype=np.float32)
+
+    out = pd.DataFrame(
+        {
+            "date": merged["date"].dt.strftime("%Y-%m-%d"),
+            "symbol": merged["symbol"].astype(str),
+            "score_supercore_fund": score_final,
+            "score_fund_raw_pre_veto": score_raw.to_numpy(dtype=np.float64),
+            "z_demand_fund": z_demand.to_numpy(dtype=np.float32),
+            "z_tree_cond": z_tree_cond.to_numpy(dtype=np.float32),
+            "is_blowoff_reversal": blowoff.to_numpy(dtype=bool),
+            "demand_cycle_stage": merged["demand_cycle_stage"].astype(str),
+            "sc_ecosystem": merged["sc_ecosystem"].astype(str),
+            "sc_ecosystem_label": merged["sc_ecosystem_label"].astype(str),
+            "pit_inv_tightness": _f32("pit_inv_tightness"),
+            "pit_dio_days": _f32("pit_dio_days"),
+            "pit_dio_yoy_delta": _f32("pit_dio_yoy_delta"),
+            "pit_gm_ttm": _f32("pit_gm_ttm"),
+            "pit_gm_qoq_delta": _f32("pit_gm_qoq_delta"),
+            "pit_rev_yoy": _f32("pit_rev_yoy"),
+            "pit_rev_accel": _f32("pit_rev_accel"),
+            "pit_backlog_yoy": _f32("pit_backlog_yoy"),
+            "pit_capex_yoy": _f32("pit_capex_yoy"),
+            "sc_customer_capex_pull": _f32("sc_customer_capex_pull"),
+            "sc_upstream_confirm": _f32("sc_upstream_confirm"),
+            "sc_peer_breadth": _f32("sc_peer_breadth"),
+        }
+    )
+    return out[list(FUNDAMENTAL_SIGNAL_COLS)].reset_index(drop=True)
 
 
 def _compose_overnight_signals_df(
@@ -1917,6 +2153,22 @@ def run_overnight_refresh(
         )
         latest_macro_out = str(macro_new["date"].max())
 
+        # Automatically sync supercore_fundamental_signals.parquet when BOTH fund_v1 models AND walk-forward OOS seed exist
+        # (100% isolated from supercore_overnight_signals.parquet; never backfills history with last-fold weights!)
+        fund_refresh_summary: dict[str, Any] | None = None
+        if (models_dir / "fund_v1" / "fund_v1_meta.json").is_file() and (
+            cache_dir / "supercore_fundamental_signals.parquet"
+        ).is_file():
+            fund_refresh_summary = run_fundamental_refresh(
+                as_of=as_of,
+                recompute_dates=recompute_dates,
+                cache_dir=cache_dir,
+                models_dir=models_dir,
+                apex_cache_dir=apex_cache_dir,
+                hub_root=hub_root,
+                sync_hub=False,
+            )
+
         sources_freshness = {
             "us_apex_panel": latest_apex_d,
             "market_opt_iv_d1": latest_iv_d,
@@ -1936,6 +2188,7 @@ def run_overnight_refresh(
                 "target_dates": [d.strftime("%Y-%m-%d") for d in target_dates],
                 "appended_rows": appended_rows,
                 "macro_rows": int(len(macro_new)),
+                "fundamental_refresh": fund_refresh_summary,
                 "elapsed_sec": round(time.time() - t0, 2),
             },
             error=None,
@@ -1967,6 +2220,246 @@ def run_overnight_refresh(
         if isinstance(exc, SuperCoreRefreshError):
             raise
         raise SuperCoreRefreshError(f"Overnight refresh failed: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# 2b. Daily Incremental Refresh: FUNDAMENTAL DEMAND (`fund_v1`)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_fund_v1_oos_safe_start(models_dir: Path) -> str:
+    """Return strict OOS floor (`max(last_fold.fold_start)` across H40/H20/MG) so production weights never score in-sample history."""
+    meta_p = Path(models_dir).expanduser() / "fund_v1" / "fund_v1_meta.json"
+    if not meta_p.is_file():
+        raise SuperCoreRefreshError(f"Missing fund_v1 model metadata: {meta_p}")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    folds = meta.get("folds") or {}
+    starts: list[str] = []
+    for key in ("fund_v1_h40", "fund_v1_h20", "fund_v1_mg_5s"):
+        lf = (folds.get(key) or {}).get("last_fold") or {}
+        fs = str(lf.get("fold_start") or "").strip()
+        if fs:
+            starts.append(_norm_iso(fs))
+    if not starts:
+        raise SuperCoreRefreshError(
+            f"fund_v1_meta.json missing last_fold.fold_start (fail-closed to prevent in-sample history backfill): {meta_p}"
+        )
+    return max(starts)
+
+
+def run_fundamental_refresh(
+    *,
+    as_of: str | None = None,
+    recompute_dates: Sequence[str] | None = None,
+    allow_insample: bool = False,
+    cache_dir: Path = DEFAULT_SUPERCORE_CACHE_DIR,
+    models_dir: Path = DEFAULT_SUPERCORE_MODELS_DIR,
+    apex_cache_dir: Path = LEGACY_APEX_CACHE,
+    hub_root: Path | None = DEFAULT_US_HUB_ROOT,
+    stage3_facts_dir: Path = DEFAULT_STAGE3_FACTS_DIR,
+    stage3_cik_map_path: Path = DEFAULT_STAGE3_CIK_MAP_PATH,
+    sync_hub: bool = True,
+) -> dict[str, Any]:
+    """Incremental idempotent refresh of `supercore_fundamental_signals.parquet` & `supercore_supply_chain_map.json`.
+
+    Strictly isolated & fail-closed against in-sample leakage:
+    - NEVER mutates `supercore_overnight_signals.parquet` or any upstream Apex/Centurion cache.
+    - Refuses to backfill full history with last-fold production weights when the walk-forward OOS seed
+      `supercore_fundamental_signals.parquet` is absent (`SuperCoreRefreshError`).
+    - Refuses to overwrite any date `< max(last_fold.fold_start)` unless `allow_insample=True` is explicitly passed.
+    """
+    t0 = time.time()
+    cache_dir = Path(cache_dir).expanduser()
+    models_dir = Path(models_dir).expanduser()
+    apex_cache_dir = Path(apex_cache_dir).expanduser()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    oos_safe_start = _resolve_fund_v1_oos_safe_start(models_dir)
+
+    fund_path = cache_dir / "supercore_fundamental_signals.parquet"
+    ov_path = cache_dir / "supercore_overnight_signals.parquet"
+    internal_dir = cache_dir / "internal"
+    orth_p = internal_dir / "alphapilot_stock_orth_d1.parquet"
+    oiv_p = internal_dir / "opt_iv_stock_d1.parquet"
+    tm_p = internal_dir / "market_treasury_macro_d1.parquet"
+    panel_p = apex_cache_dir / "us_apex_panel.parquet"
+    ms_p = apex_cache_dir / "market_state.parquet"
+    iv_p = apex_cache_dir / "market_opt_iv_d1.parquet"
+
+    if not fund_path.is_file() and not allow_insample:
+        raise SuperCoreRefreshError(
+            f"缺少 Colab 18折 walk-forward 样本外种子表 {fund_path}，拒绝使用 last-fold 生产权重回填历史样本内日期（fail-closed）；"
+            f"请先部署 Colab 样本外种子表后再执行增量刷新（safe_oos_start={oos_safe_start}）。"
+        )
+
+    for req_p in (panel_p, orth_p, oiv_p, tm_p, ms_p, iv_p):
+        if not req_p.is_file():
+            raise SuperCoreRefreshError(f"Missing required upstream file for fundamental refresh: {req_p}")
+
+    # Export / verify supply-chain graph map atomically (cache + hub gold + compat views)
+    sc_map = export_supply_chain_map(cache_dir=cache_dir, hub_root=hub_root)
+
+    base_cols = [
+        "date", "symbol", "vol_20d", "log_dv_20d",
+        "idio_mom_120d", "fip_cont_60d", "fip_cont_120d", "mom_252_21", "sharpe_mom_120d",
+        "high_252_ratio", "m5_late_early_diff_20d_fill", "anal_fb_60d", "fb_sent_20d",
+        "fb_sent_accel", "earn_pead_score", "earn_fb_decay", "m5_amihud_20d_fill",
+        "ivol_60d", "max_ret_20d",
+    ]
+    apex_panel = pd.read_parquet(panel_p, columns=base_cols)
+    apex_panel["date"] = pd.to_datetime(apex_panel["date"]).dt.normalize()
+    apex_panel["symbol"] = apex_panel["symbol"].astype(str).str.strip().str.upper()
+
+    cutoff_dt = pd.Timestamp(_norm_iso(as_of)).date() if as_of else None
+    if cutoff_dt is not None:
+        apex_panel = apex_panel[apex_panel["date"] <= pd.Timestamp(cutoff_dt)].copy()
+    if apex_panel.empty:
+        raise SuperCoreRefreshError(f"Upstream us_apex_panel empty after cutoff {cutoff_dt}")
+
+    fund_old = (
+        pd.read_parquet(fund_path)
+        if fund_path.is_file()
+        else pd.DataFrame(columns=list(FUNDAMENTAL_SIGNAL_COLS))
+    )
+    max_existing_d = str(fund_old["date"].max()) if not fund_old.empty else ""
+    if not max_existing_d and not allow_insample:
+        raise SuperCoreRefreshError(
+            f"样本外种子表 {fund_path} 为空，拒绝使用 last-fold 生产权重回填历史样本内日期（fail-closed）"
+        )
+
+    all_panel_dates = sorted(d for d in apex_panel["date"].unique() if d >= pd.Timestamp(OVERNIGHT_START_DATE))
+
+    if recompute_dates:
+        req_isos = sorted({_norm_iso(d) for d in recompute_dates})
+        if not allow_insample:
+            insample_bad = [d for d in req_isos if d < oos_safe_start]
+            if insample_bad:
+                raise SuperCoreRefreshError(
+                    f"拒绝使用 last-fold 生产权重重算样本内历史日期 {insample_bad} "
+                    f"(< last_fold.fold_start={oos_safe_start}，防回测前瞻泄漏 fail-closed；如需调试请显式传 --allow-insample)"
+                )
+        req_set = {pd.Timestamp(d).normalize() for d in req_isos}
+        target_dates = [d for d in all_panel_dates if d in req_set]
+        if not target_dates:
+            raise SuperCoreRefreshError(f"None of requested recompute_dates found in panel: {recompute_dates}")
+    elif not max_existing_d:
+        target_dates = [d for d in all_panel_dates if d.strftime("%Y-%m-%d") >= oos_safe_start]
+    else:
+        target_dates = [d for d in all_panel_dates if d.strftime("%Y-%m-%d") > max_existing_d]
+        if not allow_insample:
+            insample_bad = [d.strftime("%Y-%m-%d") for d in target_dates if d.strftime("%Y-%m-%d") < oos_safe_start]
+            if insample_bad:
+                raise SuperCoreRefreshError(
+                    f"现有种子表最新日 {max_existing_d} 早于 last_fold.fold_start={oos_safe_start}，"
+                    f"拒绝使用生产权重补写样本内日期 {insample_bad[:5]}（fail-closed）"
+                )
+
+    appended_rows = 0
+    if target_dates:
+        t_set = set(target_dates)
+        sub_panel = apex_panel[apex_panel["date"].isin(t_set)].copy()
+
+        # Merge read-only D-1 Opt-IV & AlphaPilot stock orthogonal features
+        oiv = pd.read_parquet(oiv_p)
+        oiv["date"] = pd.to_datetime(oiv["date"]).dt.normalize()
+        oiv["symbol"] = oiv["symbol"].astype(str).str.strip().str.upper()
+        oiv_sub = oiv[oiv["date"].isin(t_set)].drop_duplicates(["date", "symbol"], keep="last")
+        oiv_new_cols = ["date", "symbol"] + [c for c in oiv_sub.columns if c not in sub_panel.columns]
+        sub_panel = sub_panel.merge(oiv_sub[oiv_new_cols], on=["date", "symbol"], how="left")
+
+        orth = pd.read_parquet(orth_p)
+        orth["date"] = pd.to_datetime(orth["date"]).dt.normalize()
+        orth["symbol"] = orth["symbol"].astype(str).str.strip().str.upper()
+        orth_sub = orth[orth["date"].isin(t_set)].drop_duplicates(["date", "symbol"], keep="last")
+        orth_new_cols = ["date", "symbol"] + [c for c in orth_sub.columns if c not in sub_panel.columns]
+        sub_panel = sub_panel.merge(orth_sub[orth_new_cols], on=["date", "symbol"], how="left")
+
+        # Align z_rule_35 & is_quality_vetoed from read-only overnight signals when available
+        if ov_path.is_file():
+            ov_ref = pd.read_parquet(ov_path, columns=["date", "symbol", "z_rule_35", "is_quality_vetoed"])
+            ov_ref["date"] = pd.to_datetime(ov_ref["date"]).dt.normalize()
+            ov_ref["symbol"] = ov_ref["symbol"].astype(str).str.strip().str.upper()
+            ov_ref = ov_ref[ov_ref["date"].isin(t_set)].drop_duplicates(["date", "symbol"], keep="last")
+            sub_panel = sub_panel.merge(ov_ref, on=["date", "symbol"], how="left")
+
+        # Build strictly causal PIT SEC demand features (filed + 1td, truncated <= max(target_dates))
+        pit_df, audit_meta, _pit_stats = build_pit_demand_panel(
+            sub_panel[["date", "symbol"]],
+            end_date=max(target_dates),
+            stage3_facts_dir=stage3_facts_dir,
+            stage3_cik_map_path=stage3_cik_map_path,
+            ciks_parquet_path=cache_dir / "alphapilot_raw" / "ciks_us.parquet",
+            allow_network=False,
+            allow_cache_write=False,
+        )
+        has_f = audit_meta["last_filed_ord"] > 0
+        if int((audit_meta.loc[has_f, "date_ord"] <= audit_meta.loc[has_f, "last_filed_ord"]).sum()) > 0:
+            raise SuperCoreRefreshError("PIT zero-lookahead violation detected in fundamental refresh (fail-closed)")
+
+        sub_panel = sub_panel.merge(pit_df, on=["date", "symbol"], how="left")
+        sub_panel = compute_supply_chain_resonance(sub_panel, sc_map=sc_map)
+
+        def _load_mkt_df(p: Path) -> pd.DataFrame:
+            m = pd.read_parquet(p)
+            if "date" in m.columns:
+                m["date"] = pd.to_datetime(m["date"]).dt.normalize()
+                m = m.set_index("date")
+            else:
+                m.index = pd.to_datetime(m.index).normalize()
+            return m[~m.index.duplicated(keep="last")].sort_index()
+
+        ms = _load_mkt_df(ms_p)
+        iv_d1 = _load_mkt_df(iv_p)
+        tm_d1 = _load_mkt_df(tm_p)
+        iv_new = [c for c in iv_d1.columns if c not in ms.columns]
+        tm_new = [c for c in tm_d1.columns if c not in ms.columns and c not in iv_d1.columns]
+        mkt_all = ms.join(iv_d1[iv_new], how="left").join(tm_d1[tm_new], how="left").sort_index()
+        mkt_all = mkt_all[mkt_all.index <= max(target_dates)].astype(np.float32)
+
+        preds_f, ens_w = _infer_fundamental_models_on_dates(
+            sub_panel, mkt_all, target_dates, models_dir=models_dir
+        )
+        fund_new_slice = _compose_fundamental_signals_df(sub_panel, preds_f, ensemble_weights=ens_w)
+        appended_rows = int(len(fund_new_slice))
+
+        target_iso_set = {d.strftime("%Y-%m-%d") for d in target_dates}
+        if not fund_old.empty:
+            fund_keep = fund_old[~fund_old["date"].isin(target_iso_set)]
+            fund_merged = pd.concat([fund_keep, fund_new_slice], ignore_index=True)
+        else:
+            fund_merged = fund_new_slice
+        fund_merged = (
+            fund_merged.sort_values(["date", "symbol"])
+            .drop_duplicates(["date", "symbol"], keep="last")
+            .reset_index(drop=True)
+        )
+        _publish_to_cache_and_hub(
+            fund_merged, "supercore_fundamental_signals.parquet", cache_dir=cache_dir, hub_root=hub_root
+        )
+        latest_fund_out = str(fund_merged["date"].max())
+    else:
+        if fund_path.is_file() and hub_root is not None:
+            # Ensure hub mirror stays in sync even when no new trading day was appended
+            _publish_to_cache_and_hub(
+                fund_old, "supercore_fundamental_signals.parquet", cache_dir=cache_dir, hub_root=hub_root
+            )
+        latest_fund_out = max_existing_d
+
+    if sync_hub and hub_root is not None:
+        build_us_hub(hub_root, supercore_cache=cache_dir, use_lock=True)
+        ver = verify_us_manifest(hub_root)
+        if not ver.get("ok"):
+            raise SuperCoreRefreshError(f"us_hub_v1 manifest verification failed after fundamental refresh: {ver}")
+
+    return {
+        "ok": True,
+        "mode": "fundamental",
+        "target_dates": [d.strftime("%Y-%m-%d") for d in target_dates],
+        "appended_rows": appended_rows,
+        "latest_fundamental_date": latest_fund_out,
+        "ecosystems": len(sc_map.get("ecosystems", {})),
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2227,11 +2720,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["all", "overnight", "post_close", "install"],
+        choices=["all", "overnight", "fundamental", "post_close", "install"],
         default="all",
     )
     parser.add_argument("--as-of", type=str, default=None, help="Optional target date YYYY-MM-DD or YYYYMMDD")
     parser.add_argument("--recompute-date", action="append", default=None, help="Explicit date(s) to idempotently recompute")
+    parser.add_argument("--allow-insample", action="store_true", help="Explicitly allow recomputing dates < last_fold.fold_start (debug only)")
     parser.add_argument("--skip-download", action="store_true", help="Skip AlphaPilot network download (use local cache)")
     parser.add_argument("--skip-hub-sync", action="store_true", help="Skip us_hub_v1 manifest rebuild")
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_SUPERCORE_CACHE_DIR)
@@ -2258,6 +2752,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     as_of=args.as_of,
                     skip_download=args.skip_download,
                     recompute_dates=args.recompute_date,
+                    cache_dir=args.cache_dir,
+                    models_dir=args.models_dir,
+                    hub_root=args.hub_root,
+                    sync_hub=sync_hub,
+                )
+            elif args.mode == "fundamental":
+                res = run_fundamental_refresh(
+                    as_of=args.as_of,
+                    recompute_dates=args.recompute_date,
+                    allow_insample=args.allow_insample,
                     cache_dir=args.cache_dir,
                     models_dir=args.models_dir,
                     hub_root=args.hub_root,

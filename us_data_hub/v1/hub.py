@@ -90,6 +90,8 @@ CENTURION_FILE_MAP: dict[str, str] = {
 
 SUPERCORE_FILE_MAP: dict[str, str] = {
     "supercore_overnight_signals.parquet": "gold/us_supercore/supercore_overnight_signals.parquet",
+    "supercore_fundamental_signals.parquet": "gold/us_supercore/supercore_fundamental_signals.parquet",
+    "supercore_supply_chain_map.json": "gold/us_supercore/supercore_supply_chain_map.json",
     "supercore_macro_gate_d1.parquet": "gold/us_supercore/supercore_macro_gate_d1.parquet",
     "supercore_intraday_be_signals.parquet": "gold/us_supercore/supercore_intraday_be_signals.parquet",
     "supercore_v25_short_signals.parquet": "gold/us_supercore/supercore_v25_short_signals.parquet",

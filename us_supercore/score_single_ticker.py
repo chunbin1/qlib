@@ -63,12 +63,27 @@ from us_supercore.daily_refresh import (
     MASTERFactorGateNet,
     SuperCoreRefreshError,
     ZERO_ML_RULE_COLS,
+    _compose_fundamental_signals_df,
     _compose_overnight_signals_df,
     _compute_mkt_z_matrix,
     _cs_z_series_by_date,
+    _infer_fundamental_models_on_dates,
     _infer_overnight_models_on_dates,
     _norm_iso,
     verify_pt_checkpoint_finite,
+)
+from us_supercore.fundamental_demand import (
+    DEMAND_CYCLE_LABELS,
+    PIT_DEMAND_RAW_COLS,
+    SC_RESONANCE_COLS,
+    build_single_ticker_pit_demand,
+    compute_supply_chain_resonance,
+    describe_blowoff_and_demand,
+)
+from us_supercore.supply_chain_graph import (
+    ECOSYSTEM_DEFS,
+    load_supply_chain_map,
+    resolve_symbol_ecosystem,
 )
 
 DEFAULT_APEX_MODELS_DIR = Path(
@@ -188,6 +203,226 @@ def _read_parquet_date_window(
         ts_s = ts_s.dt.tz_localize(None)
     df[date_col] = ts_s.dt.normalize()
     return df[(df[date_col] >= min_ts) & (df[date_col] <= max_ts)].reset_index(drop=True)
+
+
+def _lookup_profiles_batch(raw_dir: Path, symbols: Sequence[str]) -> dict[str, str]:
+    """Read-only batch companyName lookup for supply-chain node labels."""
+    prof_p = raw_dir / "profile_us.parquet"
+    if not prof_p.is_file() or not symbols:
+        return {}
+    syms = sorted({str(s).strip().upper() for s in symbols if s})
+    if not syms:
+        return {}
+    try:
+        df = pq.read_table(
+            prof_p,
+            columns=["symbol", "companyName"],
+            filters=[("symbol", "in", syms)],
+        ).to_pandas()
+        if df.empty:
+            return {}
+        return {
+            str(r.symbol).strip().upper(): str(r.companyName or "").strip()
+            for r in df.itertuples(index=False)
+        }
+    except Exception:
+        return {}
+
+
+def _build_live_fundamental_block(
+    *,
+    sym: str,
+    profile: dict[str, Any],
+    eff_ts: pd.Timestamp,
+    eff_iso: str,
+    valid_target_ts: Sequence[pd.Timestamp],
+    infer_panel: pd.DataFrame,
+    sc_signals: pd.DataFrame,
+    mkt_all: pd.DataFrame,
+    cache_dir: Path,
+    models_dir: Path,
+    raw_dir: Path,
+    allow_network: bool,
+) -> dict[str, Any]:
+    """Build strictly causal read-only `"fundamental"` payload for `sym` on the (514 + 1) cross-section."""
+    sc_map = load_supply_chain_map(cache_dir=cache_dir)
+    eco_key, eco_meta = resolve_symbol_ecosystem(
+        sym,
+        company_name=profile.get("company_name", ""),
+        is_etf=bool(profile.get("is_etf", False)),
+        sc_map=sc_map,
+    )
+
+    # Read peer PIT SEC demand raw metrics strictly on valid_target_ts (read-only!)
+    fund_p = cache_dir / "supercore_fundamental_signals.parquet"
+    if not fund_p.is_file():
+        alt_fp = LEGACY_SUPERCORE_CACHE / "supercore_fundamental_signals.parquet"
+        if alt_fp.is_file():
+            fund_p = alt_fp
+
+    peer_pit_cols = ["date", "symbol", *PIT_DEMAND_RAW_COLS]
+    if fund_p.is_file():
+        try:
+            fund_peers = _read_parquet_date_window(
+                fund_p,
+                valid_target_ts[0],
+                eff_ts,
+                columns=peer_pit_cols,
+            )
+            fund_peers["symbol"] = fund_peers["symbol"].astype(str).str.strip().str.upper()
+            fund_peers = fund_peers[fund_peers["symbol"] != sym].copy()
+        except Exception:
+            fund_peers = pd.DataFrame(columns=peer_pit_cols)
+    else:
+        fund_peers = pd.DataFrame(columns=peer_pit_cols)
+
+    # Compute target ticker's strictly causal PIT SEC demand metrics (filed + 1td; fail-safe NaN)
+    od_dir = (cache_dir if (cache_dir / "alphapilot_raw").is_dir() else LEGACY_SUPERCORE_CACHE) / "sec_on_demand"
+    sym_pit_df, sec_meta = build_single_ticker_pit_demand(
+        sym,
+        valid_target_ts,
+        ciks_parquet_path=raw_dir / "ciks_us.parquet",
+        on_demand_dir=od_dir,
+        allow_network=allow_network,
+        allow_cache_write=allow_network,
+    )
+
+    comb_pit = (
+        pd.concat([fund_peers, sym_pit_df], ignore_index=True)
+        if not fund_peers.empty
+        else sym_pit_df.copy()
+    )
+    comb_pit = comb_pit.drop_duplicates(["date", "symbol"], keep="last")
+
+    # Attach z_rule_35 & is_quality_vetoed from live sc_signals onto infer_panel
+    sc_join = sc_signals[["date", "symbol", "z_rule_35", "is_quality_vetoed", "score_supercore", "rank"]].copy()
+    sc_join["date"] = pd.to_datetime(sc_join["date"]).dt.normalize()
+    sc_join["symbol"] = sc_join["symbol"].astype(str).str.strip().str.upper()
+
+    base_for_fund = infer_panel.drop(columns=[c for c in ("z_rule_35", "is_quality_vetoed", *PIT_DEMAND_RAW_COLS) if c in infer_panel.columns])
+    fund_in = (
+        base_for_fund.merge(comb_pit, on=["date", "symbol"], how="left")
+        .merge(sc_join[["date", "symbol", "z_rule_35", "is_quality_vetoed"]], on=["date", "symbol"], how="left")
+    )
+    fund_res = compute_supply_chain_resonance(
+        fund_in,
+        sc_map=sc_map,
+        company_name_by_symbol={sym: str(profile.get("company_name") or "")},
+        is_etf_by_symbol={sym: bool(profile.get("is_etf", False))},
+    )
+
+    # Run fund_v1 model inference if installed; otherwise gracefully still provide PIT demand & supply-chain!
+    fund_score_val: float | None = None
+    fund_raw_val: float | None = None
+    fund_rank_val: int | None = None
+    z_tree_cond_val: float | None = None
+
+    if (models_dir / "fund_v1" / "fund_v1_meta.json").is_file():
+        try:
+            preds_f, ens_w = _infer_fundamental_models_on_dates(
+                fund_res,
+                mkt_all,
+                valid_target_ts,
+                models_dir=models_dir,
+            )
+            fund_sigs = _compose_fundamental_signals_df(fund_res, preds_f, ensemble_weights=ens_w)
+            fund_sigs = fund_sigs.sort_values(
+                ["date", "score_supercore_fund", "symbol"], ascending=[True, False, True]
+            ).reset_index(drop=True)
+            fund_sigs["fund_rank"] = fund_sigs.groupby("date").cumcount() + 1
+            sym_f_last = fund_sigs[(fund_sigs["date"] == eff_iso) & (fund_sigs["symbol"] == sym)]
+            if not sym_f_last.empty:
+                r0 = sym_f_last.iloc[0]
+                fund_score_val = _safe_float(r0["score_supercore_fund"], 4)
+                fund_raw_val = _safe_float(r0["score_fund_raw_pre_veto"], 4)
+                fund_rank_val = int(r0["fund_rank"])
+                z_tree_cond_val = _safe_float(r0["z_tree_cond"], 4)
+        except Exception:
+            pass
+
+    eff_rows = fund_res[fund_res["date"] == eff_ts].copy()
+    sym_last_df = eff_rows[eff_rows["symbol"] == sym]
+    if sym_last_df.empty:
+        return {"available": False}
+    last_row = sym_last_df.iloc[0].to_dict()
+
+    blowoff_reason, demand_summary = describe_blowoff_and_demand(last_row)
+    stage = str(last_row.get("demand_cycle_stage") or "neutral")
+    stage_label = DEMAND_CYCLE_LABELS.get(stage, "供需中性")
+
+    metrics: dict[str, float | None] = {}
+    for mk in (*PIT_DEMAND_RAW_COLS, *SC_RESONANCE_COLS):
+        metrics[mk] = _safe_float(last_row.get(mk), 4)
+
+    # Assemble top-6 representative supply-chain nodes (downstream / upstream / peers) on eff_ts
+    eff_sc_map = {
+        str(r.symbol): {"score_supercore": r.score_supercore, "rank": int(r.rank)}
+        for r in sc_join[sc_join["date"] == eff_ts].itertuples(index=False)
+    }
+    eff_feat_map = {
+        str(r.symbol): {
+            "pit_capex_yoy": getattr(r, "pit_capex_yoy", np.nan),
+            "idio_mom_120d": getattr(r, "idio_mom_120d", np.nan),
+            "anal_fb_60d": getattr(r, "anal_fb_60d", np.nan),
+        }
+        for r in eff_rows.itertuples(index=False)
+    }
+
+    rel_syms_all: list[str] = []
+    for bucket in ("downstream", "upstream", "peers"):
+        rel_syms_all.extend(str(s).strip().upper() for s in (eco_meta.get(bucket) or []) if s)
+    cname_lookup = _lookup_profiles_batch(raw_dir, rel_syms_all)
+
+    supply_chain: dict[str, list[dict[str, Any]]] = {"downstream": [], "upstream": [], "peers": []}
+    for bucket in ("downstream", "upstream", "peers"):
+        nodes: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_s in eco_meta.get(bucket) or []:
+            s = str(raw_s).strip().upper()
+            if not s or s == sym or s in seen:
+                continue
+            seen.add(s)
+            sc_i = eff_sc_map.get(s) or {}
+            ft_i = eff_feat_map.get(s) or {}
+            nodes.append(
+                {
+                    "symbol": s,
+                    "company_name": cname_lookup.get(s, ""),
+                    "score_supercore": _safe_float(sc_i.get("score_supercore"), 4),
+                    "rank": sc_i.get("rank"),
+                    "pit_capex_yoy": _safe_float(ft_i.get("pit_capex_yoy"), 4),
+                    "idio_mom_120d": _safe_float(ft_i.get("idio_mom_120d"), 3),
+                    "anal_fb_60d": _safe_float(ft_i.get("anal_fb_60d"), 3),
+                }
+            )
+        nodes.sort(key=lambda n: (n["rank"] is None, n["rank"] if n["rank"] is not None else 999999, n["symbol"]))
+        supply_chain[bucket] = nodes[:6]
+
+    eco_label = str(last_row.get("sc_ecosystem_label") or eco_meta.get("label") or eco_key)
+    demand_focus = str(eco_meta.get("demand_focus") or ECOSYSTEM_DEFS.get(eco_key, {}).get("demand_focus") or "")
+
+    return {
+        "available": True,
+        "score_supercore_fund": fund_score_val,
+        "score_fund_raw_pre_veto": fund_raw_val,
+        "fund_rank": fund_rank_val,
+        "z_demand_fund": _safe_float(last_row.get("z_demand_fund"), 4),
+        "z_tree_cond": z_tree_cond_val,
+        "is_blowoff_reversal": bool(last_row.get("is_blowoff_reversal", False)),
+        "blowoff_reason": blowoff_reason,
+        "demand_cycle_stage": stage,
+        "demand_cycle_label": stage_label,
+        "demand_summary": demand_summary,
+        "ecosystem_key": eco_key,
+        "ecosystem_label": eco_label,
+        "sc_ecosystem": eco_key,
+        "sc_ecosystem_label": eco_label,
+        "demand_focus": demand_focus,
+        "has_sec_demand_facts": bool(sec_meta.get("has_sec_facts", False)),
+        "sec_last_filed": sec_meta.get("last_filed"),
+        "metrics": metrics,
+        "supply_chain": supply_chain,
+    }
 
 
 def _lookup_profile(raw_dir: Path, sym: str) -> dict[str, Any]:
@@ -1110,6 +1345,21 @@ def score_single_ticker(
     hist_ap_rk = [int(ap_by_d.loc[d, "apex_rank"]) if d in ap_by_d.index else None for d in hist_dates]
     hist_veto = [bool(v) for v in sc_sym["is_quality_vetoed"].tolist()]
 
+    fundamental_block = _build_live_fundamental_block(
+        sym=sym,
+        profile=profile,
+        eff_ts=eff_ts,
+        eff_iso=eff_iso,
+        valid_target_ts=valid_target_ts,
+        infer_panel=infer_panel,
+        sc_signals=sc_signals,
+        mkt_all=mkt_all,
+        cache_dir=cache_dir,
+        models_dir=models_dir,
+        raw_dir=raw_dir,
+        allow_network=allow_network,
+    )
+
     elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
     return {
         "symbol": sym,
@@ -1150,6 +1400,7 @@ def score_single_ticker(
             "ats_ratio_5_60": _safe_float(last_sc["ats_ratio_5_60"], 3),
             "opt_beta_skew_60": _safe_float(last_sc["opt_beta_skew_60"], 3),
         },
+        "fundamental": fundamental_block,
         "apex": {
             "apex_ens": _safe_float(last_ap["apex_ens"], 4) if last_ap is not None else None,
             "rank": ap_rk,
