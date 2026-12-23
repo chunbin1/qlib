@@ -98,6 +98,7 @@ ALPHAPILOT_ORTH_CANDIDATES: list[tuple[str, int, int]] = [
     ("ins_net_dollar_to_dv_90d", 0, 0),
     ("ins_dip_cluster_buy", 0, 0),
     ("ins_csuite_dump_60d", -1, -1),
+    ("ins_officer_fresh_buy_decay", 1, 1),
     ("sue_raw", 0, 0),
     ("sue_std_8q", 1, 1),
     ("sue_decay_40d", 1, 1),
@@ -703,13 +704,584 @@ def run_remote_training(work_dir: Path, out_dir: Path, run_midcap: bool = False)
     print(f"\n[Stage4-Colab] COMPLETE in {time.time()-t0:.1f}s -> {preds_path}", flush=True)
 
 
+def _repo_root() -> Path:
+    """Dynamically resolve current Qlib repository / worktree root (zero hardcoded paths)."""
+    return Path(__file__).resolve().parents[2]
+
+
+def _ensure_repo_on_sys_path() -> Path:
+    root = _repo_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    return root
+
+
+# Canonical non-insider 29f MASTER-Gate spec matching live `s4_g5_ap_full_h20` exact order
+_NON_INS_SUE_ATS_MG_SPEC: list[tuple[str, int]] = [
+    ("sue_std_8q", 1),
+    ("sue_decay_40d", 1),
+    ("sue_low_analyst_boost", 1),
+    ("earn_beat_streak", 1),
+    ("ats_log_20d", 1),
+    ("ats_ratio_5_60", -1),
+    ("ats_ret_corr_20d", -1),
+    ("retail_frenzy_flag", 1),
+    ("trade_count_surge_5_60", 1),
+]
+
+_QUALITY_MG_SPEC: list[tuple[str, int]] = [
+    ("pit_quality_veto", -1),
+    ("pit_fragile_x_rate_shock", -1),
+]
+
+INSIDER_ABLATION_ARMS: tuple[str, ...] = (
+    "arm0_raw_3f",
+    "arm1_zero_ins",
+    "arm2_clean_3f",
+    "arm3_clean_4f_decay",
+)
+
+RAW_INS_PREFIX = "__raw_"
+RAW_INS_COLS: tuple[str, ...] = (
+    "ins_buy_owners_60d",
+    "ins_csuite_buy_60d",
+    "ins_csuite_dump_60d",
+)
+
+
+def _build_insider_ablation_arm_specs() -> dict[str, list[tuple[str, str, int]]]:
+    """Return `{arm_name: [(panel_col, canonical_col, mg_sign), ...]}` matching live 32f order."""
+    head = [(c, c, s) for c, s in (BASE_MG_SPEC + OPT_IV_MG_SPEC)]
+    tail = [(c, c, s) for c, s in (_NON_INS_SUE_ATS_MG_SPEC + _QUALITY_MG_SPEC)]
+    raw_ins = [
+        (f"{RAW_INS_PREFIX}ins_buy_owners_60d", "ins_buy_owners_60d", 1),
+        (f"{RAW_INS_PREFIX}ins_csuite_buy_60d", "ins_csuite_buy_60d", 1),
+        (f"{RAW_INS_PREFIX}ins_csuite_dump_60d", "ins_csuite_dump_60d", -1),
+    ]
+    clean_ins_3f = [
+        ("ins_buy_owners_60d", "ins_buy_owners_60d", 1),
+        ("ins_csuite_buy_60d", "ins_csuite_buy_60d", 1),
+        ("ins_csuite_dump_60d", "ins_csuite_dump_60d", -1),
+    ]
+    clean_ins_4f = clean_ins_3f + [
+        ("ins_officer_fresh_buy_decay", "ins_officer_fresh_buy_decay", 1),
+    ]
+    return {
+        "arm0_raw_3f": head + raw_ins + tail,
+        "arm1_zero_ins": head + tail,
+        "arm2_clean_3f": head + clean_ins_3f + tail,
+        "arm3_clean_4f_decay": head + clean_ins_4f + tail,
+    }
+
+
+def _compute_period_ranking_diagnostics(
+    preds_df: pd.DataFrame,
+    pred_col: str,
+    label_col: str = "fwd_open_20",
+) -> dict[str, Any]:
+    """Compute RankIC, Top-5 / Top-10 / Top-20 20d excess return mean, annualized %, and IR."""
+    sub = preds_df[["date", label_col, pred_col]].dropna().copy()
+    if sub.empty:
+        return {"n_days": 0, "n_rows": 0}
+    sub["ex_y"] = sub[label_col] - sub.groupby("date", sort=False)[label_col].transform("mean")
+    sub["rk_pred"] = sub.groupby("date", sort=False)[pred_col].rank(ascending=False, method="first")
+    sub["r_p"] = sub.groupby("date", sort=False)[pred_col].rank()
+    sub["r_y"] = sub.groupby("date", sort=False)[label_col].rank()
+
+    # Cross-sectional Spearman RankIC per date
+    ics: list[float] = []
+    for _, grp in sub.groupby("date", sort=True):
+        if len(grp) < 30:
+            continue
+        rp = grp["r_p"].to_numpy(dtype=np.float64)
+        ry = grp["r_y"].to_numpy(dtype=np.float64)
+        if np.std(rp) > 0.0 and np.std(ry) > 0.0:
+            c = float(np.corrcoef(rp, ry)[0, 1])
+            if np.isfinite(c):
+                ics.append(c)
+    ic_arr = np.asarray(ics, dtype=np.float64)
+    ic_mean = float(ic_arr.mean()) if len(ic_arr) else float("nan")
+    ic_std = float(ic_arr.std(ddof=1)) if len(ic_arr) > 1 else float("nan")
+    ic_ir_daily = float(ic_mean / ic_std) if (np.isfinite(ic_std) and ic_std > 1e-12) else float("nan")
+    ic_ir_ann = float(ic_ir_daily * np.sqrt(252.0)) if np.isfinite(ic_ir_daily) else float("nan")
+
+    h_days = 20.0 if label_col == "fwd_open_20" else 40.0
+    out: dict[str, Any] = {
+        "n_days": int(len(ic_arr)),
+        "n_rows": int(len(sub)),
+        "rank_ic_mean": round(ic_mean, 6) if np.isfinite(ic_mean) else None,
+        "rank_ic_std": round(ic_std, 6) if np.isfinite(ic_std) else None,
+        "rank_ic_ir_daily": round(ic_ir_daily, 4) if np.isfinite(ic_ir_daily) else None,
+        "rank_ic_ir_ann": round(ic_ir_ann, 4) if np.isfinite(ic_ir_ann) else None,
+    }
+    for k in (5, 10, 20):
+        tk = sub[sub["rk_pred"] <= k].groupby("date", sort=True)["ex_y"].mean()
+        mu = float(tk.mean()) if len(tk) else float("nan")
+        sd = float(tk.std(ddof=1)) if len(tk) > 1 else float("nan")
+        ir = float(mu / sd * np.sqrt(252.0 / h_days)) if (np.isfinite(sd) and sd > 1e-12) else float("nan")
+        out[f"top{k}_ex20_mean_pct"] = round(mu * 100.0, 4) if np.isfinite(mu) else None
+        out[f"top{k}_ex20_ann_pct"] = round(mu * (252.0 / h_days) * 100.0, 2) if np.isfinite(mu) else None
+        out[f"top{k}_ex20_ir"] = round(ir, 4) if np.isfinite(ir) else None
+    return out
+
+
+def _assemble_ablation_inputs(work_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load pre-packed `stage4_ablation_panel.parquet` OR assemble directly from raw parquets in `work_dir`."""
+    packed_panel = work_dir / "stage4_ablation_panel.parquet"
+    packed_mkt = work_dir / "stage4_market_state.parquet"
+
+    if packed_panel.is_file():
+        df = pd.read_parquet(packed_panel)
+    else:
+        apex_p = work_dir / "us_apex_panel.parquet"
+        s3_p = work_dir / "stage3_orthogonal_panel.parquet"
+        raw_p = work_dir / "stage4_stock_orth_panel.parquet"
+        clean_p = work_dir / "stage4_stock_orth_panel_clean.parquet"
+        for req in (apex_p, s3_p, raw_p, clean_p):
+            if not req.is_file():
+                raise FileNotFoundError(f"Missing required ablation input parquet: {req}")
+
+        base_cols = [
+            "date", "symbol", "fwd_open_40", "fwd_open_20", "fwd_open_1", "vol_20d", "log_dv_20d",
+            "idio_mom_120d", "fip_cont_60d", "fip_cont_120d", "mom_252_21", "sharpe_mom_120d",
+            "high_252_ratio", "m5_late_early_diff_20d_fill", "anal_fb_60d", "fb_sent_20d",
+            "fb_sent_accel", "earn_pead_score", "earn_fb_decay", "m5_amihud_20d_fill",
+            "ivol_60d", "max_ret_20d",
+        ]
+        df = pd.read_parquet(apex_p, columns=base_cols)
+        df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+        df["symbol"] = df["symbol"].astype(str)
+        df = df[df["date"] >= TRAIN_START_DATE].copy()
+
+        s3_cols = ["date", "symbol"] + [c for c, _ in OPT_IV_TREE_SPEC]
+        s3 = pd.read_parquet(s3_p, columns=s3_cols)
+        s3["date"] = pd.to_datetime(s3["date"]).dt.normalize()
+        s3["symbol"] = s3["symbol"].astype(str)
+        df = df.merge(s3.drop_duplicates(["date", "symbol"]), on=["date", "symbol"], how="left")
+
+        clean_df = pd.read_parquet(clean_p)
+        clean_df["date"] = pd.to_datetime(clean_df["date"]).dt.normalize()
+        clean_df["symbol"] = clean_df["symbol"].astype(str)
+        clean_keep = ["date", "symbol"] + [c for c in clean_df.columns if c not in df.columns]
+        df = df.merge(clean_df[clean_keep].drop_duplicates(["date", "symbol"]), on=["date", "symbol"], how="left")
+
+        raw_df = pd.read_parquet(raw_p, columns=["date", "symbol", *RAW_INS_COLS])
+        raw_df["date"] = pd.to_datetime(raw_df["date"]).dt.normalize()
+        raw_df["symbol"] = raw_df["symbol"].astype(str)
+        raw_df = raw_df.rename(columns={c: f"{RAW_INS_PREFIX}{c}" for c in RAW_INS_COLS})
+        # Align panel end date to overlap with raw panel so all 4 arms share exact identical dates
+        max_raw_d = raw_df["date"].max()
+        df = df[df["date"] <= max_raw_d].copy()
+        df = df.merge(raw_df.drop_duplicates(["date", "symbol"]), on=["date", "symbol"], how="left")
+
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    df["symbol"] = df["symbol"].astype(str)
+    df = df[df["date"] >= TRAIN_START_DATE].sort_values(["date", "symbol"]).reset_index(drop=True)
+
+    if packed_mkt.is_file():
+        mkt_raw = pd.read_parquet(packed_mkt)
+        if "date" in mkt_raw.columns:
+            mkt_raw["date"] = pd.to_datetime(mkt_raw["date"])
+            mkt_raw = mkt_raw.set_index("date")
+        else:
+            mkt_raw.index = pd.to_datetime(mkt_raw.index)
+    else:
+        ms = pd.read_parquet(work_dir / "market_state.parquet")
+        ms.index = pd.to_datetime(ms.index)
+        iv_m = pd.read_parquet(work_dir / "market_opt_iv_d1.parquet")
+        iv_m.index = pd.to_datetime(iv_m.index)
+        ap_m = pd.read_parquet(work_dir / "market_treasury_macro_d1.parquet")
+        if "date" in ap_m.columns:
+            ap_m["date"] = pd.to_datetime(ap_m["date"])
+            ap_m = ap_m.set_index("date")
+        else:
+            ap_m.index = pd.to_datetime(ap_m.index)
+        ap_m_new = ap_m[[c for c in ap_m.columns if c not in ms.columns and c not in iv_m.columns]]
+        mkt_raw = ms.join(iv_m, how="left").join(ap_m_new, how="left").astype("float32")
+
+    return df, mkt_raw
+
+
+def run_insider_ablation_remote(
+    work_dir: Path,
+    out_dir: Path,
+    *,
+    arms: list[str] | None = None,
+    smoke_folds: int = 0,
+    epochs: int = 20,
+) -> dict[str, Any]:
+    """Run controlled 4-arm 18-fold 5-seed MASTER-Gate insider ablation on Colab A100 (NO g5 trees).
+
+    Arms (identical seeds [42, 102, 202, 302, 402], embargo=22d, label=fwd_open_20, clip=0.30):
+      - arm0_raw_3f         : Production raw dirty 3 insider features (32f baseline anchor)
+      - arm1_zero_ins       : Zero insider features baseline (29f)
+      - arm2_clean_3f       : Clean officer 3 insider features (32f)
+      - arm3_clean_4f_decay : Clean officer 3f + ins_officer_fresh_buy_decay (33f)
+    """
+    import torch
+    import torch.nn as nn
+
+    class MASTERFactorGateNet(nn.Module):
+        def __init__(self, d_feat: int, d_mkt: int, d_model: int = 32, nhead: int = 4, dropout: float = 0.2):
+            super().__init__()
+            self.mkt_gate = nn.Sequential(
+                nn.Linear(d_mkt, 32),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(32, d_feat),
+            )
+            self.in_proj = nn.Linear(d_feat, d_model)
+            self.inter_attn = nn.TransformerEncoderLayer(
+                d_model=d_model, nhead=nhead, dim_feedforward=d_model * 2,
+                dropout=dropout, activation="gelu", batch_first=True, norm_first=True,
+            )
+            self.res_head = nn.Sequential(
+                nn.LayerNorm(d_model),
+                nn.Linear(d_model, 1),
+            )
+
+        def forward(self, x_b: torch.Tensor, mkt_b: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+            w = torch.softmax(self.mkt_gate(mkt_b), dim=-1)
+            base_score = (x_b * w.unsqueeze(1)).sum(dim=-1)
+            h = self.in_proj(x_b)
+            h_cross = self.inter_attn(h, src_key_padding_mask=pad_mask)
+            res = 0.25 * torch.tanh(self.res_head(h_cross).squeeze(-1))
+            return base_score + res
+
+        def gate_weights(self, mkt_b: torch.Tensor) -> torch.Tensor:
+            return torch.softmax(self.mkt_gate(mkt_b), dim=-1)
+
+    def batched_topk_ic_loss(
+        score: torch.Tensor, y_ex: torch.Tensor, valid_mask: torch.Tensor, temp: float = 0.15
+    ) -> torch.Tensor:
+        masked_s = score.masked_fill(~valid_mask, -1e9)
+        p_long = torch.softmax(masked_s / temp, dim=-1)
+        top_ret = (p_long * y_ex).sum(dim=-1).mean()
+
+        cnt = valid_mask.sum(dim=-1, keepdim=True).clamp(min=1).float()
+        s_mean = (score * valid_mask).sum(dim=-1, keepdim=True) / cnt
+        y_mean = (y_ex * valid_mask).sum(dim=-1, keepdim=True) / cnt
+        s_dm = (score - s_mean) * valid_mask
+        y_dm = (y_ex - y_mean) * valid_mask
+        denom = torch.sqrt((s_dm ** 2).sum(dim=-1) * (y_dm ** 2).sum(dim=-1) + 1e-8)
+        ic = (s_dm * y_dm).sum(dim=-1) / denom
+        return -5.0 * top_ret - 0.5 * ic.mean()
+
+    def _assert_finite_state_dict(sd: dict[str, torch.Tensor], label: str) -> None:
+        for k, v in sd.items():
+            if not torch.isfinite(v).all():
+                raise RuntimeError(f"Non-finite weights detected in {label} tensor '{k}'!")
+
+    t0 = time.time()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
+    print(f"[InsiderAblation] Device={device} ({gpu_name}), bf16={use_bf16}, epochs={epochs}", flush=True)
+
+    df, mkt_raw = _assemble_ablation_inputs(work_dir)
+    arm_specs_all = _build_insider_ablation_arm_specs()
+    selected_arms = [a for a in (arms or list(INSIDER_ABLATION_ARMS)) if a in arm_specs_all]
+    if not selected_arms:
+        raise ValueError(f"No valid ablation arms selected: {arms}")
+
+    mkt_cols = [
+        c for c in (DEFAULT_MKT_COLS + OPT_IV_MKT_COLS + TREASURY_MKT_CANDIDATES)
+        if c in mkt_raw.columns
+    ]
+    all_panel_cols = sorted({pcol for a in selected_arms for pcol, _, _ in arm_specs_all[a]})
+    missing_cols = [c for c in all_panel_cols if c not in df.columns]
+    if missing_cols:
+        raise RuntimeError(f"Missing required ablation panel columns: {missing_cols}")
+
+    print(
+        f"[InsiderAblation] Panel shape={df.shape}, dates={df['date'].min().date()}..{df['date'].max().date()}, "
+        f"arms={selected_arms}, mkt_cols={len(mkt_cols)}, rank-normalizing {len(all_panel_cols)} cols...",
+        flush=True,
+    )
+    rk_df = pd.DataFrame(index=df.index)
+    for c in all_panel_cols:
+        rk = df.groupby("date", sort=False)[c].rank(pct=True)
+        rk_df[c] = (rk * 2.0 - 1.0).fillna(0.0).astype(np.float32)
+
+    dates = pd.DatetimeIndex(np.sort(df["date"].unique()))
+    syms = sorted(df["symbol"].unique())
+    T, N = len(dates), len(syms)
+    d_idx = {d: i for i, d in enumerate(dates)}
+    s_idx = {s: i for i, s in enumerate(syms)}
+    ti = np.array([d_idx[d] for d in df["date"]], dtype=np.int32)
+    si = np.array([s_idx[s] for s in df["symbol"]], dtype=np.int32)
+
+    Active_grid = np.zeros((T, N), dtype=bool)
+    Active_grid[ti, si] = True
+    A_t = torch.from_numpy(Active_grid).to(device)
+
+    lcol = "fwd_open_20"
+    embargo_td = 22
+    clip_v = 0.30
+    has_l = df[lcol].notna()
+    ex_l = df[lcol] - df.groupby("date", sort=False)[lcol].transform("mean")
+    y_arr = ex_l.clip(-clip_v, clip_v).to_numpy(dtype=np.float32)
+    yg = np.zeros((T, N), dtype=np.float32)
+    vl = np.zeros((T, N), dtype=bool)
+    vl[ti, si] = has_l.to_numpy()
+    yg[ti, si] = np.nan_to_num(y_arr, nan=0.0)
+    Y_t = torch.from_numpy(yg).to(device)
+    V_t = torch.from_numpy(vl).to(device)
+
+    mkt_z_arr = _compute_mkt_z(mkt_raw, dates, mkt_cols)
+    M_t = torch.from_numpy(mkt_z_arr).to(device)
+
+    max_date = dates[-1]
+    end_bound = (max_date + pd.DateOffset(months=6)).strftime("%Y-%m-%d")
+    split_points = pd.date_range("2018-01-01", end_bound, freq="6MS")
+    fold_windows: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for i in range(len(split_points) - 1):
+        t_s, t_e = pd.Timestamp(split_points[i]), pd.Timestamp(split_points[i + 1])
+        test_t = [t for t in range(T) if t_s <= dates[t] < t_e]
+        if not test_t:
+            continue
+        train_end_t = test_t[0] - embargo_td - 1
+        if train_end_t < 120:
+            continue
+        all_tr_t = [t for t in range(train_end_t + 1) if int(vl[t].sum()) >= 50]
+        if len(all_tr_t) < 120:
+            continue
+        fold_windows.append((t_s, t_e))
+    if smoke_folds > 0:
+        fold_windows = fold_windows[-int(smoke_folds):]
+
+    oos_start = fold_windows[0][0] if smoke_folds > 0 else pd.Timestamp("2018-01-01")
+    oos_mask = (df["date"] >= oos_start).to_numpy()
+    id_cols = [c for c in ("date", "symbol", "fwd_open_40", "fwd_open_20", "fwd_open_1") if c in df.columns]
+    combined_preds = df.loc[oos_mask, id_cols].copy().reset_index(drop=True)
+    ti_oos = ti[oos_mask]
+    si_oos = si[oos_mask]
+
+    diag_report: dict[str, Any] = {
+        "schema_version": "us_supercore.insider_ablation.v1",
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "gpu_name": gpu_name,
+        "bf16": use_bf16,
+        "label_col": lcol,
+        "embargo_td": embargo_td,
+        "clip_y": clip_v,
+        "mg_seeds": MG_SEEDS,
+        "epochs": int(epochs),
+        "n_folds_configured": len(fold_windows),
+        "panel_date_range": [dates[0].strftime("%Y-%m-%d"), dates[-1].strftime("%Y-%m-%d")],
+        "mkt_cols": mkt_cols,
+        "arms": {},
+        "comparisons": {},
+    }
+
+    for arm in selected_arms:
+        at0 = time.time()
+        triples = arm_specs_all[arm]
+        canonical_spec = [(canon, sgn) for _, canon, sgn in triples]
+        canon_feats = [canon for _, canon, _ in triples]
+
+        print(f"\n=== [InsiderAblation] Arm={arm} | d_feat={len(triples)}, d_mkt={len(mkt_cols)}, folds={len(fold_windows)} ===", flush=True)
+        X_mg_grid = np.zeros((T, N, len(triples)), dtype=np.float32)
+        X_mg_mat = np.column_stack([rk_df[pcol].to_numpy(dtype=np.float32) * float(sgn) for pcol, _, sgn in triples])
+        X_mg_grid[ti, si, :] = X_mg_mat
+        X_t = torch.from_numpy(X_mg_grid).to(device)
+
+        p_mg = np.full((T, N), np.nan, dtype=np.float32)
+        mg_gate_acc = np.zeros(len(triples), dtype=np.float64)
+        last_fold_gate = np.zeros(len(triples), dtype=np.float64)
+        last_mg_states: list[dict[str, torch.Tensor]] = []
+        last_fold_meta: dict[str, Any] = {}
+        n_folds = 0
+
+        for fi, (t_s, t_e) in enumerate(fold_windows):
+            test_t = [t for t in range(T) if t_s <= dates[t] < t_e]
+            train_end_t = test_t[0] - embargo_td - 1
+            train_cutoff = dates[train_end_t]
+            all_tr_t = [t for t in range(train_end_t + 1) if int(vl[t].sum()) >= 50]
+            n_folds += 1
+
+            n_val = max(30, int(len(all_tr_t) * 0.15))
+            tr_t = np.array(all_tr_t[:-n_val], dtype=np.int64)
+            va_t = np.array(all_tr_t[-n_val:], dtype=np.int64)
+            va_idx = torch.tensor(va_t, device=device)
+            te_idx = torch.tensor(test_t, device=device)
+
+            fold_mg_preds = np.zeros((len(test_t), N), dtype=np.float64)
+            fold_gw = np.zeros(len(triples), dtype=np.float64)
+            cur_mg_states: list[dict[str, torch.Tensor]] = []
+
+            for sd in MG_SEEDS:
+                torch.manual_seed(sd)
+                np.random.seed(sd)
+                model = MASTERFactorGateNet(d_feat=len(triples), d_mkt=len(mkt_cols)).to(device)
+                opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=2e-3)
+                sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(epochs)))
+
+                best_val, best_state, bad_ep = 1e9, None, 0
+                for _ep in range(int(epochs)):
+                    model.train()
+                    perm = np.random.permutation(tr_t)
+                    for b_start in range(0, len(perm), 128):
+                        b_idx = torch.tensor(perm[b_start : b_start + 128], device=device)
+                        opt.zero_grad(set_to_none=True)
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                            p = model(X_t[b_idx], M_t[b_idx], ~V_t[b_idx])
+                            loss = batched_topk_ic_loss(p.float(), Y_t[b_idx], V_t[b_idx])
+                        if not torch.isfinite(loss):
+                            raise RuntimeError(f"Non-finite loss in {arm} fold {n_folds} seed {sd}")
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                        opt.step()
+                    sched.step()
+
+                    model.eval()
+                    with torch.inference_mode():
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                            pv = model(X_t[va_idx], M_t[va_idx], ~V_t[va_idx])
+                            v_loss = float(batched_topk_ic_loss(pv.float(), Y_t[va_idx], V_t[va_idx]).item())
+                    if np.isfinite(v_loss) and v_loss < best_val:
+                        best_val = v_loss
+                        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                        bad_ep = 0
+                    else:
+                        bad_ep += 1
+                        if bad_ep >= 5:
+                            break
+
+                final_sd = (
+                    best_state
+                    if best_state is not None
+                    else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                )
+                _assert_finite_state_dict(final_sd, f"{arm}_fold{n_folds}_sd{sd}")
+                model.load_state_dict(final_sd)
+                model.eval()
+                with torch.inference_mode():
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        pt = model(X_t[te_idx], M_t[te_idx], ~A_t[te_idx]).float().cpu().numpy()
+                        gw = model.gate_weights(M_t[te_idx]).float().cpu().numpy()
+                if not np.isfinite(pt).all():
+                    raise RuntimeError(f"Non-finite MG pred in {arm} fold {n_folds} seed {sd}")
+                fold_mg_preds += pt / len(MG_SEEDS)
+                fold_gw += gw.mean(axis=0) / len(MG_SEEDS)
+                cur_mg_states.append(final_sd)
+
+            p_mg[test_t] = fold_mg_preds.astype(np.float32)
+            mg_gate_acc += fold_gw
+            last_fold_gate = fold_gw
+            last_mg_states = cur_mg_states
+            last_fold_meta = {
+                "fold_start": t_s.strftime("%Y-%m-%d"),
+                "train_end_date": pd.Timestamp(train_cutoff).strftime("%Y-%m-%d"),
+                "label_col": lcol,
+                "embargo_td": embargo_td,
+            }
+            if n_folds % 6 == 0 or fi == len(fold_windows) - 1:
+                print(
+                    f"  [{arm}] Fold {n_folds}/{len(fold_windows)} ({t_s.strftime('%Y-%m-%d')}) done | el={time.time()-at0:.1f}s",
+                    flush=True,
+                )
+
+        arm_pred_vec = p_mg[ti_oos, si_oos]
+        fin_rate = float(np.isfinite(arm_pred_vec).mean())
+        assert fin_rate > 0.99, f"Non-finite preds in {arm}: fin_rate={fin_rate}"
+
+        combined_preds[f"{arm}_mg5"] = arm_pred_vec
+        arm_df = combined_preds[id_cols].copy()
+        arm_df["s4_g5_ap_full_h20_mg5"] = arm_pred_vec
+        arm_df[f"{arm}_mg5"] = arm_pred_vec
+        arm_df.to_parquet(out_dir / f"{arm}_preds_wf.parquet", index=False)
+
+        arm_ckpt_dir = ckpt_dir / arm
+        arm_ckpt_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "state_dicts": last_mg_states,
+                "mono_spec": canonical_spec,
+                "feat_cols": canon_feats,
+                "mkt_cols": mkt_cols,
+                "train_start_date": TRAIN_START_DATE,
+                "arm_name": arm,
+                **last_fold_meta,
+            },
+            arm_ckpt_dir / "master_gate_5s.pt",
+        )
+
+        # Strictly separated IS (2018-2022) and OOS (2023-2026) diagnostics
+        is_slice = arm_df[(arm_df["date"] >= "2018-01-01") & (arm_df["date"] <= "2022-12-31")]
+        oos_slice = arm_df[arm_df["date"] >= "2023-01-01"]
+        is_diag = _compute_period_ranking_diagnostics(is_slice, f"{arm}_mg5", lcol)
+        oos_diag = _compute_period_ranking_diagnostics(oos_slice, f"{arm}_mg5", lcol)
+
+        gw_mean = mg_gate_acc / max(n_folds, 1)
+        gw_all_dict = {canon_feats[k]: round(float(gw_mean[k]), 5) for k in range(len(canon_feats))}
+        gw_last_dict = {canon_feats[k]: round(float(last_fold_gate[k]), 5) for k in range(len(canon_feats))}
+        ins_w_all = sum(v for k, v in gw_all_dict.items() if k.startswith("ins_"))
+        ins_w_last = sum(v for k, v in gw_last_dict.items() if k.startswith("ins_"))
+
+        diag_report["arms"][arm] = {
+            "n_feats": len(canon_feats),
+            "feat_cols": canon_feats,
+            "mono_spec": canonical_spec,
+            "n_folds": n_folds,
+            "last_fold": last_fold_meta,
+            "elapsed_sec": round(time.time() - at0, 1),
+            "IS_2018_2022": is_diag,
+            "OOS_2023_2026": oos_diag,
+            "ins_gate_weight_sum_all_folds": round(float(ins_w_all), 5),
+            "ins_gate_weight_sum_last_fold": round(float(ins_w_last), 5),
+            "gate_weights_all_folds": dict(sorted(gw_all_dict.items(), key=lambda kv: kv[1], reverse=True)),
+            "gate_weights_last_fold": dict(sorted(gw_last_dict.items(), key=lambda kv: kv[1], reverse=True)),
+            "checkpoint_path": str(arm_ckpt_dir / "master_gate_5s.pt"),
+            "preds_path": str(out_dir / f"{arm}_preds_wf.parquet"),
+        }
+        print(
+            f"  [{arm}] Done in {time.time()-at0:.1f}s | "
+            f"IS RankIC={is_diag.get('rank_ic_mean')} Top5={is_diag.get('top5_ex20_mean_pct')}% | "
+            f"OOS RankIC={oos_diag.get('rank_ic_mean')} Top5={oos_diag.get('top5_ex20_mean_pct')}% | "
+            f"ins_gw={ins_w_all:.4f}",
+            flush=True,
+        )
+
+    # Delta summary vs arm0_raw_3f and arm1_zero_ins
+    for ref_arm in ("arm0_raw_3f", "arm1_zero_ins"):
+        if ref_arm not in diag_report["arms"]:
+            continue
+        ref_oos = diag_report["arms"][ref_arm]["OOS_2023_2026"]
+        deltas: dict[str, dict[str, Any]] = {}
+        for arm in selected_arms:
+            if arm == ref_arm:
+                continue
+            cur_oos = diag_report["arms"][arm]["OOS_2023_2026"]
+            d_entry: dict[str, Any] = {}
+            for mkey in ("rank_ic_mean", "top5_ex20_mean_pct", "top5_ex20_ir", "top10_ex20_mean_pct", "top10_ex20_ir", "top20_ex20_mean_pct", "top20_ex20_ir"):
+                v_cur = cur_oos.get(mkey)
+                v_ref = ref_oos.get(mkey)
+                if v_cur is not None and v_ref is not None:
+                    d_entry[f"delta_{mkey}"] = round(float(v_cur) - float(v_ref), 6)
+            deltas[arm] = d_entry
+        diag_report["comparisons"][f"OOS_vs_{ref_arm}"] = deltas
+
+    combined_preds.to_parquet(out_dir / "insider_ablation_preds_wf.parquet", index=False)
+    diag_report["total_elapsed_sec"] = round(time.time() - t0, 1)
+    (out_dir / "insider_ablation_diagnostics.json").write_text(
+        json.dumps(diag_report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"\n[InsiderAblation] COMPLETE in {time.time()-t0:.1f}s -> {out_dir}", flush=True)
+    return diag_report
+
+
 # ---------------------------------------------------------------------------
 # Host-Side Colab A100 Dispatchers & Clean Release
 # ---------------------------------------------------------------------------
 def _attach_active_runtime():
-    qlib_wt = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/us_stock_strategy_optimization")
-    if str(qlib_wt) not in sys.path:
-        sys.path.insert(0, str(qlib_wt))
+    _ensure_repo_on_sys_path()
     from cn_data_hub.v2.colab_auto_runtime import (
         ColabAutoRuntime,
         ColabRuntimeHandle,
@@ -737,9 +1309,7 @@ def _attach_active_runtime():
 
 
 def dispatch_overnight(run_midcap: bool = False) -> None:
-    qlib_wt = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/us_stock_strategy_optimization")
-    if str(qlib_wt) not in sys.path:
-        sys.path.insert(0, str(qlib_wt))
+    _ensure_repo_on_sys_path()
     from cn_data_hub.v2.colab_auto_runtime import (
         colab_detect_prefix,
         colab_download_file,
@@ -922,9 +1492,7 @@ if rc != 0:
 
 def dispatch_intraday(bundle_tar: Path, run_cmd: str, out_dir: Path) -> None:
     """Execute @intraday-v25's prepared training archive on the SAME active Colab A100."""
-    qlib_wt = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/us_stock_strategy_optimization")
-    if str(qlib_wt) not in sys.path:
-        sys.path.insert(0, str(qlib_wt))
+    _ensure_repo_on_sys_path()
     from cn_data_hub.v2.colab_auto_runtime import (
         colab_detect_prefix,
         colab_download_file,
@@ -1022,6 +1590,174 @@ if rc != 0:
     print(f"[Host-Intraday] VERIFIED intraday outputs in {out_dir} ({pt_count} .pt files finite)", flush=True)
 
 
+def dispatch_insider_ablation(
+    *,
+    clean_panel_path: Path | None = None,
+    raw_panel_path: Path | None = None,
+    out_dir: Path | None = None,
+) -> None:
+    """Pack & run the 4-arm 5-seed MASTER-Gate insider ablation on an active Colab A100."""
+    _ensure_repo_on_sys_path()
+    from cn_data_hub.v2.colab_auto_runtime import (
+        colab_detect_prefix,
+        colab_download_file,
+        colab_ensure_dir,
+        colab_run_kernel_code,
+        colab_upload_bytes_parallel,
+    )
+
+    t0 = time.time()
+    ap_dir = Path("~/.qlib/us_opt_roadmap/stage4_100cagr/alphapilot").expanduser()
+    exp_dir = Path("~/.qlib/us_opt_roadmap/stage4_100cagr/clean_insider_exp").expanduser()
+    out_dir = Path(out_dir).expanduser() if out_dir is not None else (exp_dir / "results" / "overnight_ablation")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_p = Path(raw_panel_path).expanduser() if raw_panel_path is not None else (ap_dir / "stage4_stock_orth_panel.parquet")
+    clean_p = Path(clean_panel_path).expanduser() if clean_panel_path is not None else (exp_dir / "stage4_stock_orth_panel_clean.parquet")
+    apex_p = Path("~/.qlib/us_hub_v1/gold/us_apex/us_apex_panel.parquet").expanduser()
+    s3_p = Path("~/.qlib/us_opt_roadmap/stage3/processed/stage3_orthogonal_panel.parquet").expanduser()
+    ms_p = Path("~/.qlib/us_hub_v1/silver/regime/market_state.parquet").expanduser()
+    iv_m_p = Path("~/.qlib/us_apex_cache/market_opt_iv_d1.parquet").expanduser()
+    ap_mkt_p = ap_dir / "market_treasury_macro_d1.parquet"
+
+    for req in (raw_p, clean_p, apex_p, s3_p, ms_p, iv_m_p, ap_mkt_p):
+        assert req.is_file(), f"Missing required file: {req}"
+
+    base_cols = [
+        "date", "symbol", "fwd_open_40", "fwd_open_20", "fwd_open_1",
+        "idio_mom_120d", "fip_cont_60d", "fip_cont_120d", "sharpe_mom_120d",
+        "m5_late_early_diff_20d_fill", "anal_fb_60d", "fb_sent_20d",
+        "fb_sent_accel", "earn_pead_score", "earn_fb_decay", "m5_amihud_20d_fill",
+        "ivol_60d",
+    ]
+    print("[Host-Ablation] Packing 4-arm insider ablation bundle...", flush=True)
+    apex = pd.read_parquet(apex_p, columns=base_cols)
+    apex["date"] = pd.to_datetime(apex["date"]).dt.normalize()
+    apex["symbol"] = apex["symbol"].astype(str)
+    apex = apex[apex["date"] >= TRAIN_START_DATE].copy()
+
+    s3_cols = ["date", "symbol"] + [c for c, _ in OPT_IV_MG_SPEC]
+    s3 = pd.read_parquet(s3_p, columns=s3_cols)
+    s3["date"] = pd.to_datetime(s3["date"]).dt.normalize()
+    s3["symbol"] = s3["symbol"].astype(str)
+    merged = apex.merge(s3.drop_duplicates(["date", "symbol"]), on=["date", "symbol"], how="left")
+
+    clean_df = pd.read_parquet(clean_p)
+    clean_df["date"] = pd.to_datetime(clean_df["date"]).dt.normalize()
+    clean_df["symbol"] = clean_df["symbol"].astype(str)
+    clean_keep = ["date", "symbol"] + [c for c in clean_df.columns if c not in merged.columns]
+    merged = merged.merge(clean_df[clean_keep].drop_duplicates(["date", "symbol"]), on=["date", "symbol"], how="left")
+
+    raw_df = pd.read_parquet(raw_p, columns=["date", "symbol", *RAW_INS_COLS])
+    raw_df["date"] = pd.to_datetime(raw_df["date"]).dt.normalize()
+    raw_df["symbol"] = raw_df["symbol"].astype(str)
+    max_raw_d = raw_df["date"].max()
+    merged = merged[merged["date"] <= max_raw_d].copy()
+    raw_df = raw_df.rename(columns={c: f"{RAW_INS_PREFIX}{c}" for c in RAW_INS_COLS})
+    merged = merged.merge(raw_df.drop_duplicates(["date", "symbol"]), on=["date", "symbol"], how="left")
+
+    for c in merged.columns:
+        if c not in ("date", "symbol") and pd.api.types.is_numeric_dtype(merged[c]):
+            merged[c] = merged[c].astype("float32")
+    merged["symbol"] = merged["symbol"].astype("category")
+
+    ms = pd.read_parquet(ms_p)
+    ms.index = pd.to_datetime(ms.index)
+    iv_m = pd.read_parquet(iv_m_p)
+    iv_m.index = pd.to_datetime(iv_m.index)
+    ap_m = pd.read_parquet(ap_mkt_p)
+    if "date" in ap_m.columns:
+        ap_m["date"] = pd.to_datetime(ap_m["date"])
+        ap_m = ap_m.set_index("date")
+    else:
+        ap_m.index = pd.to_datetime(ap_m.index)
+    ap_m_new = ap_m[[c for c in ap_m.columns if c not in ms.columns and c not in iv_m.columns]]
+    mkt_all = ms.join(iv_m, how="left").join(ap_m_new, how="left").astype("float32")
+
+    tmp_panel = out_dir / "_tmp_ablation_panel.parquet"
+    tmp_mkt = out_dir / "_tmp_ablation_mkt.parquet"
+    merged.to_parquet(tmp_panel, index=False, compression="zstd", compression_level=9)
+    mkt_all.to_parquet(tmp_mkt, compression="zstd", compression_level=9)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+        tf.add(tmp_panel, arcname="stage4_ablation_panel.parquet")
+        tf.add(tmp_mkt, arcname="stage4_market_state.parquet")
+        tf.add(Path(__file__).resolve(), arcname="stage4_supercore_colab.py")
+    tmp_panel.unlink(missing_ok=True)
+    tmp_mkt.unlink(missing_ok=True)
+    blob = buf.getvalue()
+    print(f"[Host-Ablation] Packed bundle: {len(blob)/(1024*1024):.1f} MB (panel={merged.shape})", flush=True)
+
+    _, rt = _attach_active_runtime()
+    sess = rt.session()
+    prefix = colab_detect_prefix(rt, sess)
+    remote_rel = f"{prefix}/us_stage4_insider_ablation" if prefix else "us_stage4_insider_ablation"
+    colab_ensure_dir(rt, sess, remote_rel)
+
+    n_parts = colab_upload_bytes_parallel(rt, remote_rel, blob, prefix_name="abl_part", part_bytes=4 * 1024 * 1024, max_workers=4)
+    print(f"[Host-Ablation] Uploaded {n_parts} parts in {time.time()-t0:.1f}s", flush=True)
+
+    status_name = "insider_ablation_status.json"
+    code = f"""
+import json, shutil, subprocess, sys, tarfile
+from pathlib import Path
+
+work = Path("/content/us_stage4_insider_ablation") if Path("/content/us_stage4_insider_ablation").exists() else Path("{remote_rel}").resolve()
+out_dir = work / "out"
+if out_dir.exists():
+    shutil.rmtree(out_dir)
+out_dir.mkdir(parents=True, exist_ok=True)
+status_p = work / "{status_name}"
+
+parts = sorted(work.glob("abl_part_*.bin"))
+tar_path = work / "bundle.tar.gz"
+with tar_path.open("wb") as out_f:
+    for p in parts:
+        out_f.write(p.read_bytes())
+        p.unlink(missing_ok=True)
+with tarfile.open(tar_path, "r:gz") as tf:
+    tf.extractall(work)
+tar_path.unlink(missing_ok=True)
+
+cmd = [sys.executable, "-u", str(work / "stage4_supercore_colab.py"), "--mode", "insider_ablation_remote", "--insider-ablation", "--work-dir", str(work), "--out-dir", str(out_dir)]
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+assert proc.stdout is not None
+for line in proc.stdout:
+    print(line, end="", flush=True)
+rc = proc.wait()
+
+if rc == 0:
+    res_tar = work / "insider_ablation_outputs.tar.gz"
+    with tarfile.open(res_tar, "w:gz", compresslevel=3) as tf:
+        for fp in sorted(out_dir.rglob("*")):
+            if fp.is_file():
+                tf.add(fp, arcname=str(fp.relative_to(out_dir)))
+    print(f"[Remote-Ablation] Packed outputs: {{res_tar.stat().st_size / (1024*1024):.1f}} MB", flush=True)
+status_p.write_text(json.dumps({{"rc": rc}}))
+if rc != 0:
+    raise RuntimeError(f"insider_ablation exited {{rc}}")
+"""
+    rc = colab_run_kernel_code(rt, sess, code, status_rel_path=f"{remote_rel}/{status_name}", timeout_sec=3600)
+    if rc != 0:
+        raise RuntimeError(f"Colab insider ablation failed rc={rc}")
+
+    local_tar = out_dir / "insider_ablation_outputs.tar.gz"
+    colab_download_file(rt, sess, f"{remote_rel}/insider_ablation_outputs.tar.gz", local_tar)
+    with tarfile.open(local_tar, "r:gz") as tf:
+        tf.extractall(out_dir)
+    local_tar.unlink(missing_ok=True)
+
+    import torch
+
+    for pt_p in sorted((out_dir / "checkpoints").rglob("*.pt")):
+        ckpt = torch.load(pt_p, map_location="cpu", weights_only=False)
+        for idx_s, sd in enumerate(ckpt.get("state_dicts", [])):
+            for k, v in sd.items():
+                assert torch.isfinite(v).all(), f"Non-finite weight in {pt_p} seed {idx_s} {k}"
+    print(f"[Host-Ablation] VERIFIED insider ablation outputs in {out_dir}", flush=True)
+
+
 def release_colab() -> None:
     mgr, rt = _attach_active_runtime()
     mgr.handle.owned = True
@@ -1043,19 +1779,48 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--mode",
-        choices=["train_remote", "dispatch_overnight", "dispatch_intraday", "release_colab"],
-        required=True,
+        choices=[
+            "train_remote",
+            "insider_ablation_remote",
+            "dispatch_overnight",
+            "dispatch_insider_ablation",
+            "dispatch_intraday",
+            "release_colab",
+        ],
+        default="train_remote",
     )
+    parser.add_argument("--insider-ablation", action="store_true", help="Run 4-arm 5-seed MASTER-Gate insider ablation")
+    parser.add_argument("--arms", type=str, default="", help="Optional comma-separated subset of ablation arms")
+    parser.add_argument("--smoke-folds", type=int, default=0, help=">0 runs only last N folds for smoke verification")
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument("--clean-panel", type=Path, default=None)
+    parser.add_argument("--raw-panel", type=Path, default=None)
     parser.add_argument("--run-midcap", action="store_true")
     parser.add_argument("--bundle-tar", type=Path, default=None)
     parser.add_argument("--run-cmd", type=str, default="")
     args = parser.parse_args()
 
-    if args.mode == "train_remote":
+    arm_list = [x.strip() for x in args.arms.split(",") if x.strip()] or None
+    if args.mode == "insider_ablation_remote" or (args.mode == "train_remote" and args.insider_ablation):
+        assert args.work_dir and args.out_dir
+        run_insider_ablation_remote(
+            args.work_dir,
+            args.out_dir,
+            arms=arm_list,
+            smoke_folds=args.smoke_folds,
+            epochs=args.epochs,
+        )
+    elif args.mode == "train_remote":
         assert args.work_dir and args.out_dir
         run_remote_training(args.work_dir, args.out_dir, run_midcap=args.run_midcap)
+    elif args.mode == "dispatch_insider_ablation" or (args.mode == "dispatch_overnight" and args.insider_ablation):
+        dispatch_insider_ablation(
+            clean_panel_path=args.clean_panel,
+            raw_panel_path=args.raw_panel,
+            out_dir=args.out_dir,
+        )
     elif args.mode == "dispatch_overnight":
         dispatch_overnight(run_midcap=args.run_midcap)
     elif args.mode == "dispatch_intraday":

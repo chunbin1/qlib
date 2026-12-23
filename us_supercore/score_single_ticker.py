@@ -1095,7 +1095,21 @@ def score_single_ticker(
             except Exception:
                 continue
     insider_sym_df = pd.concat(ins_parts, ignore_index=True) if ins_parts else pd.DataFrame(
-        columns=["symbol", "filing_date", "code", "shares", "price", "owner_cik", "owner", "officer", "title"]
+        columns=[
+            "symbol",
+            "filing_date",
+            "transaction_date",
+            "code",
+            "shares",
+            "price",
+            "owner_cik",
+            "owner",
+            "officer",
+            "director",
+            "ten_percent_owner",
+            "title",
+            "direct",
+        ]
     )
 
     earn_p = raw_dir / "earnings_us.parquet"

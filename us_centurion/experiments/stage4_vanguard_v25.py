@@ -703,18 +703,40 @@ def merge_orthogonal_d1_panels(
     return out, meta
 
 
+# Slow 60d/90d Form 4 insider features excluded from intraday `v25_short` to prevent
+# tree-split quasi-ticker-ID memorization (previously hijacked 43%~53% of LGB/Cat importance).
+V25_SHORT_EXCLUDED_INSIDER_FEATS: frozenset[str] = frozenset({
+    "ins_csuite_dump_60d",
+    "ins_buy_owners_60d",
+    "ins_cluster_buy_60d",
+    "ins_csuite_buy_60d",
+    "ins_net_dollar_to_dv_90d",
+    "ins_dip_cluster_buy",
+    "ins_officer_fresh_buy_decay",
+})
+
+
 def resolve_v25_feature_lists(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
-    """Resolve active SHORT, LONG, and MKT feature lists based on available non-null columns."""
+    """Resolve active SHORT, LONG, and MKT feature lists based on available non-null columns.
+
+    `feats_short` strictly excludes slow 60d/90d `ins_*` features (curing tree overfitting on
+    intraday 09:40->15:55 targets), while retaining all effective microstructure, Opt-IV, SUE,
+    trade-size, and PIT quality-veto features.
+    """
     def _has_signal(col: str) -> bool:
         return col in df.columns and bool(pd.to_numeric(df[col], errors="coerce").notna().any())
 
     opt_stock = [c for c in OPT_IV_STOCK_FEATS if _has_signal(c)]
     opt_mkt = [c for c in OPT_IV_MKT_FEATS if _has_signal(c)]
-    ap_stock = [c for c in ALPHAPILOT_STOCK_FEATS if _has_signal(c)]
+    ap_stock_all = [c for c in ALPHAPILOT_STOCK_FEATS if _has_signal(c)]
+    ap_stock_short = [
+        c for c in ap_stock_all
+        if c not in V25_SHORT_EXCLUDED_INSIDER_FEATS and not c.startswith("ins_")
+    ]
     ap_mkt = [c for c in ALPHAPILOT_MKT_FEATS if _has_signal(c)]
 
-    feats_short = list(dict.fromkeys([*BASE_FEATS_SHORT_0935, *opt_stock, *ap_stock]))
-    feats_long = list(dict.fromkeys([*BASE_FEATS_LONG_0935, *opt_stock, *ap_stock]))
+    feats_short = list(dict.fromkeys([*BASE_FEATS_SHORT_0935, *opt_stock, *ap_stock_short]))
+    feats_long = list(dict.fromkeys([*BASE_FEATS_LONG_0935, *opt_stock, *ap_stock_all]))
     mkt_cols = list(dict.fromkeys([c for c in MKT_COLS_BASE if c in df.columns] + opt_mkt + ap_mkt))
     if not mkt_cols:
         mkt_cols = ["mkt_b1"]
@@ -1855,6 +1877,310 @@ def run_v25_training_pipeline(
     return model_meta
 
 
+def run_v25_short_clean_training(
+    enriched_panel_path: Path,
+    out_dir: Path,
+    models_dir: Path,
+    *,
+    embargo_td: int = EMBARGO_TD_DEFAULT,
+    short_exit_name: str = "be_a50_f10",
+    epochs: int = 18,
+    seeds: Sequence[int] = SEEDS,
+    smoke_folds: int = 0,
+    backend_label: str = "",
+) -> dict[str, Any]:
+    """Retrain ONLY `v25_short` (18-fold LGB + CatBoost + 5-seed Gate) with ALL slow `ins_*` features removed.
+
+    Outputs:
+      - `out_dir/v25_short_clean_preds_wf.parquet`
+      - `out_dir/v25_short_clean_signals.parquet` (ml_z >= -0.50 floor)
+      - `out_dir/v25_short_clean_diagnostics.json` (IS 2018-2022 & OOS 2023-2026 1x 12bp / 2x 24bp comparison)
+      - `models_dir/vanguard_v25_short_{lgb.txt,cat.cbm,gate_5s.pt}` & `vanguard_v25_live_meta.json`
+    """
+    t0 = time.time()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    device = _pick_device()
+    print(
+        f"[V2.5-Short-Clean] Device={device}, embargo_td={embargo_td}, exit={short_exit_name}, smoke_folds={smoke_folds}",
+        flush=True,
+    )
+
+    ev = pd.read_parquet(enriched_panel_path)
+    ev["d"] = ev["d"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+    ev = _strip_forbidden_post_0935_cols(ev)
+    ev = add_v25_0935_features(ev).sort_values(["d", "sym"]).reset_index(drop=True)
+
+    feats_short, _, mkt_cols = resolve_v25_feature_lists(ev)
+    leaked_ins = [c for c in feats_short if c.startswith("ins_") or c in V25_SHORT_EXCLUDED_INSIDER_FEATS]
+    if leaked_ins:
+        raise RuntimeError(f"v25_short clean feature list still contains insider cols: {leaked_ins}")
+    print(f"[V2.5-Short-Clean] feats_short={len(feats_short)} (0 ins_* cols), mkt_cols={len(mkt_cols)}", flush=True)
+
+    for c in set(feats_short) | set(mkt_cols):
+        if c not in ev.columns:
+            ev[c] = 0.0
+        ev[c] = pd.to_numeric(ev[c], errors="coerce").fillna(0.0).astype(np.float32)
+
+    mkt_raw = ev[mkt_cols].to_numpy(dtype=np.float32)
+    mkt_scale_div = np.ones(len(mkt_cols), dtype=np.float32)
+    for j, mc in enumerate(mkt_cols):
+        if mc in ("opt_vix", "opt_vix3m", "opt_vix9d", "opt_vrp"):
+            mkt_scale_div[j] = 20.0
+        elif mc in ("opt_vvix", "opt_skew"):
+            mkt_scale_div[j] = 100.0
+    mkt_mat = np.clip(mkt_raw / mkt_scale_div[None, :], -5.0, 5.0).astype(np.float32)
+
+    if short_exit_name not in EXIT_SPEC_BY_NAME:
+        raise ValueError(f"Unknown short_exit_name: {short_exit_name}")
+    short_exit = EXIT_SPEC_BY_NAME[short_exit_name]
+    short_ret_col = f"ret_sh_ib_{short_exit.name}"
+    if short_ret_col not in ev.columns:
+        raise RuntimeError(f"Missing target exit return column {short_ret_col!r} in {enriched_panel_path}")
+
+    x_short_all = _cs_rank_norm(ev, feats_short, "d")
+    folds = build_walkforward_folds(ev["d"].unique(), embargo_td=embargo_td)
+    if smoke_folds > 0:
+        folds = folds[-int(smoke_folds):]
+
+    mono_short_list = [MONO_SHORT_V25.get(c, 0) for c in feats_short]
+    cat_task = "GPU" if device.type == "cuda" else "CPU"
+    lgb_n_jobs = 4 if device.type == "cuda" else 1
+
+    lgb_gain_acc = np.zeros(len(feats_short), dtype=np.float64)
+    cat_imp_acc = np.zeros(len(feats_short), dtype=np.float64)
+    oos_chunks: list[pd.DataFrame] = []
+
+    for fi, (tr_e, te_s, te_e) in enumerate(folds):
+        m_tr = (ev["d"] <= tr_e).to_numpy()
+        m_te = ((ev["d"] >= te_s) & (ev["d"] <= te_e)).to_numpy()
+        if m_tr.sum() < 200 or m_te.sum() == 0:
+            continue
+
+        tr_df = ev.loc[m_tr].reset_index(drop=True)
+        te_df = ev.loc[m_te].reset_index(drop=True)
+        y_sh = np.clip(tr_df[short_ret_col].to_numpy(dtype=np.float32), -0.10, 0.15)
+
+        lgb_sh = lgb.LGBMRegressor(
+            n_estimators=220, learning_rate=0.03, num_leaves=15, min_child_samples=150,
+            subsample=0.8, colsample_bytree=0.8, reg_alpha=6.0, reg_lambda=15.0,
+            monotone_constraints=mono_short_list, random_state=42 + fi, n_jobs=lgb_n_jobs, verbose=-1,
+        )
+        lgb_sh.fit(x_short_all[m_tr], y_sh)
+        lgb_gain_acc += np.asarray(lgb_sh.booster_.feature_importance(importance_type="gain"), dtype=np.float64)
+
+        cat_sh = CatBoostRegressor(
+            iterations=300, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
+            random_seed=42 + fi, verbose=0, task_type=cat_task,
+        )
+        cat_sh.fit(x_short_all[m_tr], y_sh)
+        cat_imp_acc += np.asarray(cat_sh.get_feature_importance(), dtype=np.float64)
+
+        gate_sh = train_5seed_gate_v25(
+            tr_df, te_df, x_short_all[m_tr], x_short_all[m_te], mkt_mat[m_tr], mkt_mat[m_te],
+            y_sh - SLIP_RT_1X, device, date_col="d", epochs=epochs, seeds=seeds,
+        )
+
+        chunk = te_df.copy()
+        chunk["pred_lgb_short"] = lgb_sh.predict(x_short_all[m_te]).astype(np.float32)
+        chunk["pred_cat_short"] = np.asarray(cat_sh.predict(x_short_all[m_te]), dtype=np.float32)
+        chunk["pred_gate_short"] = gate_sh.astype(np.float32)
+        for pcol in ("pred_lgb_short", "pred_cat_short", "pred_gate_short"):
+            if not np.isfinite(chunk[pcol].to_numpy()).all():
+                raise RuntimeError(f"Fold {fi+1} produced non-finite predictions in {pcol!r}")
+
+        oos_chunks.append(chunk)
+        print(
+            f"  [V2.5-Short-Clean Fold {fi+1:2d}/{len(folds)}] tr<={tr_e} | te={te_s}..{te_e} "
+            f"(tr={len(tr_df)}, te={len(te_df)}) gate_std={float(np.std(gate_sh)):.4f} el={time.time()-t0:.1f}s",
+            flush=True,
+        )
+
+    wf_preds = pd.concat(oos_chunks, ignore_index=True).sort_values(["d", "sym"]).reset_index(drop=True)
+    _atomic_to_parquet(wf_preds, out_dir / "v25_short_clean_preds_wf.parquet")
+
+    # Causal expanding ml_z_short
+    wf_eval = wf_preds.copy()
+    if "is_event_0940" in wf_eval.columns:
+        wf_eval = wf_eval[wf_eval["is_event_0940"].fillna(False).astype(bool)].reset_index(drop=True)
+    wf_eval["ml_z_short"] = compute_causal_expanding_ml_z(
+        wf_eval, ("pred_cat_short", "pred_lgb_short", "pred_gate_short")
+    )
+    masks_all = compute_v25_trigger_masks(wf_eval)
+
+    # Strictly IS (2018-2022) ML threshold selection under 2x slippage
+    is_mask = (wf_eval["d"] >= IS_START_YMD) & (wf_eval["d"] <= IS_END_YMD)
+    oos_mask = wf_eval["d"] >= OOS_START_YMD
+    sh_is = wf_eval[is_mask & masks_all["c_short"]]
+    best_thr = (-0.25, -999.0, 0.0, 0)
+    thr_grid_diag: list[dict[str, Any]] = []
+    if smoke_folds == 0 and not sh_is.empty:
+        for thr in ML_THR_GRID:
+            sub = sh_is[sh_is["ml_z_short"] >= float(thr)]
+            if len(sub) < max(50, int(0.35 * len(sh_is))):
+                continue
+            sh2, mu2, cnt = _daily_net_sharpe(sub, short_ret_col, slip_rt=SLIP_RT_2X)
+            thr_grid_diag.append({"thr": float(thr), "is_sharpe_2x": round(sh2, 4), "is_mean_net_2x": round(mu2, 6), "n": cnt})
+            if sh2 > best_thr[1]:
+                best_thr = (float(thr), sh2, mu2, cnt)
+        ml_thr_short = best_thr[0]
+    else:
+        ml_thr_short = 0.15
+
+    # Export clean short-only signals (using -0.50 floor for full downstream compatibility)
+    if "open_0940" not in wf_eval.columns:
+        wf_eval["open_0940"] = (wf_eval["open_1d"] * (1.0 + wf_eval["b1_ret"].fillna(0.0))).astype(np.float32)
+    wf_eval["stop_pct"] = np.maximum(0.025, 2.0 * wf_eval["vol20"].fillna(0.02).to_numpy(dtype=np.float64)).astype(np.float32)
+    m_sig = masks_all["c_short"] & (wf_eval["ml_z_short"] >= -0.50)
+    sh_sig = wf_eval.loc[m_sig].copy()
+    if not sh_sig.empty:
+        pre_qmin_s = sh_sig["pre_qmin"].fillna(0.0) if "pre_qmin" in sh_sig.columns else 0.0
+        sh_sig["side"] = "SHORT"
+        sh_sig["ml_z"] = sh_sig["ml_z_short"].astype(np.float32)
+        sh_sig["ret_exec"] = sh_sig[short_ret_col].astype(np.float32)
+        sh_sig["prio"] = (
+            sh_sig["gap_z"].abs()
+            * (1.0 + (-pre_qmin_s).clip(0.0, 1.0))
+            * (1.0 + 0.4 * sh_sig["ml_z"].clip(-1.0, 3.0))
+        ).astype(np.float32)
+        sh_sig["leg_tag"] = np.where(
+            masks_all["c_s2"].loc[m_sig], "S2_Overheat", np.where(masks_all["c_s3"].loc[m_sig], "S3_ExtGap", "S1_BadNews")
+        )
+        sh_sig["trail_arm_pct"] = np.float32(short_exit.arm1 if short_exit.mode in ("breakeven", "pct_trail", "two_stage") else 0.0)
+        sh_sig["trail_giveback"] = np.float32(float(short_exit.param1) if short_exit.mode in ("breakeven", "pct_trail", "two_stage") and not isinstance(short_exit.param1, str) else 0.0)
+        sh_sig["vwap_arm_pct"] = np.float32(short_exit.arm1 if short_exit.mode == "vwap" else 0.0)
+        sh_sig["vwap_min_time"] = str(short_exit.param1) if short_exit.mode == "vwap" else "09:40"
+        sh_sig["ib_exit_name"] = short_exit.name
+        sh_sig["ib_exit_mode"] = short_exit.mode
+        sh_sig["ib_exit_arm1"] = np.float32(short_exit.arm1)
+        sh_sig["ib_exit_param1"] = str(short_exit.param1)
+        sh_sig = (
+            sh_sig[list(REQUIRED_SIGNAL_COLS)]
+            .sort_values(["d", "prio", "sym"], ascending=[True, False, True])
+            .drop_duplicates(subset=["d", "sym"], keep="first")
+            .reset_index(drop=True)
+        )
+    else:
+        sh_sig = pd.DataFrame(columns=list(REQUIRED_SIGNAL_COLS))
+    _atomic_to_parquet(sh_sig, out_dir / "v25_short_clean_signals.parquet")
+
+    # Train final live fold (15-td embargo before latest panel date)
+    cal_all = sorted(ev["d"].unique())
+    live_tr_end = cal_all[max(0, len(cal_all) - 1 - int(embargo_td))]
+    m_live = (ev["d"] <= live_tr_end).to_numpy()
+    tr_live = ev.loc[m_live].reset_index(drop=True)
+    y_live = np.clip(tr_live[short_ret_col].to_numpy(dtype=np.float32), -0.10, 0.15)
+
+    lgb_live = lgb.LGBMRegressor(
+        n_estimators=220, learning_rate=0.03, num_leaves=15, min_child_samples=150,
+        subsample=0.8, colsample_bytree=0.8, reg_alpha=6.0, reg_lambda=15.0,
+        monotone_constraints=mono_short_list, random_state=901, n_jobs=lgb_n_jobs, verbose=-1,
+    )
+    lgb_live.fit(x_short_all[m_live], y_live)
+    cat_live = CatBoostRegressor(
+        iterations=300, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
+        random_seed=901, verbose=0, task_type=cat_task,
+    )
+    cat_live.fit(x_short_all[m_live], y_live)
+    gate_path = models_dir / "vanguard_v25_short_gate_5s.pt"
+    train_5seed_gate_v25(
+        tr_live, None, x_short_all[m_live], None, mkt_mat[m_live], None,
+        y_live - SLIP_RT_1X, device, date_col="d", epochs=epochs, seeds=seeds,
+        save_path=gate_path,
+    )
+    tmp_ls = models_dir / f".vanguard_v25_short_lgb.txt.tmp.{os.getpid()}"
+    lgb_live.booster_.save_model(str(tmp_ls))
+    os.replace(tmp_ls, models_dir / "vanguard_v25_short_lgb.txt")
+    tmp_cs = models_dir / f".vanguard_v25_short_cat.cbm.tmp.{os.getpid()}"
+    cat_live.save_model(str(tmp_cs))
+    os.replace(tmp_cs, models_dir / "vanguard_v25_short_cat.cbm")
+
+    obj = torch.load(gate_path, map_location="cpu", weights_only=False)
+    tot_p, nonfin_p = 0, 0
+    for st in obj.get("states") or []:
+        for tensor in st.values():
+            tot_p += int(tensor.numel())
+            nonfin_p += int((~torch.isfinite(tensor)).sum().item())
+    if nonfin_p > 0 or tot_p == 0:
+        raise RuntimeError(f"Weight audit failed for {gate_path}: tot={tot_p}, nonfin={nonfin_p}")
+
+    # IS & OOS 1x (12bp) / 2x (24bp) diagnostics across IS-selected threshold & reference thresholds
+    eval_thresholds = sorted({round(float(ml_thr_short), 2), -0.20, 0.0, 0.15})
+    metrics_by_thr: dict[str, dict[str, Any]] = {}
+    for thr in eval_thresholds:
+        key = f"thr_{thr:+.2f}"
+        is_sub = wf_eval[is_mask & masks_all["c_short"] & (wf_eval["ml_z_short"] >= thr)].assign(
+            ret_exec=lambda d: d[short_ret_col]
+        )
+        oos_sub = wf_eval[oos_mask & masks_all["c_short"] & (wf_eval["ml_z_short"] >= thr)].assign(
+            ret_exec=lambda d: d[short_ret_col]
+        )
+        metrics_by_thr[key] = {
+            "IS_2018_2022": _summarize_signal_slice(is_sub),
+            "OOS_2023_2026": _summarize_signal_slice(oos_sub),
+        }
+
+    lgb_norm = lgb_gain_acc / max(lgb_gain_acc.sum(), 1e-12)
+    cat_norm = cat_imp_acc / max(cat_imp_acc.sum(), 1e-12)
+    top_lgb = sorted(
+        [(feats_short[i], round(float(lgb_norm[i]), 4)) for i in range(len(feats_short))],
+        key=lambda x: x[1], reverse=True,
+    )
+    top_cat = sorted(
+        [(feats_short[i], round(float(cat_norm[i]), 4)) for i in range(len(feats_short))],
+        key=lambda x: x[1], reverse=True,
+    )
+
+    backend_used = backend_label or ("colab-cuda" if device.type == "cuda" else str(device))
+    live_meta = {
+        "schema_version": "us_vanguard.live_meta.v25_short_clean",
+        "trained_at": datetime.now(timezone.utc).isoformat(),
+        "backend": backend_used,
+        "device_name": torch.cuda.get_device_name(0) if device.type == "cuda" else str(device),
+        "embargo_td": int(embargo_td),
+        "live_train_end": live_tr_end,
+        "latest_panel_date": cal_all[-1],
+        "feats_short": feats_short,
+        "mkt_cols": mkt_cols,
+        "mkt_scale_div": [float(x) for x in mkt_scale_div.tolist()],
+        "ml_thr_short": float(ml_thr_short),
+        "short_exit": short_exit.to_dict(),
+        "excluded_insider_feats": sorted(V25_SHORT_EXCLUDED_INSIDER_FEATS),
+        "weight_audit": {"vanguard_v25_short_gate_5s.pt": {"total_params": tot_p, "non_finite": nonfin_p}},
+    }
+    _atomic_write_text(models_dir / "vanguard_v25_live_meta.json", json.dumps(live_meta, indent=2))
+
+    diag = {
+        "schema_version": "us_vanguard.v25_short_clean_diag.v1",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "backend": backend_used,
+        "device_name": live_meta["device_name"],
+        "folds": len(folds),
+        "embargo_td": int(embargo_td),
+        "short_exit": short_exit.to_dict(),
+        "n_feats_short": len(feats_short),
+        "n_ins_feats_short": 0,
+        "feats_short": feats_short,
+        "mkt_cols": mkt_cols,
+        "is_selected_ml_thr_short": float(ml_thr_short),
+        "is_thr_grid": thr_grid_diag,
+        "metrics_by_threshold": metrics_by_thr,
+        "selected_threshold_summary": metrics_by_thr[f"thr_{round(float(ml_thr_short), 2):+.2f}"],
+        "ref_prod_thr_0.15_summary": metrics_by_thr["thr_+0.15"],
+        "top_lgb_gain_15": top_lgb[:15],
+        "top_cat_importance_15": top_cat[:15],
+        "weight_audit": live_meta["weight_audit"],
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+    _atomic_write_text(out_dir / "v25_short_clean_diagnostics.json", json.dumps(diag, indent=2))
+    print(
+        f"[V2.5-Short-Clean] COMPLETE in {diag['elapsed_sec']}s | "
+        f"thr={ml_thr_short:+.2f} OOS={diag['selected_threshold_summary']['OOS_2023_2026']}",
+        flush=True,
+    )
+    return diag
+
+
 # =============================================================================
 # 7. Post-Close Incremental Intraday Signal Archiver (Idempotent 1-Day Appender)
 # =============================================================================
@@ -2495,7 +2821,12 @@ def run_v25_pit_audit(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Stage 4 Intraday Dual-Engine V2.5 Builder, Trainer & Post-Close Backfiller")
-    parser.add_argument("--mode", choices=("build-only", "train-only", "post-close-backfill", "audit"), required=True)
+    parser.add_argument(
+        "--mode",
+        choices=("build-only", "train-only", "train-short-only", "post-close-backfill", "audit"),
+        required=True,
+    )
+    parser.add_argument("--short-exit", default="be_a50_f10", help="IB exit spec name for train-short-only mode")
     parser.add_argument("--event-panel", default=str(DEFAULT_HUB_DIR / "gold/us_centurion/intraday_event_panel.parquet"))
     parser.add_argument("--ib-5m-dir", default=str(DEFAULT_IB_5M_DIR))
     parser.add_argument("--alpaca-5m-dir", default=str(DEFAULT_ALPACA_5M_DIR))
@@ -2562,6 +2893,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             backend_label=args.backend_label,
         )
         print(json.dumps(meta["metrics_summary"], indent=2), flush=True)
+        return 0
+
+    if args.mode == "train-short-only":
+        diag = run_v25_short_clean_training(
+            enriched_p,
+            out_dir,
+            models_dir,
+            embargo_td=args.embargo_td,
+            short_exit_name=args.short_exit,
+            epochs=args.epochs,
+            smoke_folds=args.smoke_folds,
+            backend_label=args.backend_label,
+        )
+        print(json.dumps(diag["selected_threshold_summary"], indent=2), flush=True)
         return 0
 
     if args.mode == "post-close-backfill":

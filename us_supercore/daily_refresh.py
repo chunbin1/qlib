@@ -115,7 +115,7 @@ SCHEMA_LIVE_META_VERSION = "us_supercore.live_meta.v1"
 OVERNIGHT_START_DATE = "2018-01-02"
 INTRADAY_ML_Z_FLOOR = -0.50
 V2_DEFAULT_ML_THR = -0.20
-V25_DEFAULT_ML_THR = 0.15
+V25_DEFAULT_ML_THR = 0.50
 BE_ARM_PCT = 0.05
 BE_LOCK_PCT = 0.01
 
@@ -1349,8 +1349,15 @@ def install_supercore_from_stage4(
         src_g = ckpt_src_root / gname
         dst_g = models_dir / gname
         dst_g.mkdir(parents=True, exist_ok=True)
-        for fname in ("lgb_seed0.txt", "cat_seed0.cbm", "master_gate_5s.pt", "trees_meta.json"):
-            _atomic_copy_file(src_g / fname, dst_g / fname)
+        if gname == "s4_g5_ap_full_h20":
+            # g5 trees are deprecated in production; only master_gate_5s.pt is mandatory for s4_g5
+            _atomic_copy_file(src_g / "master_gate_5s.pt", dst_g / "master_gate_5s.pt")
+            for opt_fn in ("lgb_seed0.txt", "cat_seed0.cbm", "trees_meta.json"):
+                if (src_g / opt_fn).is_file():
+                    _atomic_copy_file(src_g / opt_fn, dst_g / opt_fn)
+        else:
+            for fname in ("lgb_seed0.txt", "cat_seed0.cbm", "master_gate_5s.pt", "trees_meta.json"):
+                _atomic_copy_file(src_g / fname, dst_g / fname)
         weight_audit[f"{gname}/master_gate_5s.pt"] = verify_pt_checkpoint_finite(dst_g / "master_gate_5s.pt")
 
     # V2.5 Short models (55f)
@@ -1544,11 +1551,12 @@ def install_supercore_from_stage4(
         v25_wf, ml_z_series=v25_ml_z, ret_col="ret_sh_ib_be_a50_f10", ml_z_floor=INTRADAY_ML_Z_FLOOR
     )
 
-    # Verify exact row-for-row & numeric parity vs Stage-4 vanguard_v25_short_signals.parquet at ml_thr=0.15
+    # Verify exact row-for-row & numeric parity vs Stage-4 vanguard_v25_short_signals.parquet at its trained ml_thr
     ref_v25_p = stage4_root / "intraday" / "cache" / "vanguard_v25_short_signals.parquet"
     if ref_v25_p.is_file():
         ref_v25 = pd.read_parquet(ref_v25_p)
-        chk_v25 = v25_sig_df[v25_sig_df["ml_z"] >= V25_DEFAULT_ML_THR]
+        v25_ref_thr = float(v25_live_meta.get("ml_thr_short", V25_DEFAULT_ML_THR))
+        chk_v25 = v25_sig_df[v25_sig_df["ml_z"] >= v25_ref_thr]
         if len(chk_v25) != len(ref_v25):
             raise SuperCoreRefreshError(f"V2.5 parity mismatch: {len(chk_v25)} != {len(ref_v25)}")
         cmp_v25 = ref_v25[["d", "sym", "ret_exec", "ml_z"]].rename(columns={"sym": "symbol"}).merge(
@@ -1670,7 +1678,9 @@ def install_supercore_from_stage4(
         },
         "intraday_architecture": {
             "champion_v2_be": "V2 Short (28f LGB+Cat+5s Gate) + IB native be_a50_f10 (+5.0% arm -> +1.0% STP lock)",
-            "antislip_v25_short": "V2.5 Short (55f Opt-IV + AlphaPilot LGB+Cat+5s Gate) + be_a50_f10",
+            "antislip_v25_short": (
+                f"V2.5 Short ({len(v25_live_meta['feats_short'])}f Opt-IV + AlphaPilot LGB+Cat+5s Gate) + be_a50_f10"
+            ),
             "stored_ml_z_floor": INTRADAY_ML_Z_FLOOR,
             "v2_default_ml_thr": V2_DEFAULT_ML_THR,
             "v25_default_ml_thr": V25_DEFAULT_ML_THR,
@@ -1755,6 +1765,68 @@ def install_supercore_from_stage4(
 # ---------------------------------------------------------------------------
 
 
+def _next_us_trading_day(d: dt.date) -> dt.date:
+    """Return the next US stock market trading day strictly after `d`."""
+    cbq_src = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser() / "src"
+    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
+        sys.path.insert(0, str(cbq_src))
+    try:
+        from cb_quant import ib_data  # type: ignore[import-not-found]
+
+        def _is_td(day_d: dt.date) -> bool:
+            return bool(ib_data.is_trading_day(day_d.strftime("%Y%m%d")))
+    except Exception:
+        def _is_td(day_d: dt.date) -> bool:
+            return day_d.weekday() < 5
+
+    cur = d + dt.timedelta(days=1)
+    for _ in range(15):
+        if _is_td(cur):
+            return cur
+        cur += dt.timedelta(days=1)
+    return d + dt.timedelta(days=1)
+
+
+def _sync_model_meta_dates(
+    *,
+    cache_dir: Path,
+    hub_root: Path | None,
+    latest_signal_date: str | None = None,
+    trading_days: int | None = None,
+    latest_macro_date: str | None = None,
+    latest_intraday_date: str | None = None,
+    latest_v2_short_signal_date: str | None = None,
+    latest_v25_short_signal_date: str | None = None,
+) -> None:
+    """Synchronize freshness date fields in `supercore_model_meta.json` after incremental refresh."""
+    meta_p = cache_dir / "supercore_model_meta.json"
+    if not meta_p.is_file():
+        return
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(meta, dict):
+        return
+    meta["generated_at_utc"] = _utc_now()
+    if latest_signal_date:
+        meta["latest_signal_date"] = latest_signal_date
+        dr = meta.get("date_range")
+        if isinstance(dr, dict):
+            dr["end_date"] = latest_signal_date
+            if trading_days is not None and trading_days > 0:
+                dr["trading_days"] = int(trading_days)
+    if latest_macro_date:
+        meta["latest_macro_date"] = latest_macro_date
+    if latest_intraday_date:
+        meta["latest_intraday_date"] = latest_intraday_date
+    if latest_v2_short_signal_date:
+        meta["latest_v2_short_signal_date"] = latest_v2_short_signal_date
+    if latest_v25_short_signal_date:
+        meta["latest_v25_short_signal_date"] = latest_v25_short_signal_date
+    _publish_to_cache_and_hub(meta, "supercore_model_meta.json", cache_dir=cache_dir, hub_root=hub_root)
+
+
 def _build_incremental_alphapilot_features(
     *,
     raw_dir: Path,
@@ -1765,13 +1837,29 @@ def _build_incremental_alphapilot_features(
     cutoff_date: dt.date | None = None,
     tradesize_min_date: pd.Timestamp | None = None,
     max_treasury_lag_cal_days: int = 5,
+    include_next_td: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Build strictly PIT AlphaPilot stock features & Treasury/Macro D-1 panel on `apex_panel_keys` calendar."""
-    cal_ts = sorted(pd.to_datetime(apex_panel_keys["date"]).dt.normalize().unique())
+    """Build strictly PIT AlphaPilot stock features & Treasury/Macro D-1 panel on `apex_panel_keys` calendar.
+
+    When `include_next_td` is supplied (strictly > latest observed trading day), appends one causal next-trading-day
+    effective row computed strictly from `<= latest_obs_date` (or `<= cutoff_date`) EOD inputs so live 09:35 ET
+    morning inference on T+1 reads true D-1 (not D-2) features with zero lookahead.
+    """
+    obs_cal_ts = sorted(pd.to_datetime(apex_panel_keys["date"]).dt.normalize().unique())
     if cutoff_date is not None:
-        cal_ts = [t for t in cal_ts if pd.Timestamp(t).date() <= cutoff_date]
-    if not cal_ts:
+        obs_cal_ts = [t for t in obs_cal_ts if pd.Timestamp(t).date() <= cutoff_date]
+    if not obs_cal_ts:
         raise SuperCoreRefreshError("Empty calendar in _build_incremental_alphapilot_features")
+    obs_calendar_dates = [pd.Timestamp(t).date() for t in obs_cal_ts]
+    eff_raw_cutoff = cutoff_date if cutoff_date is not None else obs_calendar_dates[-1]
+
+    next_ts_norm: pd.Timestamp | None = None
+    if include_next_td is not None:
+        cand_next = pd.Timestamp(include_next_td).normalize()
+        if cand_next > obs_cal_ts[-1]:
+            next_ts_norm = cand_next
+
+    cal_ts = list(obs_cal_ts) + ([next_ts_norm] if next_ts_norm is not None else [])
     calendar_dates = [pd.Timestamp(t).date() for t in cal_ts]
     cal_index = pd.DatetimeIndex(cal_ts, name="date")
     apex_symbols = sorted(apex_panel_keys["symbol"].astype(str).unique().tolist())
@@ -1793,27 +1881,28 @@ def _build_incremental_alphapilot_features(
 
     # Freshness audit on raw AlphaPilot Treasury trade_date (prevent silent stale ffill)
     tr_dates_s = pd.to_datetime(treasury_df["trade_date"], errors="coerce").dropna()
-    if cutoff_date is not None:
-        tr_dates_s = tr_dates_s[tr_dates_s.dt.date <= cutoff_date]
+    tr_dates_s = tr_dates_s[tr_dates_s.dt.date <= eff_raw_cutoff]
     if tr_dates_s.empty:
         raise SuperCoreRefreshError("AlphaPilot treasury_1d_us has no valid trade_date rows (fail-closed)")
     tr_raw_max = tr_dates_s.max().date()
-    ref_d_prev = calendar_dates[-2] if len(calendar_dates) >= 2 else calendar_dates[-1]
+    ref_d_prev = obs_calendar_dates[-2] if len(obs_calendar_dates) >= 2 else obs_calendar_dates[-1]
     min_ok_tr_date = ref_d_prev - dt.timedelta(days=int(max_treasury_lag_cal_days))
     if tr_raw_max < min_ok_tr_date:
         raise SuperCoreRefreshError(
             f"AlphaPilot treasury_1d_us stale: raw_max={tr_raw_max.isoformat()} < required>={min_ok_tr_date.isoformat()} "
-            f"(latest_td={calendar_dates[-1].isoformat()}, prev_td={ref_d_prev.isoformat()})"
+            f"(latest_td={obs_calendar_dates[-1].isoformat()}, prev_td={ref_d_prev.isoformat()})"
         )
 
-    # 1. Treasury & Macro strictly D-1
-    tm_d1 = build_treasury_macro_d1(treasury_df, macro_df, calendar_dates, cutoff_date=cutoff_date)
+    # 1. Treasury & Macro strictly D-1 (raw inputs capped <= eff_raw_cutoff; shifted onto next_ts_norm causally)
+    tm_d1 = build_treasury_macro_d1(treasury_df, macro_df, calendar_dates, cutoff_date=eff_raw_cutoff)
 
     # 2. Insider & SUE strictly PIT
     wc = wide_close.copy()
     wv = wide_vol.copy()
     wc.index = pd.to_datetime(wc.index).normalize()
     wv.index = pd.to_datetime(wv.index).normalize()
+    wc = wc[wc.index <= pd.Timestamp(eff_raw_cutoff)]
+    wv = wv[wv.index <= pd.Timestamp(eff_raw_cutoff)]
     wc_a = wc.reindex(index=cal_index, columns=apex_symbols)
     wv_a = wv.reindex(index=cal_index, columns=apex_symbols)
     adv20_d1 = (wc_a * wv_a).rolling(20, min_periods=10).mean().shift(1)
@@ -1825,9 +1914,9 @@ def _build_incremental_alphapilot_features(
         apex_symbols,
         adv20_d1_wide=adv20_d1,
         drawdown60_d1_wide=dd60_d1,
-        cutoff_date=cutoff_date,
+        cutoff_date=eff_raw_cutoff,
     )
-    fg_sue = build_earnings_sue_features(earnings_df, calendar_dates, apex_symbols, cutoff_date=cutoff_date)
+    fg_sue = build_earnings_sue_features(earnings_df, calendar_dates, apex_symbols, cutoff_date=eff_raw_cutoff)
 
     # 3. Trade-size microstructure strictly D-1 (max window 60td + 1td lag -> 180 calendar days buffer is exact)
     kline_dir = raw_dir / "kline_1d_us"
@@ -1851,8 +1940,7 @@ def _build_incremental_alphapilot_features(
         kdf["date"] = pd.to_datetime(kdf["datetime"]).dt.normalize()
         if tradesize_min_date is not None:
             kdf = kdf[kdf["date"] >= min_kline_ts]
-        if cutoff_date is not None:
-            kdf = kdf[kdf["date"] <= pd.Timestamp(cutoff_date)]
+        kdf = kdf[kdf["date"] <= pd.Timestamp(eff_raw_cutoff)]
         if not kdf.empty:
             kl_parts.append(kdf[["date", "coin", "close", "volume", "trade_count", "vwap"]])
 
@@ -1869,12 +1957,16 @@ def _build_incremental_alphapilot_features(
     adj_ret_wide = wc_a.pct_change(fill_method=None)
     fg_ts = build_tradesize_features_from_wide(dv_wide, tc_wide, adj_ret_wide)
 
-    # Assemble long stock table matching apex_panel_keys
+    # Assemble long stock table matching apex_panel_keys (+ causal next_ts_norm keys for live morning D-1)
     keys = apex_panel_keys[["date", "symbol"]].copy()
     keys["date"] = pd.to_datetime(keys["date"]).dt.normalize()
     keys["symbol"] = keys["symbol"].astype(str)
-    if cutoff_date is not None:
-        keys = keys[keys["date"] <= pd.Timestamp(cutoff_date)].reset_index(drop=True)
+    keys = keys[keys["date"] <= pd.Timestamp(eff_raw_cutoff)].reset_index(drop=True)
+    if next_ts_norm is not None:
+        last_obs_syms = sorted(keys.loc[keys["date"] == obs_cal_ts[-1], "symbol"].unique().tolist())
+        if last_obs_syms:
+            next_keys = pd.DataFrame({"date": next_ts_norm, "symbol": last_obs_syms})
+            keys = pd.concat([keys, next_keys], ignore_index=True)
 
     d_pos = {ts: i for i, ts in enumerate(cal_index)}
     s_pos = {s: j for j, s in enumerate(apex_symbols)}
@@ -1887,7 +1979,7 @@ def _build_incremental_alphapilot_features(
             arr = wdf.to_numpy(dtype=np.float32)
             stock_orth[col] = arr[ti, si]
 
-    # 4. One-sided PIT quality veto (causal forward-fill of quarterly SEC filings <= target_date)
+    # 4. One-sided PIT quality veto (causal forward-fill of quarterly SEC filings <= eff_raw_cutoff)
     s3_cols = [
         "date",
         "symbol",
@@ -1900,8 +1992,7 @@ def _build_incremental_alphapilot_features(
     s3 = stage3_orth_panel[s3_cols].copy()
     s3["date"] = pd.to_datetime(s3["date"]).dt.normalize()
     s3["symbol"] = s3["symbol"].astype(str)
-    if cutoff_date is not None:
-        s3 = s3[s3["date"] <= pd.Timestamp(cutoff_date)]
+    s3 = s3[s3["date"] <= pd.Timestamp(eff_raw_cutoff)]
 
     # Align s3 fundamentals onto keys with strictly causal per-symbol ffill
     s3_merged = keys.merge(s3.drop_duplicates(["date", "symbol"], keep="last"), on=["date", "symbol"], how="left")
@@ -2022,8 +2113,12 @@ def run_overnight_refresh(
             target_dates = [d for d in all_panel_dates if d.strftime("%Y-%m-%d") > max_existing_d]
 
         # Build strictly PIT AlphaPilot stock features & Treasury/Macro D-1
+        # Extend internal D-1 panels by +1 US trading day (`next_td_ts`) computed strictly from <= latest_apex_d EOD
+        # so live 09:35 ET morning inference on T+1 reads true D-1 (not D-2) features with zero lookahead.
         s3_orth = pd.read_parquet(s3_p)
-        ts_min_date = min(target_dates) if target_dates else pd.Timestamp(latest_apex_d)
+        latest_apex_ts = pd.Timestamp(latest_apex_d).normalize()
+        next_td_ts = pd.Timestamp(_next_us_trading_day(latest_apex_ts.date())).normalize()
+        ts_min_date = min(target_dates) if target_dates else latest_apex_ts
         stock_orth, tm_d1, treasury_raw_max = _build_incremental_alphapilot_features(
             raw_dir=raw_dir,
             apex_panel_keys=apex_panel[["date", "symbol"]],
@@ -2032,15 +2127,17 @@ def run_overnight_refresh(
             stage3_orth_panel=s3_orth,
             cutoff_date=cutoff_dt,
             tradesize_min_date=ts_min_date,
+            include_next_td=next_td_ts,
         )
 
-        # Persist fresh strictly-D-1 orthogonal & Opt-IV panels into cache_dir/internal/ for downstream post_close!
+        # Persist fresh strictly-D-1 orthogonal & Opt-IV panels (including next_td_ts) into cache_dir/internal/
         internal_dir = cache_dir / "internal"
         internal_dir.mkdir(parents=True, exist_ok=True)
         _atomic_to_parquet(stock_orth, internal_dir / "alphapilot_stock_orth_d1.parquet")
         _atomic_to_parquet(tm_d1.reset_index(), internal_dir / "market_treasury_macro_d1.parquet")
 
         internal_oiv_p = internal_dir / "opt_iv_stock_d1.parquet"
+        internal_mkt_iv_p = internal_dir / "market_opt_iv_d1.parquet"
         oiv_cols_avail = [c for c in OPT_IV_STOCK_COLS if c in s3_orth.columns]
         if internal_oiv_p.is_file():
             oiv_hist = pd.read_parquet(internal_oiv_p)
@@ -2052,20 +2149,38 @@ def run_overnight_refresh(
         oiv_need_dates = sorted(
             set(target_dates)
             | {d for d in all_panel_dates if pd.isna(max_oiv_ts) or d > max_oiv_ts}
+            | {next_td_ts}
         )
         wide_iv_feats: dict[str, pd.DataFrame] | None = None
         if oiv_need_dates:
             wc_cut = wide_close.copy()
             wc_cut.index = pd.to_datetime(wc_cut.index).normalize()
-            if cutoff_dt is not None:
-                wc_cut = wc_cut[wc_cut.index <= pd.Timestamp(cutoff_dt)]
-            _, wide_iv_feats, _ = _build_opt_iv_features_for_refresh(
-                wc_cut,
+            wc_cut = wc_cut[wc_cut.index <= latest_apex_ts]
+            # Append one NaN-close row at next_td_ts so `.shift(1)` in _build_opt_iv_features_for_refresh
+            # materializes the strictly causal D-1 row for T+1 morning 09:35 ET without reading any T+1 prices.
+            wc_ext = wc_cut.reindex(wc_cut.index.union(pd.DatetimeIndex([next_td_ts])))
+            mkt_iv_ext, wide_iv_feats, _ = _build_opt_iv_features_for_refresh(
+                wc_ext,
                 apex_cache_dir / "raw_cboe",
                 min_stock_date=min(oiv_need_dates),
             )
+            mkt_iv_ext.index.name = "date"
+            _atomic_to_parquet(mkt_iv_ext.reset_index(), internal_mkt_iv_p)
+
             oiv_need_set = set(oiv_need_dates)
-            oiv_new = apex_panel[apex_panel["date"].isin(oiv_need_set)][["date", "symbol"]].drop_duplicates().copy()
+            oiv_obs_keys = apex_panel[apex_panel["date"].isin(oiv_need_set)][["date", "symbol"]].drop_duplicates()
+            latest_syms = sorted(
+                apex_panel.loc[apex_panel["date"] == latest_apex_ts, "symbol"].astype(str).unique().tolist()
+            )
+            if latest_syms:
+                next_oiv_keys = pd.DataFrame({"date": next_td_ts, "symbol": latest_syms})
+                oiv_new = (
+                    next_oiv_keys.copy()
+                    if oiv_obs_keys.empty
+                    else pd.concat([oiv_obs_keys, next_oiv_keys], ignore_index=True).drop_duplicates(["date", "symbol"])
+                )
+            else:
+                oiv_new = oiv_obs_keys.copy()
             for col in OPT_IV_STOCK_COLS:
                 wdf_o = wide_iv_feats[col]
                 ls_o = wdf_o.loc[wdf_o.index.isin(oiv_need_set)].stack().rename(col).reset_index()
@@ -2084,8 +2199,9 @@ def run_overnight_refresh(
         elif not internal_oiv_p.is_file():
             _atomic_to_parquet(oiv_hist, internal_oiv_p)
 
-        # Build updated macro gate table
-        macro_new = _build_macro_gate_df(tm_d1, iv_d1, start_date=OVERNIGHT_START_DATE)
+        # Build updated macro gate table (strictly <= latest_apex_d, excluding T+1 morning-only row)
+        tm_d1_obs = tm_d1[tm_d1.index <= latest_apex_ts]
+        macro_new = _build_macro_gate_df(tm_d1_obs, iv_d1, start_date=OVERNIGHT_START_DATE)
         if cutoff_dt is not None:
             macro_new = macro_new[macro_new["date"] <= cutoff_dt.isoformat()].reset_index(drop=True)
 
@@ -2145,13 +2261,22 @@ def run_overnight_refresh(
                 ov_merged, "supercore_overnight_signals.parquet", cache_dir=cache_dir, hub_root=hub_root
             )
             latest_sig_out = str(ov_merged["date"].max())
+            ov_trading_days = int(ov_merged["date"].nunique())
         else:
             latest_sig_out = max_existing_d or latest_apex_d
+            ov_trading_days = int(ov_old["date"].nunique()) if not ov_old.empty else None
 
         _publish_to_cache_and_hub(
             macro_new, "supercore_macro_gate_d1.parquet", cache_dir=cache_dir, hub_root=hub_root
         )
         latest_macro_out = str(macro_new["date"].max())
+        _sync_model_meta_dates(
+            cache_dir=cache_dir,
+            hub_root=hub_root,
+            latest_signal_date=latest_sig_out,
+            trading_days=ov_trading_days,
+            latest_macro_date=latest_macro_out,
+        )
 
         # Automatically sync supercore_fundamental_signals.parquet when BOTH fund_v1 models AND walk-forward OOS seed exist
         # (100% isolated from supercore_overnight_signals.parquet; never backfills history with last-fold weights!)
@@ -2666,6 +2791,13 @@ def run_post_close_refresh(
             )
 
         latest_intra_iso = _norm_iso(str(v25_hist["d"].max()))
+        _sync_model_meta_dates(
+            cache_dir=cache_dir,
+            hub_root=hub_root,
+            latest_intraday_date=latest_intra_iso,
+            latest_v2_short_signal_date=str(v2_sig_df["d"].max()) if not v2_sig_df.empty else None,
+            latest_v25_short_signal_date=str(v25_sig_df["d"].max()) if not v25_sig_df.empty else None,
+        )
         _record_status(
             cache_dir=cache_dir,
             hub_root=hub_root,

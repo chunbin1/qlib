@@ -316,3 +316,200 @@ def test_post_close_incremental_appender_idempotent_and_exact_causal(tmp_path: P
         wf_day["z_ref"] = z_full.loc[wf_day.index]
         chk = d_sig_sh.merge(wf_day[["sym", "z_ref"]], on="sym")
         assert np.max(np.abs(chk["ml_z"].to_numpy() - chk["z_ref"].to_numpy())) <= 1e-6
+
+
+def test_v25_short_excludes_all_slow_insider_features_and_short_only_smoke(tmp_path: Path) -> None:
+    m = _load_v25()
+    # 1. Verify resolve_v25_feature_lists strips ALL ins_* features from feats_short while retaining SUE/ATS/Opt-IV
+    df_cols = pd.DataFrame(
+        {
+            "d": ["20240102", "20240103"],
+            "sym": ["AAPL", "MSFT"],
+            "gap_z": [2.5, 3.0],
+            "opt_beta_skew_60": [0.1, -0.1],
+            "opt_vix": [16.0, 17.0],
+            "sue_std_8q": [1.2, -0.5],
+            "ats_ratio_5_60": [0.3, -0.2],
+            "pit_fragile_score": [0.0, 3.0],
+            "ins_csuite_dump_60d": [0.0, 12.0],
+            "ins_buy_owners_60d": [1.0, 0.0],
+            "ins_cluster_buy_60d": [0.0, 0.0],
+            "ins_csuite_buy_60d": [13.0, 0.0],
+            "ins_net_dollar_to_dv_90d": [0.02, -0.05],
+            "ins_dip_cluster_buy": [0.0, 0.0],
+            "ins_officer_fresh_buy_decay": [1.1, 0.0],
+            "mkt_b1": [0.001, -0.002],
+        }
+    )
+    feats_short, feats_long, _ = m.resolve_v25_feature_lists(df_cols)
+    assert not any(c.startswith("ins_") for c in feats_short), f"Leaked ins_* in feats_short: {feats_short}"
+    for keep in ("opt_beta_skew_60", "sue_std_8q", "ats_ratio_5_60", "pit_fragile_score"):
+        assert keep in feats_short
+    # LONG retains AlphaPilot features cleanly
+    assert "sue_std_8q" in feats_long
+
+    # 2. 1-fold smoke test of run_v25_short_clean_training inside tmp_path
+    rng = np.random.default_rng(99)
+    dates = [d.strftime("%Y%m%d") for d in pd.bdate_range("2022-01-03", "2023-03-31")]
+    rows = []
+    for d in dates:
+        for k, sym in enumerate(("AAPL", "MSFT", "NVDA", "AMD", "META", "TSLA")):
+            jit = float(rng.normal(0.0, 0.15))
+            rows.append({
+                "d": d, "sym": sym, "open_1d": 100.0, "open_0940": 100.5, "prev_c": 99.0,
+                "vol20": 0.02 + 0.002 * (k % 3), "dv20": 8e7 + 1e7 * k, "beta60": 1.0 + 0.1 * k, "rvol5": 2.0 + abs(jit),
+                "gap": 0.05 + 0.005 * k, "gap_z": 3.2 + 0.2 * k + jit,
+                "cloc5": 0.15 + 0.05 * (k % 3), "b1_ret": -0.005 - 0.001 * k,
+                "b1_z": -0.25 - 0.1 * k + jit, "rel_b1": -0.004 - 0.001 * k, "mkt_b1": 0.001 * jit,
+                "mom_5d": 0.04 + 0.005 * k, "mom_20d": 0.05 + 0.005 * k, "mom_60d": 0.02 + 0.01 * jit,
+                "pos_20d": 0.85 + 0.02 * (k % 3), "tug_5d": jit,
+                "fb_sent_20d": 0.1 + 0.05 * jit, "earn_pead_score": 0.1 * k,
+                "m5_late_early_diff_20d_fill": jit * 0.01, "m5_amihud_20d_fill": abs(jit) * 0.01,
+                "pre_cnt": 0.0, "pre_qm": 0.0, "pre_qmin": 0.0, "pre_qmax": 0.0,
+                "pre_fbm": 0.0, "pre_earn": 0.0, "pre_anal": 0.0,
+                "spy_mom_20d": 0.01, "spy_vol_20d": 0.012, "qqq_spy_rel_20d": 0.005,
+                "spx_breadth_50": 0.60, "spx_cs_disp_20d": 0.02,
+                "opt_vrp": 3.0, "opt_vix": 18.0, "opt_beta_skew_60": 0.01 + 0.01 * jit,
+                "sue_std_8q": float(rng.normal(0.0, 1.0)),
+                "ats_ratio_5_60": float(rng.normal(0.0, 0.5)),
+                "pit_fragile_score": float(k % 4),
+                "ins_buy_owners_60d": float(k % 3),
+                "ins_cluster_buy_60d": float(k % 2),
+                "ins_csuite_buy_60d": float(10.0 * (k % 2)),
+                "ins_csuite_dump_60d": float(12.0 * ((k + 1) % 2)),
+                "ins_net_dollar_to_dv_90d": 0.01 * jit,
+                "ins_dip_cluster_buy": float(k % 2),
+                "is_event_0940": True, "news_ok": True,
+                "sh_0940_20": float(rng.normal(0.004, 0.012)),
+                "ret_sh_ib_be_a50_f10": float(rng.normal(0.005, 0.011)),
+            })
+    enr_p = tmp_path / "enr_short.parquet"
+    pd.DataFrame(rows).to_parquet(enr_p, index=False)
+    out_dir = tmp_path / "short_out"
+    models_dir = tmp_path / "short_models"
+
+    diag = m.run_v25_short_clean_training(
+        enr_p, out_dir, models_dir, embargo_td=5, epochs=2, seeds=(42, 102), smoke_folds=1
+    )
+    assert diag["n_ins_feats_short"] == 0
+    assert not any(c.startswith("ins_") for c in diag["feats_short"])
+    assert (out_dir / "v25_short_clean_preds_wf.parquet").is_file()
+    assert (out_dir / "v25_short_clean_diagnostics.json").is_file()
+    for fn in ("vanguard_v25_short_lgb.txt", "vanguard_v25_short_cat.cbm", "vanguard_v25_short_gate_5s.pt", "vanguard_v25_live_meta.json"):
+        assert (models_dir / fn).is_file()
+
+
+def test_morning_0935_v25_short_and_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    """Offline test for daily_refresh.run_morning_0935(use_v25_short=True): D-1 merge, scaling, and fail-closed checks."""
+    import json
+    import torch
+    import lightgbm as lgb
+    from catboost import CatBoostRegressor
+    import us_centurion.daily_refresh as dr
+
+    m = _load_v25()
+    base_feats = [
+        "gap", "gap_z", "abs_gap_z", "b1_ret", "b1_z", "rel_b1", "rvol5", "cloc5",
+        "vol20", "log_dv20", "beta60", "pre_cnt", "pre_qm", "pre_qmin", "pre_qmax", "mom_5d", "pos_20d",
+    ]
+    base_mkt = ["spy_mom_20d", "spy_vol_20d", "qqq_spy_rel_20d", "spx_breadth_50", "spx_cs_disp_20d", "mkt_b1"]
+    feats_short = base_feats + ["opt_beta_dvix_60", "sue_std_8q"]
+    mkt_cols = base_mkt + ["opt_vix", "yc_2s10s"]
+    mkt_scale = [1.0] * len(base_mkt) + [20.0, 1.0]
+
+    # Build tiny synthetic models in isolated supercore_models dir
+    rng = np.random.default_rng(7)
+    x_tr = rng.normal(0.0, 1.0, size=(32, len(feats_short))).astype(np.float32)
+    y_tr = (0.01 * x_tr[:, 0] + rng.normal(0.0, 0.005, size=32)).astype(np.float32)
+
+    sc_models = tmp_path / "sc_models"
+    sc_models.mkdir()
+    lgb_m = lgb.train({"objective": "regression", "verbose": -1, "num_leaves": 4}, lgb.Dataset(x_tr, label=y_tr), num_boost_round=4)
+    lgb_m.save_model(str(sc_models / "vanguard_v25_short_lgb.txt"))
+    cat_m = CatBoostRegressor(iterations=4, depth=2, verbose=False, random_seed=7, allow_writing_files=False)
+    cat_m.fit(x_tr, y_tr)
+    cat_m.save_model(str(sc_models / "vanguard_v25_short_cat.cbm"))
+    net = m.CenturionEventGateNet(len(feats_short), len(mkt_cols), d_model=32, nhead=4, dropout=0.25)
+    torch.save({"d_feat": len(feats_short), "d_mkt": len(mkt_cols), "states": [net.state_dict()]}, sc_models / "vanguard_v25_short_gate_5s.pt")
+    (sc_models / "vanguard_v25_live_meta.json").write_text(
+        json.dumps({
+            "feats_short": feats_short,
+            "mkt_cols": mkt_cols,
+            "mkt_scale_div": mkt_scale,
+            "ml_thr_short": -9.0,
+            "short_exit": {"name": "be_a50_f10", "arm1": 0.05, "param1": 0.01},
+        }),
+        encoding="utf-8",
+    )
+
+    # Build isolated supercore_cache internal D-1 panels (pre-populated with effective date 2026-12-23 from 2026-12-22 EOD)
+    sc_cache = tmp_path / "sc_cache"
+    internal = sc_cache / "internal"
+    internal.mkdir(parents=True)
+    hub_dir = tmp_path / "hub"
+    (hub_dir / "silver" / "regime").mkdir(parents=True)
+
+    hist_rows = []
+    for k in range(15):
+        dk = f"202612{k + 1:02d}"
+        for s_i in range(4):
+            hist_rows.append({"d": dk, "sym": f"S{s_i}", "pred_cat_short": 0.001 * s_i, "pred_lgb_short": 0.001 * s_i, "pred_gate_short": 0.001 * s_i})
+    pd.DataFrame(hist_rows).to_parquet(internal / "v25_short_wf_hist.parquet", index=False)
+    pd.DataFrame([
+        {"date": pd.Timestamp("2026-12-22"), "symbol": "S0", "opt_beta_dvix_60": 0.99},
+        {"date": pd.Timestamp("2026-12-23"), "symbol": "S0", "opt_beta_dvix_60": 0.15},
+        {"date": pd.Timestamp("2026-12-23"), "symbol": "S1", "opt_beta_dvix_60": -0.10},
+    ]).to_parquet(internal / "opt_iv_stock_d1.parquet", index=False)
+    pd.DataFrame([
+        {"date": pd.Timestamp("2026-12-22"), "symbol": "S0", "sue_std_8q": 9.9},
+        {"date": pd.Timestamp("2026-12-23"), "symbol": "S0", "sue_std_8q": 1.2},
+        {"date": pd.Timestamp("2026-12-23"), "symbol": "S1", "sue_std_8q": -0.8},
+    ]).to_parquet(internal / "alphapilot_stock_orth_d1.parquet", index=False)
+    # Hub market_opt_iv_d1 only goes up to 2026-12-22; internal/market_opt_iv_d1 has 2026-12-23 true D-1 row and must take precedence
+    pd.DataFrame({"opt_vix": [25.0]}, index=pd.DatetimeIndex([pd.Timestamp("2026-12-22")], name="date")).to_parquet(
+        hub_dir / "silver" / "regime" / "market_opt_iv_d1.parquet"
+    )
+    pd.DataFrame([{"date": pd.Timestamp("2026-12-22"), "opt_vix": 25.0}, {"date": pd.Timestamp("2026-12-23"), "opt_vix": 18.0}]).to_parquet(
+        internal / "market_opt_iv_d1.parquet", index=False
+    )
+    pd.DataFrame([{"date": pd.Timestamp("2026-12-22"), "yc_2s10s": 0.10}, {"date": pd.Timestamp("2026-12-23"), "yc_2s10s": 0.35}]).to_parquet(
+        internal / "market_treasury_macro_d1.parquet", index=False
+    )
+
+    # Build live 09:35 bars JSON for 2026-12-23 (next morning after 2026-12-22 post_close)
+    cent_cache = tmp_path / "cent_cache"
+    cent_cache.mkdir()
+    bars = []
+    for s_i, sym in enumerate(("S0", "S1")):
+        row = {c: 0.0 for c in base_feats + base_mkt}
+        row.update({
+            "sym": sym, "bar_date": "2026-12-23", "prev_feature_date": "2026-12-22",
+            "open_1d": 100.0, "open_0940": 102.0, "gap": 0.05, "gap_z": 3.5, "vol20": 0.02,
+            "dv20": 1e8, "rvol5": 2.5, "b1_ret": -0.01, "pre_cnt": 0, "pre_qm": 0.0, "pre_qmin": 0.0,
+            "pre_qmax": 0.0, "mom_5d": 0.05, "pos_20d": 0.8, "cloc5": 0.2, "is_event_0940": True, "news_ok": True,
+        })
+        bars.append(row)
+    bars_p = tmp_path / "bars_20261223.json"
+    bars_p.write_text(json.dumps(bars), encoding="utf-8")
+
+    monkeypatch.setattr(dr, "CACHE_DIR", cent_cache)
+    monkeypatch.setattr(dr, "SUPERCORE_CACHE_DIR", sc_cache)
+    monkeypatch.setattr(dr, "SUPERCORE_MODELS_DIR", sc_models)
+    monkeypatch.setattr(dr, "US_HUB_V1_DIR", hub_dir)
+
+    res = dr.run_morning_0935(as_of="2026-12-23", bars_json=str(bars_p), live_strict=True, use_v25_short=True)
+    assert res["model_source"] == "vanguard_v25_short"
+    assert res["use_v25_short"] is True
+    assert res["use_vanguard_short"] is False
+    assert len(res["candidates"]) == 2
+    assert res["candidates"][0]["be_arm_pct"] == 0.05
+    assert res["candidates"][0]["be_lock_pct"] == 0.01
+    assert res["candidates"][0]["ib_exit_name"] == "be_a50_f10"
+    assert (cent_cache / "live_v25_short_morning_signals.json").is_file()
+
+    # Fail-closed check: even a 1-day stale D-1 panel (missing 2026-12-23, only having 2026-12-22 D-2 row) must raise StaleSignalError!
+    pd.DataFrame([{"date": pd.Timestamp("2026-12-22"), "yc_2s10s": 0.10}]).to_parquet(
+        internal / "market_treasury_macro_d1.parquet", index=False
+    )
+    with pytest.raises(dr.StaleSignalError, match="20261223"):
+        dr.run_morning_0935(as_of="2026-12-23", bars_json=str(bars_p), live_strict=True, use_v25_short=True)

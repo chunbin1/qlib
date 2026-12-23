@@ -90,6 +90,148 @@ def test_insider_strict_filing_date_lag_and_ignores_transaction_date() -> None:
         assert diff == 0.0
 
 
+def test_insider_clean_rules_batch_dedup_see_remarks_min25k_and_fresh_decay_pit() -> None:
+    """Verify all 5 clean-insider rules + strict PIT truncation invariance (max_diff == 0.0)."""
+    cal = _sample_calendar(90)
+    rows = [
+        # 1. SPG-style batch plan: 3 non-officer directors buying same tx_date & rounded price -> ALL excluded
+        {
+            "symbol": "SPG", "filing_date": cal[4], "transaction_date": cal[3], "code": "P",
+            "shares": 1000.0, "price": 100.001, "owner_cik": "D1", "owner": "Dir 1",
+            "officer": False, "director": True, "direct": True, "title": "Director",
+        },
+        {
+            "symbol": "SPG", "filing_date": cal[4], "transaction_date": cal[3], "code": "P",
+            "shares": 1200.0, "price": 100.004, "owner_cik": "D2", "owner": "Dir 2",
+            "officer": False, "director": True, "direct": True, "title": "Chairman",
+        },
+        {
+            "symbol": "SPG", "filing_date": cal[4], "transaction_date": cal[3], "code": "P",
+            "shares": 1500.0, "price": 99.999, "owner_cik": "D3", "owner": "Dir 3",
+            "officer": False, "director": True, "direct": True, "title": None,
+        },
+        # 2. ROL-style affiliated-entity double count: same (sym, tx_date, round(price,2), shares)
+        #    Direct officer row MUST win over indirect non-officer entity, counted ONCE ($200k, not $400k)
+        {
+            "symbol": "ROL", "filing_date": cal[5], "transaction_date": cal[4], "code": "P",
+            "shares": 2000.0, "price": 100.00, "owner_cik": "T1", "owner": "Rollins Trust",
+            "officer": False, "director": False, "direct": False, "title": None,
+        },
+        {
+            "symbol": "ROL", "filing_date": cal[5], "transaction_date": cal[4], "code": "P",
+            "shares": 2000.0, "price": 100.00, "owner_cik": "O1", "owner": "Exec Rollins",
+            "officer": True, "director": True, "direct": True, "title": "See Remarks",
+        },
+        # 3. ETN/CRH/BRK.B-style "See Remarks" officer + symbolic <$25k noise buy
+        #    a) $10k symbolic buy MUST be ignored
+        {
+            "symbol": "ETN", "filing_date": cal[3], "transaction_date": cal[2], "code": "P",
+            "shares": 50.0, "price": 200.0, "owner_cik": "E0", "owner": "Small Buyer",
+            "officer": True, "director": False, "direct": True, "title": "See Remarks",
+        },
+        #    b) $200k pure officer buy with title="See Remarks" MUST be detected & trigger fresh decay!
+        {
+            "symbol": "ETN", "filing_date": cal[10], "transaction_date": cal[9], "code": "P",
+            "shares": 1000.0, "price": 200.0, "owner_cik": "E1", "owner": "True Exec",
+            "officer": True, "director": False, "direct": True, "title": "See Remarks below.",
+        },
+        #    c) Future filing on cal[40] (after cutoff=cal[30]) to verify strict truncation invariance
+        {
+            "symbol": "ETN", "filing_date": cal[40], "transaction_date": cal[39], "code": "P",
+            "shares": 1500.0, "price": 200.0, "owner_cik": "E2", "owner": "Future Exec",
+            "officer": True, "director": False, "direct": True, "title": "CFO",
+        },
+        # 4. Mixed buy+sell symbol (MIX): insider sell on cal[8], then officer $300k buy on cal[12]
+        #    -> ins_csuite_buy_60d discounted by 0.5; ins_officer_fresh_buy_decay MUST stay 0.0 (not pure buy!)
+        {
+            "symbol": "MIX", "filing_date": cal[8], "transaction_date": cal[7], "code": "S",
+            "shares": 1000.0, "price": 100.0, "owner_cik": "M0", "owner": "Seller",
+            "officer": False, "director": True, "direct": True, "title": "Director",
+        },
+        {
+            "symbol": "MIX", "filing_date": cal[12], "transaction_date": cal[11], "code": "P",
+            "shares": 3000.0, "price": 100.0, "owner_cik": "M1", "owner": "Exec Buyer",
+            "officer": True, "director": False, "direct": True, "title": "See Remarks",
+        },
+        # 5. Cross-filing-date duplicate + cross-filing-date batch test for strict causal truncation invariance:
+        #    Two directors file on cal[15], 3rd director files on cal[35] (> cutoff cal[30])
+        {
+            "symbol": "XFD", "filing_date": cal[15], "transaction_date": cal[14], "code": "P",
+            "shares": 500.0, "price": 100.0, "owner_cik": "X1", "owner": "Dir X1",
+            "officer": False, "director": True, "direct": True, "title": "Director",
+        },
+        {
+            "symbol": "XFD", "filing_date": cal[15], "transaction_date": cal[14], "code": "P",
+            "shares": 600.0, "price": 100.0, "owner_cik": "X2", "owner": "Dir X2",
+            "officer": False, "director": True, "direct": True, "title": "Director",
+        },
+        {
+            "symbol": "XFD", "filing_date": cal[35], "transaction_date": cal[14], "code": "P",
+            "shares": 700.0, "price": 100.0, "owner_cik": "X3", "owner": "Dir X3",
+            "officer": False, "director": True, "direct": True, "title": "Director",
+        },
+    ]
+    ins = pd.DataFrame(rows)
+    syms = ["SPG", "ROL", "ETN", "MIX", "XFD"]
+    full = build_insider_features(ins, cal, syms, clean_mode=True)
+
+    # SPG: batch plan of 3 non-officer directors -> completely filtered (0 buyers, 0 net dollar, 0 decay)
+    assert float(full["ins_buy_owners_60d"]["SPG"].max()) == 0.0
+    assert float(full["ins_csuite_buy_60d"]["SPG"].max()) == 0.0
+    assert float(full["ins_net_dollar_to_dv_90d"]["SPG"].abs().max()) == 0.0
+    assert float(full["ins_officer_fresh_buy_decay"]["SPG"].max()) == 0.0
+
+    # ROL: deduplicated to 1 officer buyer with $200k (NOT $400k!), effective at next_td(cal[5]) == cal[6]
+    assert full["ins_buy_owners_60d"]["ROL"].iloc[5] == 0.0
+    assert full["ins_buy_owners_60d"]["ROL"].iloc[6] == 1.0
+    assert np.isclose(full["ins_csuite_buy_60d"]["ROL"].iloc[6], np.log1p(200_000.0), atol=1e-4)
+    assert np.isclose(full["ins_net_dollar_to_dv_90d"]["ROL"].iloc[6], np.log1p(200_000.0), atol=1e-4)
+
+    # ETN: <$25k buy on cal[3] ignored; "See Remarks" $200k officer buy on cal[10] effective ONLY at cal[11]
+    assert (full["ins_buy_owners_60d"]["ETN"].iloc[:11] == 0.0).all()
+    assert full["ins_buy_owners_60d"]["ETN"].iloc[11] == 1.0
+    assert np.isclose(full["ins_csuite_buy_60d"]["ETN"].iloc[11], np.log1p(200_000.0), atol=1e-4)
+    # Fresh buy decay: impulse log1p(2.0) at idx=11, decays by exp(-age/15.0), and cleanly zeros stale tail
+    expected_imp = np.log1p(200_000.0 / 1e5)
+    assert full["ins_officer_fresh_buy_decay"]["ETN"].iloc[10] == 0.0
+    assert np.isclose(full["ins_officer_fresh_buy_decay"]["ETN"].iloc[11], expected_imp, atol=1e-5)
+    assert np.isclose(
+        full["ins_officer_fresh_buy_decay"]["ETN"].iloc[26],
+        expected_imp * np.exp(-15.0 / 15.0),
+        atol=1e-5,
+    )
+    # ROL $200k impulse at idx=6 must decay below zero-floor (0.01) to exact 0.0 by idx=85 (age=79td)
+    assert full["ins_officer_fresh_buy_decay"]["ROL"].iloc[85] == 0.0
+
+    # MIX: trailing 60d sell exists -> ins_csuite_buy_60d discounted by 0.5 & fresh_buy_decay == 0.0
+    assert full["ins_buy_owners_60d"]["MIX"].iloc[13] == 1.0
+    assert np.isclose(full["ins_csuite_buy_60d"]["MIX"].iloc[13], 0.5 * np.log1p(300_000.0), atol=1e-4)
+    assert full["ins_officer_fresh_buy_decay"]["MIX"].iloc[13] == 0.0
+
+    # Strict PIT truncation invariance at cutoff = cal[30] across ALL symbols & ALL FG_INSIDER_COLS
+    trunc = build_insider_features(ins, cal[:31], syms, cutoff_date=cal[30], clean_mode=True)
+    for k in FG_INSIDER_COLS:
+        a = full[k].iloc[:31].to_numpy(dtype=np.float64)
+        b = trunc[k].to_numpy(dtype=np.float64)
+        max_diff = float(np.nanmax(np.abs(a - b)))
+        assert max_diff == 0.0, f"PIT truncation drift in {k}: {max_diff}"
+
+    # Verify default (`clean_mode=False`) strictly preserves legacy production distribution
+    legacy = build_insider_features(ins, cal, syms)
+    # SPG 3 non-officer directors are retained under legacy mode (3 buyers, not 0)
+    assert legacy["ins_buy_owners_60d"]["SPG"].iloc[5] == 3.0
+    # ROL affiliated pair is NOT deduplicated under legacy mode (2 buyers, $400k net)
+    assert legacy["ins_buy_owners_60d"]["ROL"].iloc[6] == 2.0
+    # ETN "See Remarks" officer is missed by legacy regex (`ins_csuite_buy_60d == 0.0`) and <$25k buy is counted at cal[4]
+    assert legacy["ins_buy_owners_60d"]["ETN"].iloc[4] == 1.0
+    assert float(legacy["ins_csuite_buy_60d"]["ETN"].iloc[11]) == 0.0
+    legacy_trunc = build_insider_features(ins, cal[:31], syms, cutoff_date=cal[30])
+    for k in FG_INSIDER_COLS:
+        a = legacy[k].iloc[:31].to_numpy(dtype=np.float64)
+        b = legacy_trunc[k].to_numpy(dtype=np.float64)
+        assert float(np.nanmax(np.abs(a - b))) == 0.0
+
+
 def test_earnings_sue_next_td_effective_and_split_invariant() -> None:
     cal = _sample_calendar(120)
     # Simulate NVDA pre-split (5.80 vs 5.14) and post-10:1-split (0.65 vs 0.60)

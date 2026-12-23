@@ -75,6 +75,21 @@ APEX_CACHE = Path(
     os.environ.get("CBQ_US_APEX_CACHE_DIR", "").strip()
     or "~/.qlib/us_apex_cache"
 ).expanduser()
+SUPERCORE_CACHE_DIR = Path(
+    os.environ.get("CBQ_US_SUPERCORE_CACHE_DIR", "").strip()
+    or os.environ.get("SUPERCORE_CACHE_DIR", "").strip()
+    or "~/.qlib/us_supercore_cache"
+).expanduser()
+SUPERCORE_MODELS_DIR = Path(
+    os.environ.get("CBQ_US_SUPERCORE_MODELS_DIR", "").strip()
+    or os.environ.get("SUPERCORE_MODELS_DIR", "").strip()
+    or "~/.qlib/us_supercore_models"
+).expanduser()
+US_HUB_V1_DIR = Path(
+    os.environ.get("CBQ_US_HUB_ROOT", "").strip()
+    or os.environ.get("US_DATA_HUB_V1_ROOT", "").strip()
+    or str(DEFAULT_US_HUB_V1_DIR)
+).expanduser()
 LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
 ET = ZoneInfo("America/New_York")
 CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
@@ -332,6 +347,120 @@ def run_post_close(
     return res
 
 
+def _pick_panel_date_le(avail_dates: list[str], target_d: str, *, panel_name: str, live_strict: bool) -> str:
+    """选取严格 <= target_d 的最新面板日期。
+
+    - 当 `live_strict=True`（实盘/模拟盘早盘 09:35 ET）时，**严格要求精确命中 `target_d`**（由前一日盘后
+      `us_supercore/daily_refresh.py --mode overnight` 预生成的真 D-1 生效行），拒绝静默降级为 D-2 造成信号漂移；
+    - 当 `live_strict=False`（离线历史回放）时，取最新 `<= target_d` 的记录。
+    """
+    cands = [d for d in avail_dates if d <= target_d]
+    if not cands:
+        raise ValueError(f"V2.5 正交面板 {panel_name} 在 {target_d} 及之前无可用记录（fail-closed）")
+    matched = cands[-1]
+    if live_strict and matched != target_d:
+        raise StaleSignalError(
+            f"V2.5 正交面板 {panel_name} 缺少目标交易日 {target_d} 的真 D-1 生效行"
+            f"（当前最新仅到 {matched}，拒绝静默退回 D-2，请先运行 us_supercore overnight 刷新）"
+        )
+    return matched
+
+
+def _attach_v25_d1_features_for_morning(
+    day_df: pd.DataFrame,
+    target_d: str,
+    feats_short: list[str],
+    mkt_cols: list[str],
+    *,
+    live_strict: bool,
+) -> pd.DataFrame:
+    """为 V2.5 早盘 09:35 推理挂接严格 D-1 滞后的 Opt-IV 与 AlphaPilot 正交特征（fail-closed）。"""
+    out = day_df.copy()
+    internal_dir = SUPERCORE_CACHE_DIR / "internal"
+    need_stock_cols = [c for c in feats_short if c not in out.columns or out[c].isna().all()]
+    need_mkt_cols = [c for c in mkt_cols if c not in out.columns or out[c].isna().all()]
+
+    def _norm_panel_dates(df: pd.DataFrame) -> pd.Series:
+        if "d" in df.columns:
+            return df["d"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+        if "date" in df.columns:
+            return pd.to_datetime(df["date"]).dt.strftime("%Y%m%d")
+        return pd.to_datetime(df.index).strftime("%Y%m%d")
+
+    def _merge_stock_panel(path: Path, panel_name: str) -> None:
+        nonlocal out
+        if not need_stock_cols:
+            return
+        if not path.is_file():
+            return
+        import pyarrow.parquet as pq
+
+        avail_cols = set(pq.read_schema(path).names)
+        pull = [c for c in need_stock_cols if c in avail_cols]
+        if not pull:
+            return
+        sym_col = "symbol" if "symbol" in avail_cols else ("sym" if "sym" in avail_cols else None)
+        d_col = "d" if "d" in avail_cols else ("date" if "date" in avail_cols else None)
+        if sym_col is None or d_col is None:
+            raise ValueError(f"V2.5 面板 {panel_name} 缺少日期或标的列: {path}")
+        pdf = pd.read_parquet(path, columns=[d_col, sym_col, *pull])
+        pdf["_d8"] = _norm_panel_dates(pdf)
+        matched_d = _pick_panel_date_le(
+            sorted(pdf["_d8"].dropna().unique().tolist()), target_d, panel_name=panel_name, live_strict=live_strict
+        )
+        sub = (
+            pdf[pdf["_d8"] == matched_d][[sym_col, *pull]]
+            .rename(columns={sym_col: "sym"})
+            .drop_duplicates("sym", keep="last")
+        )
+        drop_dup = [c for c in pull if c in out.columns]
+        if drop_dup:
+            out = out.drop(columns=drop_dup)
+        out = out.merge(sub, on="sym", how="left")
+
+    def _merge_mkt_panel(path: Path, panel_name: str) -> None:
+        nonlocal out
+        if not need_mkt_cols:
+            return
+        if not path.is_file():
+            return
+        pdf = pd.read_parquet(path)
+        pull = [c for c in need_mkt_cols if c in pdf.columns]
+        if not pull:
+            return
+        d8 = _norm_panel_dates(pdf)
+        pdf = pdf.copy()
+        pdf["_d8"] = d8.to_numpy()
+        matched_d = _pick_panel_date_le(
+            sorted(pdf["_d8"].dropna().unique().tolist()), target_d, panel_name=panel_name, live_strict=live_strict
+        )
+        row = pdf[pdf["_d8"] == matched_d].iloc[-1]
+        for c in pull:
+            out[c] = np.float32(row[c]) if pd.notna(row[c]) else np.float32(np.nan)
+
+    oiv_p = internal_dir / "opt_iv_stock_d1.parquet"
+    if not oiv_p.is_file():
+        oiv_p = US_HUB_V1_DIR / "silver" / "fundamentals" / "stage3_orthogonal_panel.parquet"
+    ap_stock_p = internal_dir / "alphapilot_stock_orth_d1.parquet"
+    mkt_iv_p = internal_dir / "market_opt_iv_d1.parquet"
+    if not mkt_iv_p.is_file():
+        mkt_iv_p = US_HUB_V1_DIR / "silver" / "regime" / "market_opt_iv_d1.parquet"
+    ap_mkt_p = internal_dir / "market_treasury_macro_d1.parquet"
+
+    _merge_stock_panel(oiv_p, "opt_iv_stock_d1")
+    _merge_stock_panel(ap_stock_p, "alphapilot_stock_orth_d1")
+    _merge_mkt_panel(mkt_iv_p, "market_opt_iv_d1")
+    _merge_mkt_panel(ap_mkt_p, "market_treasury_macro_d1")
+
+    missing_req = [c for c in dict.fromkeys(feats_short + mkt_cols) if c not in out.columns]
+    if missing_req:
+        raise ValueError(f"V2.5 早盘推理缺少必填 D-1 特征列（fail-closed）：{missing_req}")
+    all_nan_mkt = [c for c in mkt_cols if pd.to_numeric(out[c], errors="coerce").isna().all()]
+    if all_nan_mkt:
+        raise ValueError(f"V2.5 早盘推理大盘状态列全为 NaN（fail-closed）：{all_nan_mkt}")
+    return out
+
+
 def run_morning_0935(
     as_of: str | None = None,
     bars_json: str | None = None,
@@ -339,30 +468,65 @@ def run_morning_0935(
     live_strict: bool = False,
     include_vanguard_long: bool = False,
     use_vanguard_short: bool = False,
+    use_v25_short: bool = False,
 ) -> dict[str, Any]:
     """早盘 09:35 ET 秒级因果推理：严格仅用 < D 历史分布做因果扩展 Z-score；live_strict=True 时严禁回退历史面板。
 
     - 当 `include_vanguard_long=True` 时，加载 `vanguard_*` 双态实盘权重同时输出 `SHORT` 与 `S_Long_CatRev`（兼容旧 `L_DipHammer`）候选；
-    - 当 `use_vanguard_short=True`（且 `include_vanguard_long=False`）时，加载 `vanguard_live_meta.json` + `vanguard_preds_wf.parquet` + `vanguard_short_*` 仅推理输出 `V2_ShortOnly` `SHORT` 候选；
+    - 当 `use_v25_short=True`（且 `include_vanguard_long=False`）时，加载 `us_supercore_models/vanguard_v25_*`（49 维去脏抗滑点空头）+ `us_supercore_cache/internal/v25_short_wf_hist.parquet` 仅输出 `V2.5_Short` 候选；
+    - 当 `use_vanguard_short=True`（且 `include_vanguard_long=False` 且 `use_v25_short=False`）时，加载 `vanguard_live_meta.json` + `vanguard_preds_wf.parquet` + `vanguard_short_*` 仅推理输出 `V2_ShortOnly` `SHORT` 候选；
     - 若某行 `news_ok` 为 `False`，严格屏蔽依赖新闻状态的 `S2` 与 `S_Long_CatRev` / `L_DipHammer` 候选。
     """
     t0 = time.time()
-    eff_v2_short = bool(use_vanguard_short and not include_vanguard_long)
-    use_vanguard_models = bool(include_vanguard_long or eff_v2_short)
+    eff_v25_short = bool(use_v25_short and not include_vanguard_long)
+    eff_v2_short = bool(use_vanguard_short and not include_vanguard_long and not eff_v25_short)
+    use_vanguard_models = bool(include_vanguard_long or eff_v2_short or eff_v25_short)
     mode_fn = (
         "live_vanguard_morning_signals.json"
         if include_vanguard_long
-        else ("live_vanguard_short_morning_signals.json" if eff_v2_short else "live_centurion_morning_signals.json")
+        else (
+            "live_v25_short_morning_signals.json"
+            if eff_v25_short
+            else ("live_vanguard_short_morning_signals.json" if eff_v2_short else "live_centurion_morning_signals.json")
+        )
     )
-    if use_vanguard_models:
+    model_source = (
+        "vanguard_v2_dual"
+        if include_vanguard_long
+        else (
+            "vanguard_v25_short"
+            if eff_v25_short
+            else ("vanguard_v2_short" if eff_v2_short else "centurion_legacy_short")
+        )
+    )
+    mkt_scale_div: list[float] | None = None
+    if eff_v25_short:
+        v_meta_p = SUPERCORE_MODELS_DIR / "vanguard_v25_live_meta.json"
+        if not v_meta_p.is_file():
+            raise FileNotFoundError(
+                f"缺少 Vanguard V2.5 实盘权重元数据 {v_meta_p}，请先安装 us_supercore 49 维 V2.5 模型"
+            )
+        v_meta = json.loads(v_meta_p.read_text(encoding="utf-8"))
+        feats_short: list[str] = list(v_meta["feats_short"])
+        feats_long: list[str] = []
+        mkt_cols = list(v_meta["mkt_cols"])
+        raw_scale = v_meta.get("mkt_scale_div")
+        if raw_scale is not None:
+            mkt_scale_div = [float(x) for x in raw_scale]
+            if len(mkt_scale_div) != len(mkt_cols):
+                raise ValueError(
+                    f"vanguard_v25_live_meta.json 中 mkt_scale_div 长度 ({len(mkt_scale_div)}) != mkt_cols ({len(mkt_cols)})"
+                )
+        feats_0940 = feats_short
+    elif use_vanguard_models:
         v_meta_p = MODELS_DIR / "vanguard_live_meta.json"
         if not v_meta_p.is_file():
             raise FileNotFoundError(
                 f"缺少 Vanguard 实盘权重元数据 {v_meta_p}，请先运行 04_build_and_train_vanguard.py"
             )
         v_meta = json.loads(v_meta_p.read_text(encoding="utf-8"))
-        feats_short: list[str] = list(v_meta["feats_short"])
-        feats_long: list[str] = list(v_meta["feats_long"]) if include_vanguard_long else []
+        feats_short = list(v_meta["feats_short"])
+        feats_long = list(v_meta["feats_long"]) if include_vanguard_long else []
         mkt_cols = list(v_meta["mkt_cols"])
         feats_0940 = feats_short
     else:
@@ -376,17 +540,20 @@ def run_morning_0935(
         mkt_cols = list(meta["mkt_cols"])
 
     ev_p = CACHE_DIR / "intraday_event_panel.parquet"
-    pi_p = CACHE_DIR / ("vanguard_preds_wf.parquet" if use_vanguard_models else "preds_intraday_wf.parquet")
-    if use_vanguard_models and not pi_p.is_file():
-        # 兼容尚未执行过新版 us_hub_v1 sync 的历史环境：仅当当前 CACHE_DIR 位于默认 us_hub_v1 内时回退读旧缓存
-        try:
-            in_default_hub = CACHE_DIR.resolve().is_relative_to(DEFAULT_US_HUB_V1_DIR.resolve())
-        except Exception:
-            in_default_hub = False
-        legacy_vp = DEFAULT_LEGACY_CACHE_DIR / "vanguard_preds_wf.parquet"
-        if in_default_hub and legacy_vp.is_file():
-            pi_p = legacy_vp
-    if not ev_p.is_file() or not pi_p.is_file():
+    if eff_v25_short:
+        pi_p = SUPERCORE_CACHE_DIR / "internal" / "v25_short_wf_hist.parquet"
+    else:
+        pi_p = CACHE_DIR / ("vanguard_preds_wf.parquet" if use_vanguard_models else "preds_intraday_wf.parquet")
+        if use_vanguard_models and not pi_p.is_file():
+            # 兼容尚未执行过新版 us_hub_v1 sync 的历史环境：仅当当前 CACHE_DIR 位于默认 us_hub_v1 内时回退读旧缓存
+            try:
+                in_default_hub = CACHE_DIR.resolve().is_relative_to(DEFAULT_US_HUB_V1_DIR.resolve())
+            except Exception:
+                in_default_hub = False
+            legacy_vp = DEFAULT_LEGACY_CACHE_DIR / "vanguard_preds_wf.parquet"
+            if in_default_hub and legacy_vp.is_file():
+                pi_p = legacy_vp
+    if (not bars_json and not ev_p.is_file()) or not pi_p.is_file():
         raise FileNotFoundError(f"缺少日内缓存 ({ev_p} / {pi_p})")
 
     if live_strict and not bars_json:
@@ -405,11 +572,8 @@ def run_morning_0935(
                 "source": "live_bars_json",
                 "include_vanguard_long": bool(include_vanguard_long),
                 "use_vanguard_short": eff_v2_short,
-                "model_source": (
-                    "vanguard_v2_dual"
-                    if include_vanguard_long
-                    else ("vanguard_v2_short" if eff_v2_short else "centurion_legacy_short")
-                ),
+                "use_v25_short": eff_v25_short,
+                "model_source": model_source,
                 "candidates": [],
                 "elapsed_sec": round(time.time() - t0, 2),
                 "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -461,18 +625,26 @@ def run_morning_0935(
 
     candidates: list[dict[str, Any]] = []
     if not day_df.empty:
+        if eff_v25_short:
+            day_df = _attach_v25_d1_features_for_morning(
+                day_df, target_d, feats_0940, mkt_cols, live_strict=live_strict
+            )
         all_needed_cols = list(dict.fromkeys(feats_0940 + feats_long + mkt_cols))
         for c in all_needed_cols:
             if c not in day_df.columns:
                 day_df[c] = 0.0
-            day_df[c] = day_df[c].fillna(0.0).astype(np.float32)
+            day_df[c] = pd.to_numeric(day_df[c], errors="coerce").fillna(0.0).astype(np.float32)
 
         if "news_ok" in day_df.columns:
             news_ok_s = day_df["news_ok"].fillna(False).astype(bool)
         else:
             news_ok_s = pd.Series(True, index=day_df.index, dtype=bool)
 
-        mkt_940 = np.clip(day_df[mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
+        if mkt_scale_div is not None:
+            scale_arr = np.asarray(mkt_scale_div, dtype=np.float32)
+            mkt_940 = np.clip(day_df[mkt_cols].to_numpy(dtype=np.float32) / scale_arr[None, :], -5.0, 5.0)
+        else:
+            mkt_940 = np.clip(day_df[mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
         train_mod = _load_module("train_02", US_CENTURION_DIR / "02_train_centurion_colab.py")
 
         def _predict_ensemble(feat_cols: list[str], lgb_path: Path, cat_path: Path, gate_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -576,12 +748,20 @@ def run_morning_0935(
             import pyarrow.parquet as pq
 
             vmod = _load_module("vanguard_04", US_CENTURION_DIR / "04_build_and_train_vanguard.py")
-            p_cat_s, p_lgb_s, p_gate_s = _predict_ensemble(
-                feats_0940,
-                MODELS_DIR / "vanguard_short_lgb.txt",
-                MODELS_DIR / "vanguard_short_cat.cbm",
-                MODELS_DIR / "vanguard_short_gate_5s.pt",
-            )
+            if eff_v25_short:
+                p_cat_s, p_lgb_s, p_gate_s = _predict_ensemble(
+                    feats_0940,
+                    SUPERCORE_MODELS_DIR / "vanguard_v25_short_lgb.txt",
+                    SUPERCORE_MODELS_DIR / "vanguard_v25_short_cat.cbm",
+                    SUPERCORE_MODELS_DIR / "vanguard_v25_short_gate_5s.pt",
+                )
+            else:
+                p_cat_s, p_lgb_s, p_gate_s = _predict_ensemble(
+                    feats_0940,
+                    MODELS_DIR / "vanguard_short_lgb.txt",
+                    MODELS_DIR / "vanguard_short_cat.cbm",
+                    MODELS_DIR / "vanguard_short_gate_5s.pt",
+                )
             avail_vh_cols = set(pq.read_schema(pi_p).names)
             want_vh_cols = [
                 c
@@ -635,7 +815,7 @@ def run_morning_0935(
                 day_df["ml_z_long"] = np.full(len(day_df), -99.0, dtype=np.float32)
 
             masks = vmod.compute_vanguard_trigger_masks(day_df)
-            ml_thr_sh = float(v_meta.get("ml_thr_short", -0.20))
+            ml_thr_sh = float(v_meta.get("ml_thr_short", 0.50 if eff_v25_short else -0.20))
             ml_thr_lg = float(v_meta.get("ml_thr_long", 0.15))
 
             raw_items: list[dict[str, Any]] = []
@@ -657,7 +837,7 @@ def run_morning_0935(
                     if ok
                 )
                 leg_tag = "S2_Overheat" if bool(masks["c_s2"].loc[idx]) else ("S3_ExtGap" if bool(masks["c_s3"].loc[idx]) else "S1_BadNews")
-                raw_items.append({
+                cand_item: dict[str, Any] = {
                     "symbol": str(r["sym"]),
                     "side": "SHORT",
                     "trigger": legs,
@@ -674,7 +854,13 @@ def run_morning_0935(
                     "trail_giveback": float(v_meta.get("short_trail_giveback", 0.0)),
                     "vwap_arm_pct": float(v_meta.get("short_vwap_arm_pct", 0.0)),
                     "vwap_min_time": str(v_meta.get("short_vwap_min_time", "09:40")),
-                })
+                }
+                if eff_v25_short:
+                    short_exit_meta = v_meta.get("short_exit") if isinstance(v_meta.get("short_exit"), dict) else {}
+                    cand_item["be_arm_pct"] = float(short_exit_meta.get("arm1", v_meta.get("be_arm_pct", 0.05)))
+                    cand_item["be_lock_pct"] = float(short_exit_meta.get("param1", v_meta.get("be_lock_pct", 0.01)))
+                    cand_item["ib_exit_name"] = str(short_exit_meta.get("name", v_meta.get("ib_exit_name", "be_a50_f10")))
+                raw_items.append(cand_item)
 
             if include_vanguard_long:
                 is_catrev = long_mode == "s_long_catrev"
@@ -740,11 +926,8 @@ def run_morning_0935(
         "source": "live_bars_json" if bars_json else "intraday_event_panel",
         "include_vanguard_long": bool(include_vanguard_long),
         "use_vanguard_short": eff_v2_short,
-        "model_source": (
-            "vanguard_v2_dual"
-            if include_vanguard_long
-            else ("vanguard_v2_short" if eff_v2_short else "centurion_legacy_short")
-        ),
+        "use_v25_short": eff_v25_short,
+        "model_source": model_source,
         "candidates": candidates,
         "elapsed_sec": round(time.time() - t0, 2),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -763,6 +946,7 @@ def main() -> None:
     parser.add_argument("--live-strict", action="store_true", help="实盘/模拟盘严格模式：要求实时 bars_json 且拒绝历史回退")
     parser.add_argument("--include-vanguard-long", action="store_true", help="启用 Vanguard 双态模式（同时输出 SHORT 与 S_Long_CatRev/L_DipHammer LONG 候选）")
     parser.add_argument("--use-vanguard-short", action="store_true", help="启用 Vanguard V2 纯做空模式（使用 vanguard_short_* 与 vanguard_preds_wf 仅输出 SHORT 候选）")
+    parser.add_argument("--use-v25-short", action="store_true", help="启用 Vanguard V2.5 49维去脏抗滑点纯做空模式（使用 us_supercore_models/vanguard_v25_short_* 与 v25_short_wf_hist）")
     parser.add_argument("--skip-apex-refresh", action="store_true", help="跳过前置 us_apex_cache 刷新")
     args = parser.parse_args()
 
@@ -784,6 +968,7 @@ def main() -> None:
                 live_strict=bool(args.live_strict),
                 include_vanguard_long=bool(args.include_vanguard_long),
                 use_vanguard_short=bool(args.use_vanguard_short),
+                use_v25_short=bool(args.use_v25_short),
             )
     if post_close_ok and os.environ.get("QLIB_SKIP_SIGNAL_HEALTH") != "1":
         try:

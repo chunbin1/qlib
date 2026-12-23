@@ -608,6 +608,7 @@ def test_overnight_persists_internal_panels_for_post_close_without_static_stage4
     (cache_dir / "internal").mkdir(parents=True, exist_ok=True)
     prod_ov = pd.read_parquet(DEFAULT_SUPERCORE_CACHE_DIR / "supercore_overnight_signals.parquet")
     common_dates = sorted(d for d in prod_ov["date"].unique() if d in m5_iso_set)
+    assert len(common_dates) >= 3, "Need >=3 overlapping overnight & 5m dates"
     recent_dates = common_dates[-3:]
     target_iso = recent_dates[-1]
     target_ymd = target_iso.replace("-", "")
@@ -649,4 +650,119 @@ def test_overnight_persists_internal_panels_for_post_close_without_static_stage4
     )
     assert r_pc["ok"] is True
     assert r_pc["latest_intraday_date"] == target_iso
+
+
+def test_overnight_and_v25_inference_compatible_with_clean_33f_and_trimmed_short_models(tmp_path: Path) -> None:
+    """Verify `_infer_overnight_models_on_dates` seamlessly supports 33f (`ins_officer_fresh_buy_decay`)
+    checkpoints AND `_predict_intraday_short_single_day` seamlessly supports trimmed 0-insider `v25_short`."""
+    import lightgbm as lgb
+    from catboost import CatBoostRegressor
+    from us_supercore.daily_refresh import MASTERFactorGateNet
+    from us_centurion.experiments.stage4_vanguard_v25 import CenturionEventGateNet
+
+    models_dir = tmp_path / "models_33f"
+    rng = np.random.default_rng(202612)
+
+    # 1. Synthetic g0/g3 trees + 33f g5 MASTER-Gate including `ins_officer_fresh_buy_decay`
+    tree_feats = ["idio_mom_120d", "fip_cont_60d", "opt_beta_skew_60"]
+    X_tr = rng.uniform(-1, 1, size=(120, len(tree_feats))).astype(np.float32)
+    y_tr = rng.normal(0.0, 0.05, size=120).astype(np.float32)
+    for gname in ("s4_g0_optiv_h40", "s4_g3_optiv_h20"):
+        gdir = models_dir / gname
+        gdir.mkdir(parents=True, exist_ok=True)
+        m_lgb = lgb.LGBMRegressor(n_estimators=5, num_leaves=4, min_child_samples=5, random_state=42, n_jobs=1, verbose=-1)
+        m_lgb.fit(X_tr, y_tr)
+        m_lgb.booster_.save_model(str(gdir / "lgb_seed0.txt"))
+        m_cat = CatBoostRegressor(iterations=5, depth=3, random_seed=42, thread_count=1, verbose=0, allow_writing_files=False)
+        m_cat.fit(X_tr, y_tr)
+        m_cat.save_model(str(gdir / "cat_seed0.cbm"))
+        (gdir / "trees_meta.json").write_text(
+            json.dumps({"tree_spec": [[f, 1] for f in tree_feats]}), encoding="utf-8"
+        )
+
+    mg_spec = [
+        ("idio_mom_120d", 1),
+        ("fip_cont_60d", 1),
+        ("opt_beta_skew_60", 1),
+        ("ins_buy_owners_60d", 1),
+        ("ins_csuite_buy_60d", 1),
+        ("ins_csuite_dump_60d", -1),
+        ("ins_officer_fresh_buy_decay", 1),
+    ]
+    mkt_cols = ["spy_mom_20d", "ust_2y"]
+    net = MASTERFactorGateNet(d_feat=len(mg_spec), d_mkt=len(mkt_cols))
+    g5_dir = models_dir / "s4_g5_ap_full_h20"
+    g5_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "state_dicts": [{k: v.detach().cpu() for k, v in net.state_dict().items()}],
+            "mono_spec": mg_spec,
+            "feat_cols": [f for f, _ in mg_spec],
+            "mkt_cols": mkt_cols,
+            "train_start_date": "2026-01-01",
+        },
+        g5_dir / "master_gate_5s.pt",
+    )
+
+    dates = pd.bdate_range("2026-01-05", periods=25)
+    t_day = dates[-1]
+    mkt_df = pd.DataFrame(rng.normal(0, 1, size=(len(dates), len(mkt_cols))), index=dates, columns=mkt_cols, dtype=np.float32)
+    panel = pd.DataFrame(
+        [
+            {
+                "date": t_day,
+                "symbol": f"S{i:02d}",
+                "idio_mom_120d": float(rng.normal()),
+                "fip_cont_60d": float(rng.normal()),
+                "opt_beta_skew_60": float(rng.normal()),
+                "ins_buy_owners_60d": float(i % 2),
+                "ins_csuite_buy_60d": float(10.0 * (i % 2)),
+                "ins_csuite_dump_60d": 0.0,
+                "ins_officer_fresh_buy_decay": float(1.2 * (i % 2)),
+            }
+            for i in range(15)
+        ]
+    )
+    preds = _infer_overnight_models_on_dates(panel, mkt_df, [t_day], models_dir=models_dir)
+    assert len(preds) == 15
+    assert np.isfinite(preds["s4_g5_ap_full_h20_mg5"].to_numpy()).all()
+
+    # 2. Synthetic trimmed v25_short (0 ins_* cols) inference check
+    v25_feats = ["gap_z", "opt_beta_skew_60", "sue_std_8q", "ats_ratio_5_60", "pit_fragile_score"]
+    v25_mkt = ["mkt_b1", "opt_vix"]
+    Xv = rng.uniform(-1, 1, size=(80, len(v25_feats))).astype(np.float32)
+    yv = rng.normal(0.0, 0.02, size=80).astype(np.float32)
+    ml = lgb.LGBMRegressor(n_estimators=5, num_leaves=4, min_child_samples=5, random_state=7, n_jobs=1, verbose=-1).fit(Xv, yv)
+    mc = CatBoostRegressor(iterations=5, depth=3, random_seed=7, thread_count=1, verbose=0, allow_writing_files=False).fit(Xv, yv)
+    gnet = CenturionEventGateNet(len(v25_feats), len(v25_mkt))
+    lgb_p = tmp_path / "v25_lgb.txt"
+    cat_p = tmp_path / "v25_cat.cbm"
+    gate_p = tmp_path / "v25_gate.pt"
+    ml.booster_.save_model(str(lgb_p))
+    mc.save_model(str(cat_p))
+    torch.save({"d_feat": len(v25_feats), "d_mkt": len(v25_mkt), "states": [gnet.state_dict()]}, gate_p)
+
+    day_v25 = pd.DataFrame(
+        {
+            "d": ["20261221"] * 6,
+            "sym": [f"T{i}" for i in range(6)],
+            "gap_z": rng.normal(2.5, 0.5, 6),
+            "opt_beta_skew_60": rng.normal(0.0, 0.2, 6),
+            "sue_std_8q": rng.normal(0.0, 1.0, 6),
+            "ats_ratio_5_60": rng.normal(0.0, 0.3, 6),
+            "pit_fragile_score": [0.0, 1.0, 0.0, 2.0, 0.0, 3.0],
+            "mkt_b1": [0.001] * 6,
+            "opt_vix": [18.0] * 6,
+        }
+    )
+    pc, pl, pg = _predict_intraday_short_single_day(
+        day_v25,
+        feats_short=v25_feats,
+        mkt_cols=v25_mkt,
+        mkt_scale_div=[1.0, 20.0],
+        lgb_path=lgb_p,
+        cat_path=cat_p,
+        gate_path=gate_p,
+    )
+    assert np.isfinite(pc).all() and np.isfinite(pl).all() and np.isfinite(pg).all()
 

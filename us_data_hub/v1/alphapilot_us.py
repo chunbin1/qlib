@@ -45,6 +45,7 @@ FG_INSIDER_COLS: tuple[str, ...] = (
     "ins_net_dollar_to_dv_90d",
     "ins_dip_cluster_buy",
     "ins_csuite_dump_60d",
+    "ins_officer_fresh_buy_decay",
 )
 
 FG_SUE_COLS: tuple[str, ...] = (
@@ -322,12 +323,45 @@ def build_treasury_macro_d1(
 # 2. Form 4 Insider Features (fg_insider)
 # ---------------------------------------------------------------------------
 
-def is_csuite_insider(officer: Any, title: Any) -> bool:
-    """Return True if Form 4 filer is a core C-suite officer (CEO/CFO/COO/President/Chairman)."""
+def _parse_bool_flag(val: Any) -> bool | None:
+    """Parse SEC Form 4 boolean flag (returns None when missing/NaN)."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return bool(val != 0)
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "t"):
+        return True
+    if s in ("false", "0", "no", "f"):
+        return False
+    return None
+
+
+def is_csuite_insider(officer: Any, title: Any, director: Any = None) -> bool:
+    """Return True if Form 4 filer is a true executive officer.
+
+    Priority (clean PIT rule):
+    1. SEC Form 4 statutory `officer` boolean bit (`True` -> True, fixing "See Remarks" misses).
+    2. Pure non-executive directors (`officer is False` and `director is True`, e.g. outside Chairman) -> False.
+    3. Fallback regex `_CSUITE_RE` on `title` ONLY when `officer` is missing or neither officer nor pure director.
+    """
+    off_b = _parse_bool_flag(officer)
+    if off_b is True:
+        return True
+    dir_b = _parse_bool_flag(director)
+    if off_b is False and dir_b is True:
+        return False
     t = "" if title is None or (isinstance(title, float) and np.isnan(title)) else str(title)
     if _CSUITE_RE.search(t):
         return True
     return False
+
+
+def _is_legacy_csuite_title(title: Any) -> bool:
+    t = "" if title is None or (isinstance(title, float) and np.isnan(title)) else str(title)
+    return bool(_CSUITE_RE.search(t))
 
 
 def build_insider_features(
@@ -338,11 +372,42 @@ def build_insider_features(
     adv20_d1_wide: pd.DataFrame | None = None,
     drawdown60_d1_wide: pd.DataFrame | None = None,
     cutoff_date: date | None = None,
+    clean_mode: bool = False,
+    min_active_buy_dollar: float = 25_000.0,
+    fresh_buy_min_dollar: float = 100_000.0,
+    fresh_buy_half_tau_td: float = 15.0,
+    fresh_buy_zero_floor: float = 0.01,
+    mixed_sell_buy_discount: float = 0.5,
 ) -> dict[str, pd.DataFrame]:
     """Build strictly PIT Form 4 insider features aligned on `(calendar_dates, symbols)`.
 
     Every event takes effect ONLY at `effective_date = next_td_strictly_after(filing_date)`.
-    `transaction_date` is completely ignored for PIT alignment.
+    `transaction_date` is NEVER used for PIT alignment (only used as an event-identity key for
+    causal batch-plan filtering and affiliated-entity deduplication under `clean_mode=True`).
+
+    By default `clean_mode=False` preserves the exact legacy distribution used to train the
+    frozen production overnight `s4_g5_ap_full_h20` model (preventing rank-tie distribution shift).
+
+    Under `clean_mode=True` (opt-in research / clean-retrain mode):
+    1. True executive officer detection via Form 4 `bool(officer)` (+ non-director `_CSUITE_RE` fallback),
+       fixing `"See Remarks"` misses (e.g. ETN/CRH/BRK.B) and excluding outside directors.
+    2. Causal batch-plan filter: within each `(symbol, tx_date, round(price, 2))` buy group ordered by
+       `eff_idx`, once cumulative unique buyer count reaches `>= 3`, non-officer (`officer=False`) rows
+       at that `eff_idx` and onward are excluded (removes SPG 11-director dividend reinvestment plans
+       with 100% truncation invariance `max_diff == 0.0`).
+    3. Causal affiliated-entity deduplication: non-batch rows are deduplicated on
+       `(symbol, code, tx_date, round(price, 2), shares)` sorted by
+       `(_eff_idx asc, _is_officer desc, _is_direct desc, _owner_key asc)` (fixes ROL double counting
+       while maintaining strict `max_diff == 0.0` truncation invariance).
+    4. Symbolic noise filter: single open-market buy orders `< $25,000` are excluded from active buys.
+    5. `ins_buy_owners_60d`: true executive (`officer=True`) unique 60-td buyer count.
+    6. `ins_csuite_buy_60d`: `log1p(60d deduplicated officer buy $)`, discounted by `mixed_sell_buy_discount`
+       (`0.5`) when any open-market insider sale (`code='S'`) occurred in the trailing 60 trading days.
+    7. `ins_csuite_dump_60d`: true executive (`officer=True`) sell dump when `ins_buy_owners_60d == 0`.
+    8. `ins_net_dollar_to_dv_90d`: 90-td net dollar flow from deduplicated, non-batch, `>= $25k` buys minus sells.
+    9. `ins_officer_fresh_buy_decay`: causal exponential decay (`exp(-age_td / 15.0)`) of pure-buy
+       officer impulses `log1p(daily_officer_buy / 1e5)` injected at `eff_idx` when daily officer buys
+       `>= $100,000` AND zero open-market insider sells occurred in the trailing 60 trading days.
     """
     n_td = len(calendar_dates)
     n_sym = len(symbols)
@@ -353,6 +418,7 @@ def build_insider_features(
     csuite_buy_60d = np.zeros((n_td, n_sym), dtype=np.float32)
     net_dollar_90d = np.zeros((n_td, n_sym), dtype=np.float64)
     csuite_dump_60d = np.zeros((n_td, n_sym), dtype=np.float32)
+    fresh_buy_decay = np.zeros((n_td, n_sym), dtype=np.float32)
 
     df = insider_df
     if len(df) > 0:
@@ -365,49 +431,100 @@ def build_insider_features(
             sub["shares"] = pd.to_numeric(sub["shares"], errors="coerce")
             sub["price"] = pd.to_numeric(sub["price"], errors="coerce")
             sub = sub[(sub["shares"] > 0) & (sub["price"] > 0) & (sub["price"] < 1e6)]
-            sub["dollar"] = (sub["shares"] * sub["price"]).clip(upper=5e9)
-            sub["_eff_idx"] = [next_td_strictly_after(d, calendar_dates) for d in sub["_fd"]]
-            sub = sub[sub["_eff_idx"] < n_td]
+            if len(sub) > 0:
+                sub["dollar"] = (sub["shares"] * sub["price"]).clip(upper=5e9)
+                sub["_eff_idx"] = [next_td_strictly_after(d, calendar_dates) for d in sub["_fd"]]
+                sub = sub[sub["_eff_idx"] < n_td]
 
-            owner_cik = sub["owner_cik"].astype(str).replace({"None": "", "nan": ""})
-            owner_nm = sub["owner"].astype(str).replace({"None": "", "nan": ""})
-            sub["_owner_key"] = np.where(owner_cik.str.len() > 0, owner_cik, owner_nm)
-            sub["_is_csuite"] = [
-                is_csuite_insider(o, t) for o, t in zip(sub["officer"], sub["title"])
-            ]
+            if len(sub) > 0:
+                owner_cik = sub["owner_cik"].astype(str).replace({"None": "", "nan": "", "<NA>": ""})
+                owner_nm = sub["owner"].astype(str).replace({"None": "", "nan": "", "<NA>": ""})
+                sub["_owner_key"] = np.where(owner_cik.str.len() > 0, owner_cik, owner_nm)
 
-            for sym, grp in sub.groupby("symbol", sort=False):
-                j = sym_to_idx[sym]
-                # Daily net dollar flow (90d rolling sum)
-                daily_buy = np.zeros(n_td, dtype=np.float64)
-                daily_sell = np.zeros(n_td, dtype=np.float64)
-                daily_cs_buy = np.zeros(n_td, dtype=np.float64)
-                daily_cs_sell = np.zeros(n_td, dtype=np.float64)
+                off_col = sub["officer"] if "officer" in sub.columns else pd.Series([None] * len(sub), index=sub.index)
+                dir_col = sub["director"] if "director" in sub.columns else pd.Series([None] * len(sub), index=sub.index)
+                ttl_col = sub["title"] if "title" in sub.columns else pd.Series([""] * len(sub), index=sub.index)
 
-                # For exact 60-trading-day unique buyer / C-suite seller counts:
-                # Merge intervals [eff_idx, min(eff_idx + 59, n_td - 1)] per unique owner!
-                buy_owner_intervals: dict[str, list[tuple[int, int]]] = {}
-                cs_sell_owner_intervals: dict[str, list[tuple[int, int]]] = {}
-
-                for eff, code, dol, okey, is_cs in zip(
-                    grp["_eff_idx"].to_numpy(),
-                    grp["code"].to_numpy(),
-                    grp["dollar"].to_numpy(),
-                    grp["_owner_key"].to_numpy(),
-                    grp["_is_csuite"].to_numpy(),
-                ):
-                    eff_i = int(eff)
-                    end_i = min(eff_i + 59, n_td - 1)
-                    if code == "P":
-                        daily_buy[eff_i] += dol
-                        if is_cs:
-                            daily_cs_buy[eff_i] += dol
-                        buy_owner_intervals.setdefault(okey, []).append((eff_i, end_i))
+                if clean_mode:
+                    sub["_is_officer"] = [
+                        is_csuite_insider(o, t, d) for o, t, d in zip(off_col, ttl_col, dir_col)
+                    ]
+                    if "direct" in sub.columns:
+                        sub["_is_direct"] = [
+                            True if _parse_bool_flag(v) is None else bool(_parse_bool_flag(v))
+                            for v in sub["direct"]
+                        ]
                     else:
-                        daily_sell[eff_i] += dol
-                        if is_cs:
-                            daily_cs_sell[eff_i] += dol
-                            cs_sell_owner_intervals.setdefault(okey, []).append((eff_i, end_i))
+                        sub["_is_direct"] = True
+
+                    fd_str = [d.isoformat() for d in sub["_fd"]]
+                    if "transaction_date" in sub.columns:
+                        tx_dates = sub["transaction_date"].map(_to_date)
+                        sub["_tx_str"] = [
+                            td.isoformat() if td is not None else fds
+                            for td, fds in zip(tx_dates, fd_str)
+                        ]
+                    else:
+                        sub["_tx_str"] = fd_str
+                    sub["_price_r"] = sub["price"].round(2)
+
+                    # Step A (Strictly Causal): Filter batch-plan buys (>=3 unique owners at same
+                    # symbol, tx_date, round(price, 2) up to current eff_idx, affecting non-officers only).
+                    buy_mask = (sub["code"] == "P").to_numpy()
+                    if buy_mask.any():
+                        is_batch = np.zeros(len(sub), dtype=bool)
+                        buy_pos = np.flatnonzero(buy_mask)
+                        eff_arr = sub["_eff_idx"].to_numpy()
+                        sym_arr = sub["symbol"].to_numpy()
+                        tx_arr = sub["_tx_str"].to_numpy()
+                        px_arr = sub["_price_r"].to_numpy()
+                        okey_arr = sub["_owner_key"].to_numpy()
+                        off_arr = sub["_is_officer"].to_numpy()
+
+                        # Process buys in non-decreasing eff_idx order; group same-day filings together
+                        order = buy_pos[np.argsort(eff_arr[buy_pos], kind="mergesort")]
+                        cum_owners: dict[tuple[Any, Any, Any], set[str]] = {}
+                        n_ord = len(order)
+                        k = 0
+                        while k < n_ord:
+                            cur_eff = eff_arr[order[k]]
+                            k_end = k + 1
+                            while k_end < n_ord and eff_arr[order[k_end]] == cur_eff:
+                                k_end += 1
+                            day_slice = order[k:k_end]
+                            for idx_row in day_slice:
+                                key = (sym_arr[idx_row], tx_arr[idx_row], px_arr[idx_row])
+                                cum_owners.setdefault(key, set()).add(str(okey_arr[idx_row]))
+                            for idx_row in day_slice:
+                                if not off_arr[idx_row]:
+                                    key = (sym_arr[idx_row], tx_arr[idx_row], px_arr[idx_row])
+                                    if len(cum_owners[key]) >= 3:
+                                        is_batch[idx_row] = True
+                            k = k_end
+                        sub = sub.loc[~is_batch].copy()
+
+                    # Step B (Strictly Causal): Deduplicate affiliated-entity double counting on
+                    # (symbol, code, tx_date, round(price, 2), shares).
+                    # Sort by (_eff_idx asc, _is_officer desc, _is_direct desc, _owner_key asc)
+                    # so earlier filings are never retroactively altered by later filings (max_diff == 0.0)
+                    # while same-day filings prioritize officer=True & direct=True (fixes ROL double count).
+                    if len(sub) > 0:
+                        sub = sub.sort_values(
+                            by=["_eff_idx", "_is_officer", "_is_direct", "_owner_key"],
+                            ascending=[True, False, False, True],
+                            kind="mergesort",
+                        ).drop_duplicates(
+                            subset=["symbol", "code", "_tx_str", "_price_r", "shares"],
+                            keep="first",
+                        )
+
+                    # Step C: Drop symbolic noise buy orders (< min_active_buy_dollar)
+                    if len(sub) > 0 and min_active_buy_dollar > 0.0:
+                        sub = sub[~((sub["code"] == "P") & (sub["dollar"] < float(min_active_buy_dollar)))]
+
+                    sub["_is_csuite"] = sub["_is_officer"].astype(bool)
+                else:
+                    sub["_is_csuite"] = [_is_legacy_csuite_title(t) for t in ttl_col]
 
                 # Prefix sums for rolling 60d / 90d dollar flows
                 def _roll_sum(arr: np.ndarray, w: int) -> np.ndarray:
@@ -416,11 +533,6 @@ def build_insider_features(
                     if n_td > w:
                         res[w:] = cs[w:] - cs[:-w]
                     return res
-
-                net_dollar_90d[:, j] = _roll_sum(daily_buy - daily_sell, 90)
-                cs_buy_60 = _roll_sum(daily_cs_buy, 60)
-                cs_sell_60 = _roll_sum(daily_cs_sell, 60)
-                csuite_buy_60d[:, j] = np.log1p(np.maximum(cs_buy_60, 0.0)).astype(np.float32)
 
                 # Sweep-line union of [start, end] per unique owner -> exact unique count per day
                 def _count_unique_owners(owner_iv: dict[str, list[tuple[int, int]]]) -> np.ndarray:
@@ -440,24 +552,86 @@ def build_insider_features(
                         diff[cur_e + 1] -= 1
                     return np.cumsum(diff[:-1])
 
-                if buy_owner_intervals:
-                    buy_owners_60d[:, j] = _count_unique_owners(buy_owner_intervals).astype(np.float32)
-                if cs_sell_owner_intervals:
-                    cs_sell_cnt = _count_unique_owners(cs_sell_owner_intervals)
-                    dump_mask = (
-                        ((cs_sell_cnt >= 2) | (cs_sell_60 >= 500_000.0))
-                        & (buy_owners_60d[:, j] == 0.0)
-                    )
-                    csuite_dump_60d[:, j] = np.where(
-                        dump_mask,
-                        np.log1p(np.maximum(cs_sell_60, 0.0)),
-                        0.0,
-                    ).astype(np.float32)
+                decay_alpha = float(np.exp(-1.0 / max(float(fresh_buy_half_tau_td), 1e-6)))
+
+                for sym, grp in sub.groupby("symbol", sort=False):
+                    j = sym_to_idx[sym]
+                    daily_buy = np.zeros(n_td, dtype=np.float64)
+                    daily_sell = np.zeros(n_td, dtype=np.float64)
+                    daily_cs_buy = np.zeros(n_td, dtype=np.float64)
+                    daily_cs_sell = np.zeros(n_td, dtype=np.float64)
+
+                    buy_owner_intervals: dict[str, list[tuple[int, int]]] = {}
+                    cs_sell_owner_intervals: dict[str, list[tuple[int, int]]] = {}
+
+                    for eff, code, dol, okey, is_cs in zip(
+                        grp["_eff_idx"].to_numpy(),
+                        grp["code"].to_numpy(),
+                        grp["dollar"].to_numpy(),
+                        grp["_owner_key"].to_numpy(),
+                        grp["_is_csuite"].to_numpy(),
+                    ):
+                        eff_i = int(eff)
+                        end_i = min(eff_i + 59, n_td - 1)
+                        if code == "P":
+                            daily_buy[eff_i] += dol
+                            if is_cs:
+                                daily_cs_buy[eff_i] += dol
+                                buy_owner_intervals.setdefault(str(okey), []).append((eff_i, end_i))
+                            elif not clean_mode:
+                                buy_owner_intervals.setdefault(str(okey), []).append((eff_i, end_i))
+                        else:
+                            daily_sell[eff_i] += dol
+                            if is_cs:
+                                daily_cs_sell[eff_i] += dol
+                                cs_sell_owner_intervals.setdefault(str(okey), []).append((eff_i, end_i))
+
+                    net_dollar_90d[:, j] = _roll_sum(daily_buy - daily_sell, 90)
+                    cs_buy_60 = _roll_sum(daily_cs_buy, 60)
+                    cs_sell_60 = _roll_sum(daily_cs_sell, 60)
+                    any_sell_60 = _roll_sum(daily_sell, 60) > 0.0
+
+                    cs_buy_log = np.log1p(np.maximum(cs_buy_60, 0.0))
+                    if clean_mode and float(mixed_sell_buy_discount) < 1.0:
+                        cs_buy_log = np.where(any_sell_60, float(mixed_sell_buy_discount) * cs_buy_log, cs_buy_log)
+                    csuite_buy_60d[:, j] = cs_buy_log.astype(np.float32)
+
+                    if buy_owner_intervals:
+                        buy_owners_60d[:, j] = _count_unique_owners(buy_owner_intervals).astype(np.float32)
+                    if cs_sell_owner_intervals:
+                        cs_sell_cnt = _count_unique_owners(cs_sell_owner_intervals)
+                        dump_mask = (
+                            ((cs_sell_cnt >= 2) | (cs_sell_60 >= 500_000.0))
+                            & (buy_owners_60d[:, j] == 0.0)
+                        )
+                        csuite_dump_60d[:, j] = np.where(
+                            dump_mask,
+                            np.log1p(np.maximum(cs_sell_60, 0.0)),
+                            0.0,
+                        ).astype(np.float32)
+
+                    # Causal fresh officer pure-buy exponential decay (exp(-age_td / 15.0))
+                    # Impulse injected ONLY at eff_idx when daily_cs_buy >= $100k AND no insider sell in trailing 60d.
+                    # Truncate tiny sub-floor tail (< fresh_buy_zero_floor) causally so stale multi-year 1e-12
+                    # residuals never inflate cross-sectional rank(pct=True).
+                    pure_big_mask = (daily_cs_buy >= float(fresh_buy_min_dollar)) & (~any_sell_60)
+                    if pure_big_mask.any():
+                        imp = np.where(pure_big_mask, np.log1p(daily_cs_buy / 1e5), 0.0)
+                        dec = np.zeros(n_td, dtype=np.float64)
+                        val = 0.0
+                        z_floor = float(fresh_buy_zero_floor)
+                        for t_i in range(n_td):
+                            val = val * decay_alpha + imp[t_i]
+                            if z_floor > 0.0 and val < z_floor:
+                                val = 0.0
+                            dec[t_i] = val
+                        fresh_buy_decay[:, j] = dec.astype(np.float32)
 
     df_buy_owners = pd.DataFrame(buy_owners_60d, index=cal_index, columns=symbols)
     df_cluster = (df_buy_owners >= 2.0).astype(np.float32)
     df_csuite_buy = pd.DataFrame(csuite_buy_60d, index=cal_index, columns=symbols)
     df_csuite_dump = pd.DataFrame(csuite_dump_60d, index=cal_index, columns=symbols)
+    df_fresh_decay = pd.DataFrame(fresh_buy_decay, index=cal_index, columns=symbols)
 
     if adv20_d1_wide is not None:
         adv_arr = adv20_d1_wide.reindex(index=cal_index, columns=symbols).to_numpy(dtype=np.float64)
@@ -482,6 +656,7 @@ def build_insider_features(
         "ins_net_dollar_to_dv_90d": df_net_dv,
         "ins_dip_cluster_buy": df_dip_cluster,
         "ins_csuite_dump_60d": df_csuite_dump,
+        "ins_officer_fresh_buy_decay": df_fresh_decay,
     }
 
 
