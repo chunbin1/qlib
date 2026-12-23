@@ -86,6 +86,12 @@ PICKS_CSV_COLUMNS: tuple[str, ...] = (
     "hold_safe",
     "industry_id",
     "def_etf_weight",
+    "circ_mv_yi",
+    "ret_1d",
+    "ret_5d",
+    "amt_med20_wan",
+    "turn_20d",
+    "mine_rank_pct",
 )
 
 ETF_CN_NAMES: dict[str, str] = {
@@ -699,6 +705,34 @@ def simulate_stateful_daily_targets_micro(
     return out_by_date
 
 
+def _opt_finite_round(arr: np.ndarray | None, t: int, j: int, *, scale: float = 1.0, digits: int = 2) -> float | None:
+    if arr is None:
+        return None
+    v = float(arr[t, j])
+    if not math.isfinite(v):
+        return None
+    return round(v * scale, digits)
+
+
+def _compute_raw_bar_returns_np(raw_adj: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute (ret1, roc5) strictly on real positive bars without forward-filling missing days."""
+    arr = np.asarray(raw_adj, dtype=np.float64)
+    ret1 = np.full(arr.shape, np.nan, dtype=np.float64)
+    roc5 = np.full(arr.shape, np.nan, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return ret1, roc5
+    for j in range(arr.shape[1]):
+        col = arr[:, j]
+        valid_idx = np.flatnonzero(np.isfinite(col) & (col > 0.0))
+        if len(valid_idx) >= 2:
+            v = col[valid_idx]
+            ret1[valid_idx[1:], j] = v[1:] / v[:-1] - 1.0
+        if len(valid_idx) >= 6:
+            v = col[valid_idx]
+            roc5[valid_idx[5:], j] = v[5:] / v[:-5] - 1.0
+    return ret1, roc5
+
+
 def build_pure_ranked_daily_signals_micro(
     *,
     cal: pd.DatetimeIndex,
@@ -715,6 +749,14 @@ def build_pure_ranked_daily_signals_micro(
     export_dates: list[str],
     names_map: dict[str, str] | None = None,
     industry_id_np: np.ndarray | None = None,
+    circ_mv_np: np.ndarray | None = None,
+    ret1_np: np.ndarray | None = None,
+    roc5_np: np.ndarray | None = None,
+    amt_med20_np: np.ndarray | None = None,
+    turn20_np: np.ndarray | None = None,
+    mine_rank_pct_np: np.ndarray | None = None,
+    etf_adj_close_np: np.ndarray | None = None,
+    etf_amt_med20_np: np.ndarray | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
     """Build account-independent daily ranked signals for M1 / M2 / R1 (full pool, no demo holdings)."""
     exp_arr = exp_s.reindex(cal).fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=np.float64)
@@ -722,6 +764,10 @@ def build_pure_ranked_daily_signals_micro(
     names_lookup = names_map or {}
     out_by_date: dict[str, list[dict[str, Any]]] = {}
     def_etfs_by_date: dict[str, list[dict[str, Any]]] = {}
+    etf_ret1_np: np.ndarray | None = None
+    etf_roc5_np: np.ndarray | None = None
+    if etf_adj_close_np is not None:
+        etf_ret1_np, etf_roc5_np = _compute_raw_bar_returns_np(etf_adj_close_np)
 
     for dt_str in export_dates:
         t = dt_to_idx.get(dt_str)
@@ -774,6 +820,12 @@ def build_pure_ranked_daily_signals_micro(
                     "hold_safe": bool(h_safe[j]),
                     "industry_id": iid,
                     "def_etf_weight": 0.0,
+                    "circ_mv_yi": _opt_finite_round(circ_mv_np, t, j, scale=1e-8, digits=2),
+                    "ret_1d": _opt_finite_round(ret1_np, t, j, scale=100.0, digits=2),
+                    "ret_5d": _opt_finite_round(roc5_np, t, j, scale=100.0, digits=2),
+                    "amt_med20_wan": _opt_finite_round(amt_med20_np, t, j, scale=1e-4, digits=1),
+                    "turn_20d": _opt_finite_round(turn20_np, t, j, scale=1.0, digits=2),
+                    "mine_rank_pct": _opt_finite_round(mine_rank_pct_np, t, j, scale=1.0, digits=4),
                 }
             )
         for j in rej_order:
@@ -798,6 +850,12 @@ def build_pure_ranked_daily_signals_micro(
                     "hold_safe": bool(h_safe[j]),
                     "industry_id": iid,
                     "def_etf_weight": 0.0,
+                    "circ_mv_yi": _opt_finite_round(circ_mv_np, t, j, scale=1e-8, digits=2),
+                    "ret_1d": _opt_finite_round(ret1_np, t, j, scale=100.0, digits=2),
+                    "ret_5d": _opt_finite_round(roc5_np, t, j, scale=100.0, digits=2),
+                    "amt_med20_wan": _opt_finite_round(amt_med20_np, t, j, scale=1e-4, digits=1),
+                    "turn_20d": _opt_finite_round(turn20_np, t, j, scale=1.0, digits=2),
+                    "mine_rank_pct": _opt_finite_round(mine_rank_pct_np, t, j, scale=1.0, digits=4),
                 }
             )
 
@@ -833,6 +891,12 @@ def build_pure_ranked_daily_signals_micro(
                         "hold_safe": True,
                         "industry_id": -1,
                         "def_etf_weight": round(w_rel, 6),
+                        "circ_mv_yi": None,
+                        "ret_1d": _opt_finite_round(etf_ret1_np, t, e_i, scale=100.0, digits=2),
+                        "ret_5d": _opt_finite_round(etf_roc5_np, t, e_i, scale=100.0, digits=2),
+                        "amt_med20_wan": _opt_finite_round(etf_amt_med20_np, t, e_i, scale=1e-4, digits=1),
+                        "turn_20d": None,
+                        "mine_rank_pct": None,
                     }
                 )
         out_by_date[dt_str] = rows_t
@@ -1407,6 +1471,12 @@ def _write_strategy_outputs(
                 h_safe = 1 if bool(r.get("hold_safe", True)) else 0
                 ind_id = int(r.get("industry_id", -1))
                 def_w_rel = float(r.get("def_etf_weight", 0.0))
+                def _fmt_opt_num(val: Any, digits: int) -> str:
+                    if val is None or not isinstance(val, (int, float)):
+                        return ""
+                    f = float(val)
+                    return f"{f:.{digits}f}" if math.isfinite(f) else ""
+
                 writer.writerow(
                     {
                         "code": qc,
@@ -1426,6 +1496,12 @@ def _write_strategy_outputs(
                         "hold_safe": h_safe,
                         "industry_id": ind_id,
                         "def_etf_weight": f"{def_w_rel:.6f}",
+                        "circ_mv_yi": _fmt_opt_num(r.get("circ_mv_yi"), 2),
+                        "ret_1d": _fmt_opt_num(r.get("ret_1d"), 2),
+                        "ret_5d": _fmt_opt_num(r.get("ret_5d"), 2),
+                        "amt_med20_wan": _fmt_opt_num(r.get("amt_med20_wan"), 1),
+                        "turn_20d": _fmt_opt_num(r.get("turn_20d"), 2),
+                        "mine_rank_pct": _fmt_opt_num(r.get("mine_rank_pct"), 4),
                     }
                 )
         os.replace(tmp_csv, csv_path)
@@ -1711,8 +1787,14 @@ def export_micro_m1_or_r1(
     store = shared_store if (shared_store is not None and shared_store.cal[-1].strftime("%Y-%m-%d") == eff_end) else load_fast_market_store_from_hub(
         truncate_end_date=eff_end, hub_root=hub_root, legacy_end_date=eff_end
     )
-    # Forward-fill any trailing 1-day ETF close gap if ETFs haven't appended today's bar yet
+    # Forward-fill any trailing 1-day ETF close gap if ETFs haven't appended today's bar yet.
+    # Cache raw (un-ffilled) adj_close & amount_yuan once before mutating so shared_store stays unpolluted
+    # across M1/M2/R1 and missing-bar ETFs don't emit fake 0.00% daily returns.
     if store.etfs is not None:
+        if not hasattr(store.etfs, "_raw_adj_close"):
+            setattr(store.etfs, "_raw_adj_close", np.array(store.etfs.adj_close, dtype=np.float64, copy=True))
+        if not hasattr(store.etfs, "_raw_amount_yuan"):
+            setattr(store.etfs, "_raw_amount_yuan", np.array(store.etfs.amount_yuan, dtype=np.float64, copy=True))
         for attr in ("raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"):
             arr = pd.DataFrame(getattr(store.etfs, attr), index=store.cal, columns=store.etfs.codes).ffill()
             setattr(store.etfs, attr, np.ascontiguousarray(arr.to_numpy(dtype=np.float64)))
@@ -1805,9 +1887,11 @@ def export_micro_m1_or_r1(
             sig_for_sweep = fms
 
         pm = pools_20m["bot400"] & np.isfinite(sig_for_sweep)
-        rk_fms = np.nan_to_num(cs_rank_pct_np(sig_for_sweep, pm), nan=0.5).astype(np.float32)
+        rk_fms_raw = cs_rank_pct_np(sig_for_sweep, pm).astype(np.float32)
+        rk_fms = np.nan_to_num(rk_fms_raw, nan=0.5).astype(np.float32)
         el_np = pm & (rk_fms >= 0.45)
         sc_np = np.where(el_np, facs["neg_mv"], np.nan).astype(np.float32)
+        mine_rank_pct_np: np.ndarray | None = np.where(pm, rk_fms_raw, np.nan).astype(np.float32)
         hm_np = pools_20m["hold_safe"]
         pspec = PortfolioSpec(mode="buffer", top_k=6, hold_buffer=18, rebal_freq=5, rebal_harvest_band=0.20, rebal_harvest_freq=5)
         exp_s = overlay_twostage_panic_vbottom(
@@ -1816,6 +1900,7 @@ def export_micro_m1_or_r1(
         )
     else:
         sc_np, el_np = build_rule_family_signals(store, facs, pools_10m["bot400"])["R4b_KongZone_PureSize"]
+        mine_rank_pct_np = None
         hm_np = pools_10m["hold_safe"]
         pspec = PortfolioSpec(mode="cascade", top_k=6, n_drop=1, hold_thresh=5, rank_keep_buffer=18, rebal_harvest_band=0.0, rebal_harvest_freq=5)
         exp_s = overlay_twostage_panic_vbottom(
@@ -1937,6 +2022,23 @@ def export_micro_m1_or_r1(
             "windows": windows_out,
         }
 
+    amt_med20_np = (
+        pd.DataFrame(store.amount_yuan.astype(np.float64))
+        .rolling(20, min_periods=5)
+        .median()
+        .to_numpy(dtype=np.float32)
+    )
+    raw_etf_adj = getattr(store.etfs, "_raw_adj_close", getattr(store.etfs, "adj_close", None))
+    raw_etf_amt = getattr(store.etfs, "_raw_amount_yuan", getattr(store.etfs, "amount_yuan", None))
+    etf_amt_med20_np = (
+        pd.DataFrame(np.asarray(raw_etf_amt, dtype=np.float64))
+        .where(lambda d: d >= 0.0)
+        .rolling(20, min_periods=5)
+        .median()
+        .to_numpy(dtype=np.float64)
+        if raw_etf_amt is not None
+        else None
+    )
     pure_picks_by_date, pure_def_etfs_by_date = build_pure_ranked_daily_signals_micro(
         cal=store.cal,
         codes=store.codes,
@@ -1952,6 +2054,14 @@ def export_micro_m1_or_r1(
         export_dates=export_dates,
         industry_id_np=getattr(store, "industry_map", None),
         names_map=names,
+        circ_mv_np=store.circ_mv,
+        ret1_np=facs.get("ret1"),
+        roc5_np=facs.get("roc5"),
+        amt_med20_np=amt_med20_np,
+        turn20_np=facs.get("turn20"),
+        mine_rank_pct_np=mine_rank_pct_np,
+        etf_adj_close_np=raw_etf_adj,
+        etf_amt_med20_np=etf_amt_med20_np,
     )
     exp_arr_micro = exp_s.reindex(store.cal).fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=np.float64)
     pure_sc_exp_map = {
@@ -2011,8 +2121,14 @@ def export_macro_core5_t0_etf(
     all_qmt_codes = sorted(edf["qmt_code"].unique().tolist())
 
     panel_dict: dict[str, pd.DataFrame] = {}
+    raw_macro_adj_df: pd.DataFrame | None = None
+    raw_macro_amt_df: pd.DataFrame | None = None
     for col in ("raw_open", "raw_high", "raw_low", "raw_close", "adj_open", "adj_high", "adj_low", "adj_close", "amount_yuan", "limit_up_open", "limit_down_open"):
         piv = edf.pivot(index="date", columns="qmt_code", values=col).reindex(index=eq_cal, columns=all_qmt_codes)
+        if col == "adj_close":
+            raw_macro_adj_df = piv[pool_qmt].astype(np.float64)
+        elif col == "amount_yuan":
+            raw_macro_amt_df = piv[pool_qmt].astype(np.float64)
         if col in ("limit_up_open", "limit_down_open"):
             panel_dict[col] = piv.fillna(False).astype(bool)
         else:
@@ -2036,6 +2152,12 @@ def export_macro_core5_t0_etf(
     def_exp_map: dict[str, float] = {}
     pool_count_map: dict[str, int] = {}
     eligible_count_map: dict[str, int] = {}
+
+    assert raw_macro_adj_df is not None and raw_macro_amt_df is not None
+    _m_ret1_np, _m_roc5_np = _compute_raw_bar_returns_np(raw_macro_adj_df.to_numpy(dtype=np.float64))
+    macro_ret1_df = pd.DataFrame(_m_ret1_np * 100.0, index=eq_cal, columns=pool_qmt)
+    macro_roc5_df = pd.DataFrame(_m_roc5_np * 100.0, index=eq_cal, columns=pool_qmt)
+    macro_amt20_df = raw_macro_amt_df.where(lambda d: d >= 0.0).rolling(20, min_periods=5).median() / 1e4
 
     sim_dates = [d for d in eq_cal if d >= pd.Timestamp("2020-01-02")]
     for ts in sim_dates:
@@ -2065,6 +2187,9 @@ def export_macro_core5_t0_etf(
             tw = round(float(w_df.at[ts, c]) if c in w_df.columns else 0.0, 6)
             tot_def += tw
             px = float(panel_dict["raw_close"].at[ts, c]) if np.isfinite(panel_dict["raw_close"].at[ts, c]) else 0.0
+            r1 = float(macro_ret1_df.at[ts, c]) if c in macro_ret1_df.columns else float("nan")
+            r5 = float(macro_roc5_df.at[ts, c]) if c in macro_roc5_df.columns else float("nan")
+            a20 = float(macro_amt20_df.at[ts, c]) if c in macro_amt20_df.columns else float("nan")
             rows_t.append(
                 {
                     "code": qc,
@@ -2074,6 +2199,9 @@ def export_macro_core5_t0_etf(
                     "score": round(float(scores_t.get(c, -99.0)), 6),
                     "rank": rk_map[c],
                     "close": round(px, 3),
+                    "ret_1d": round(r1, 2) if math.isfinite(r1) else None,
+                    "ret_5d": round(r5, 2) if math.isfinite(r5) else None,
+                    "amt_med20_wan": round(a20, 1) if math.isfinite(a20) else None,
                 }
             )
         picks_by_date[dt_str] = rows_t
