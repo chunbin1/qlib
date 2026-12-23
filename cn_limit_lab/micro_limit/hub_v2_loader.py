@@ -114,37 +114,37 @@ def load_fast_market_store_from_hub(
     codes_np = np.asarray(codes, dtype=str)
     row_c_idx = np.searchsorted(codes_np, eq_codes_arr.astype(str))
 
-    def _scatter_f32(col_name: str) -> np.ndarray:
+    def _scatter_f32(table: pa.Table, col_name: str) -> np.ndarray:
         out = np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
-        vals = eq_tbl.column(col_name).to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
+        vals = table.column(col_name).to_numpy(zero_copy_only=False).astype(np.float32, copy=False)
         out[row_d_idx, row_c_idx] = vals
         return np.ascontiguousarray(out)
 
-    def _scatter_bool(col_name: str) -> np.ndarray:
+    def _scatter_bool(table: pa.Table, col_name: str) -> np.ndarray:
         out = np.zeros((n_cal, n_stocks), dtype=bool)
-        vals = eq_tbl.column(col_name).to_pandas().fillna(False).to_numpy(dtype=bool, copy=False)
+        vals = table.column(col_name).to_pandas().fillna(False).to_numpy(dtype=bool, copy=False)
         out[row_d_idx, row_c_idx] = vals
         return np.ascontiguousarray(out)
 
-    raw_open = _scatter_f32("raw_open")
-    raw_high = _scatter_f32("raw_high")
-    raw_low = _scatter_f32("raw_low")
-    raw_close = _scatter_f32("raw_close")
-    adj_open = _scatter_f32("adj_open")
-    adj_close = _scatter_f32("adj_close")
-    vol_shares = _scatter_f32("vol_shares")
-    amount_yuan = _scatter_f32("amount_yuan")
-    turn_pct = _scatter_f32("turn_pct")
-    circ_mv = _scatter_f32("circ_mv")
-    listed_days = _scatter_f32("listed_days")
-    industry_map = _scatter_f32("industry_id")
+    raw_open = _scatter_f32(eq_tbl, "raw_open")
+    raw_high = _scatter_f32(eq_tbl, "raw_high")
+    raw_low = _scatter_f32(eq_tbl, "raw_low")
+    raw_close = _scatter_f32(eq_tbl, "raw_close")
+    adj_open = _scatter_f32(eq_tbl, "adj_open")
+    adj_close = _scatter_f32(eq_tbl, "adj_close")
+    vol_shares = _scatter_f32(eq_tbl, "vol_shares")
+    amount_yuan = _scatter_f32(eq_tbl, "amount_yuan")
+    turn_pct = _scatter_f32(eq_tbl, "turn_pct")
+    circ_mv = _scatter_f32(eq_tbl, "circ_mv")
+    listed_days = _scatter_f32(eq_tbl, "listed_days")
+    industry_map = _scatter_f32(eq_tbl, "industry_id")
 
-    is_st = _scatter_bool("is_st")
-    pit_fin_risk = _scatter_bool("exact_pit_fin_risk")
-    limit_up_close = _scatter_bool("limit_up_close")
-    limit_down_close = _scatter_bool("limit_down_close")
-    limit_up_open = _scatter_bool("limit_up_open")
-    limit_down_open = _scatter_bool("limit_down_open")
+    is_st = _scatter_bool(eq_tbl, "is_st")
+    pit_fin_risk = _scatter_bool(eq_tbl, "exact_pit_fin_risk")
+    limit_up_close = _scatter_bool(eq_tbl, "limit_up_close")
+    limit_down_close = _scatter_bool(eq_tbl, "limit_down_close")
+    limit_up_open = _scatter_bool(eq_tbl, "limit_up_open")
+    limit_down_open = _scatter_bool(eq_tbl, "limit_down_open")
     del eq_tbl
 
     # 2. Load Gold PIT Fundamentals (`strict first_notice_ts < trade_date` TTM features)
@@ -170,15 +170,15 @@ def load_fast_market_store_from_hub(
     pd_i = pit_d_idx[valid_pit]
     pc_i = pit_c_pos[valid_pit]
 
-    def _scatter_pit(col_name: str) -> np.ndarray:
+    def _scatter_pit(df: pd.DataFrame, col_name: str) -> np.ndarray:
         arr = np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
-        arr[pd_i, pc_i] = pit_df[col_name].to_numpy(dtype=np.float32, copy=False)[valid_pit]
+        arr[pd_i, pc_i] = df[col_name].to_numpy(dtype=np.float32, copy=False)[valid_pit]
         return arr
 
-    hub_pit_bp = _scatter_pit("pit_bp")
-    hub_pit_sp = _scatter_pit("pit_sp")
-    hub_pit_ep = _scatter_pit("pit_ep")
-    hub_pit_roe_val = _scatter_pit("pit_roe_val")
+    hub_pit_bp = _scatter_pit(pit_df, "pit_bp")
+    hub_pit_sp = _scatter_pit(pit_df, "pit_sp")
+    hub_pit_ep = _scatter_pit(pit_df, "pit_ep")
+    hub_pit_roe_val = _scatter_pit(pit_df, "pit_roe_val")
     del pit_df
 
     # Map Gold ratio features (`pit_bp = bps/rc`, `pit_sp = ann_rev/mv`, `pit_ep = ann_np/mv`, `pit_roe_val = roe%/100`)

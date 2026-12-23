@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -20,7 +19,6 @@ from cn_data_hub.v2.contract import (
     FEATURE_GROUP_DIRS,
     HubManifest,
     LookAheadLeakError,
-    MARKET_REGIME_RELPATH,
     PIT_FUNDAMENTAL_LEDGER_SCHEMA,
     PIT_INTERVAL_SCHEMA,
     SILVER_ASHARE_INTERVALS_RELPATH,
@@ -36,7 +34,6 @@ from cn_data_hub.v2.features import (
     LEGACY_BASE42_FEATURES,
     MARKET_REGIME_COLS,
     MODEL_FEATURES_106,
-    UNIVERSE_MASKS_DIRNAME,
     build_all_features,
     build_u8_feature_mirror,
     update_daily_features,

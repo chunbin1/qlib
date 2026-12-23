@@ -17,7 +17,6 @@ import pytest
 from cn_data_hub.v2 import colab_auto_runtime as car
 from cn_data_hub.v2.colab_auto_runtime import (
     ColabAutoRuntime,
-    ColabProvisionError,
     get_valid_access_token,
     resolve_proxy_url,
     scrub_secrets,

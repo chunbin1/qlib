@@ -537,7 +537,7 @@ def main() -> None:
         )
 
     # Select Overall Primary Champion strictly by highest IS objective!
-    primary_id = max(winners.keys(), key=lambda k: winners[k]["is_obj"])
+    primary_id = max(winners.items(), key=lambda item: item[1]["is_obj"])[0]
     champ = winners[primary_id]
     print(f"\n>>> OVERALL IS-SELECTED PRIMARY CHAMPION: {primary_id} (OOS={champ['oos_cagr']:+.2f}%, 7y={champ['full_7y_cagr']:+.2f}%) <<<")
 
@@ -671,12 +671,22 @@ def main() -> None:
     print("\n[Stage 5] Running STAR V4 Uncapping, Hithink 5y THS-320, and 09:25 Call-Auction Verification ...")
     star_uncap = evaluate_star_v4_uncapping(store, fw, etf_choice, cache_dir=cache_dir, exported_files=exported_files)
 
-    def _champ_score_fn(top_m_ind: int = 40):
-        if champ["kind"] == "pure_rule":
-            return build_pure_rule_catalyst_score(store, fw, pm_ch, top_m_ind=top_m_ind, pool_name=ch_pool_name)
-        return build_ml_catalyst_score(store, fw, ml_piv, pm_ch, top_m_ind=top_m_ind, rule_blend_w=0.20, pool_name=ch_pool_name)
+    def _champ_score_fn(
+        top_m_ind: int = 40,
+        *,
+        _store=store,
+        _fw=fw,
+        _kind=champ["kind"],
+        _ml_piv=ml_piv,
+        _pm=pm_ch,
+        _pool_name=ch_pool_name,
+    ):
+        if _kind == "pure_rule":
+            return build_pure_rule_catalyst_score(_store, _fw, _pm, top_m_ind=top_m_ind, pool_name=_pool_name)
+        return build_ml_catalyst_score(_store, _fw, _ml_piv, _pm, top_m_ind=top_m_ind, rule_blend_w=0.20, pool_name=_pool_name)
 
     ths_5y = evaluate_hithink_5y_ths_industry(store, fw, _champ_score_fn, pm_ch, champ["p_cfg"], exp_ch, etf_choice, hithink_dir)
+    del _champ_score_fn
     auction_res = evaluate_hithink_morning_auction(
         store, fw, champ["sc"], champ["el"], champ["hd"], champ["p_cfg"], exp_ch, etf_choice, hithink_dir
     )
@@ -729,7 +739,6 @@ def main() -> None:
     ch_pool = champ["pool"]
     ch_kind = champ["kind"]
     ch_reg = champ["regime"]
-    ch_is_d20 = bool(champ["is_dual20"])
     pit_audit = dict(store.pit_audit)
 
     winners_clean = {k: {kk: vv for kk, vv in v.items() if kk not in ("res", "p_cfg", "sc", "el", "hd")} for k, v in winners.items()}

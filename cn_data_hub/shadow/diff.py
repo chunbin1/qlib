@@ -15,7 +15,6 @@ from cn_data_hub.pipelines.csi300_csv import update_csi300_store
 from cn_data_hub.pipelines.star_full import (
     ALL_INSTRUMENTS_REL,
     BIN_FIELDS,
-    CALENDAR_REL,
     STAR_INSTRUMENTS_REL,
     update_star_market,
 )

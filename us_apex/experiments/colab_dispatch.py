@@ -69,7 +69,7 @@ def _exec_ws(url: str, token: str, code: str) -> str:
     session_id = str(uuid.uuid4())
     ws_url = url.replace("https://", "wss://") + f"/api/kernels/{kid}/channels?session_id={session_id}"
     last_err = None
-    for attempt in range(3):
+    for _attempt in range(3):
         try:
             ws = websocket.create_connection(
                 ws_url,

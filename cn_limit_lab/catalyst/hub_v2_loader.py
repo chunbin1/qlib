@@ -175,42 +175,42 @@ def load_catalyst_store_from_hub(
     rd = row_d_idx[v_row]
     rc_idx = row_c_idx[v_row]
 
-    def _df_f32(col_name: str, default: float = np.nan) -> pd.DataFrame:
+    def _df_f32(table: pa.Table, col_name: str, default: float = np.nan) -> pd.DataFrame:
         out = np.full((n_cal, n_stocks), default, dtype=np.float32)
-        vals = eq_tbl.column(col_name).to_numpy(zero_copy_only=False).astype(np.float32, copy=False)[v_row]
+        vals = table.column(col_name).to_numpy(zero_copy_only=False).astype(np.float32, copy=False)[v_row]
         out[rd, rc_idx] = vals
         return pd.DataFrame(out, index=cal, columns=codes, dtype="float32")
 
-    def _df_bool(col_name: str) -> pd.DataFrame:
+    def _df_bool(table: pa.Table, col_name: str) -> pd.DataFrame:
         out = np.zeros((n_cal, n_stocks), dtype=bool)
-        vals = eq_tbl.column(col_name).to_pandas().fillna(False).to_numpy(dtype=bool, copy=False)[v_row]
+        vals = table.column(col_name).to_pandas().fillna(False).to_numpy(dtype=bool, copy=False)[v_row]
         out[rd, rc_idx] = vals
         return pd.DataFrame(out, index=cal, columns=codes, dtype=bool)
 
-    raw_open = _df_f32("raw_open")
-    raw_high = _df_f32("raw_high")
-    raw_low = _df_f32("raw_low")
-    raw_close = _df_f32("raw_close")
-    adj_open = _df_f32("adj_open")
-    adj_close = _df_f32("adj_close")
-    vol_shares = _df_f32("vol_shares")
-    amount_yuan = _df_f32("amount_yuan")
-    turn_pct = _df_f32("turn_pct")
-    circ_mv = _df_f32("circ_mv")
-    listed_days = _df_f32("listed_days", default=0.0).fillna(0.0).astype("float32")
+    raw_open = _df_f32(eq_tbl, "raw_open")
+    raw_high = _df_f32(eq_tbl, "raw_high")
+    raw_low = _df_f32(eq_tbl, "raw_low")
+    raw_close = _df_f32(eq_tbl, "raw_close")
+    adj_open = _df_f32(eq_tbl, "adj_open")
+    adj_close = _df_f32(eq_tbl, "adj_close")
+    vol_shares = _df_f32(eq_tbl, "vol_shares")
+    amount_yuan = _df_f32(eq_tbl, "amount_yuan")
+    turn_pct = _df_f32(eq_tbl, "turn_pct")
+    circ_mv = _df_f32(eq_tbl, "circ_mv")
+    listed_days = _df_f32(eq_tbl, "listed_days", default=0.0).fillna(0.0).astype("float32")
 
-    ind_f32 = _df_f32("industry_id", default=-1.0)
+    ind_f32 = _df_f32(eq_tbl, "industry_id", default=-1.0)
     ind_i16 = np.where(np.isfinite(ind_f32.to_numpy()), ind_f32.to_numpy(), -1.0).astype(np.int16)
     # Forward-fill PIT industry_id across temporary suspension days after first disclosure (purely causal `.ffill()`)
     ind_df_ff = pd.DataFrame(np.where(ind_i16 >= 0, ind_i16.astype(np.float32), np.nan), index=cal, columns=codes).ffill()
     industry_map = ind_df_ff.fillna(-1.0).astype("int16")
 
-    is_st = _df_bool("is_st")
-    exact_pit_fin_risk = _df_bool("exact_pit_fin_risk")
-    limit_up_close = _df_bool("limit_up_close")
-    limit_down_close = _df_bool("limit_down_close")
-    limit_up_open = _df_bool("limit_up_open")
-    limit_down_open = _df_bool("limit_down_open")
+    is_st = _df_bool(eq_tbl, "is_st")
+    exact_pit_fin_risk = _df_bool(eq_tbl, "exact_pit_fin_risk")
+    limit_up_close = _df_bool(eq_tbl, "limit_up_close")
+    limit_down_close = _df_bool(eq_tbl, "limit_down_close")
+    limit_up_open = _df_bool(eq_tbl, "limit_up_open")
+    limit_down_open = _df_bool(eq_tbl, "limit_down_open")
     del eq_tbl
 
     # Derive intraday `touched_limit_up` & `limit_break_close` (`炸板`) from Hub Silver OHLC while keeping Hub's open-limit masks

@@ -22,7 +22,7 @@ from cn_data_hub.pipelines.micro_panels import (
     update_micro_panels,
     write_parquet_atomic,
 )
-from cn_data_hub.providers.base import Capability, NotSupported, ProviderError
+from cn_data_hub.providers.base import Capability, ProviderError
 from cn_data_hub.providers.fake import FakeProvider, make_raw_bars
 from cn_data_hub.schema import InstrumentInfo, Snapshot
 

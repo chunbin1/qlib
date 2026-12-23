@@ -47,8 +47,6 @@ from .contract import (
     DEFAULT_BRONZE_5M_DIR,
     DEFAULT_HOT_YEAR,
     DEFAULT_HUB_ROOT,
-    PARQUET_COMPRESSION,
-    PARQUET_COMPRESSION_LEVEL,
     SILVER_MICRO_5M_DAILY_RELPATH,
     list_shards_for_range,
     shard_filename,

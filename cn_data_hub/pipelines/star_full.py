@@ -6,7 +6,6 @@ non-STAR stocks and historical bars `<= anchor_idx` bit-for-bit.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import math
 import sys
 import time
@@ -863,7 +862,7 @@ def update_star_market(
             if staged_cal != cal and staged_writes:
                 hub_io.write_calendar(qdir, staged_cal)
 
-            for qcode, sw in staged_writes.items():
+            for _qcode, sw in staged_writes.items():
                 merge_stock_bins(
                     sw["feat_dir"],
                     staged_date_to_idx,

@@ -18,7 +18,7 @@ Safety & Architecture Guarantees:
 from __future__ import annotations
 
 import argparse
-import datetime as dt
+import contextlib
 import io
 import json
 import math
@@ -340,8 +340,8 @@ def _build_live_fundamental_block(
                 fund_raw_val = _safe_float(r0["score_fund_raw_pre_veto"], 4)
                 fund_rank_val = int(r0["fund_rank"])
                 z_tree_cond_val = _safe_float(r0["z_tree_cond"], 4)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] score_single_ticker fundamental inference failed for {sym}: {exc}", file=sys.stderr, flush=True)
 
     eff_rows = fund_res[fund_res["date"] == eff_ts].copy()
     sym_last_df = eff_rows[eff_rows["symbol"] == sym]
@@ -527,8 +527,8 @@ def _fetch_http_daily_bars(
                 df["trade_count"] = np.nan
                 df["already_split_adjusted"] = True
                 return df, "yahoo_finance_v8"
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Yahoo Finance fetch failed for {sym}: {exc}", file=sys.stderr, flush=True)
 
     stooq_sym = sym.replace(".", "-").lower()
     s_url = f"https://stooq.com/q/d/l/?s={stooq_sym}.us&i=d"
@@ -557,8 +557,8 @@ def _fetch_http_daily_bars(
                 df["trade_count"] = np.nan
                 df["already_split_adjusted"] = True
                 return df, "stooq_daily_csv"
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Stooq fetch failed for {sym}: {exc}", file=sys.stderr, flush=True)
 
     return pd.DataFrame(), "none"
 
@@ -589,7 +589,8 @@ def _load_ticker_bars(
                     filters=[("coin", "in", variants)],
                 )
                 kdf = tbl.to_pandas()
-            except Exception:
+            except Exception as exc:
+                print(f"[WARN] Failed reading kline shard {kf.name} for {sym}: {exc}", file=sys.stderr, flush=True)
                 continue
             if kdf.empty:
                 continue
@@ -990,9 +991,7 @@ def score_single_ticker(
 
     bars_idx = bars_df.set_index("date").reindex(cal_window)
     close_s = bars_idx["close"].ffill(limit=3)
-    open_s = bars_idx["open"].fillna(close_s)
     high_s = bars_idx["high"].fillna(close_s)
-    low_s = bars_idx["low"].fillna(close_s)
     dv_s = bars_idx["dv"].fillna(0.0)
     tc_s = bars_idx["trade_count"]
 
@@ -1126,7 +1125,8 @@ def score_single_ticker(
                 if not idf.empty:
                     idf["symbol"] = sym
                     ins_parts.append(idf)
-            except Exception:
+            except Exception as exc:
+                print(f"[WARN] Failed reading insider shard {ip.name} for {sym}: {exc}", file=sys.stderr, flush=True)
                 continue
     insider_sym_df = pd.concat(ins_parts, ignore_index=True) if ins_parts else pd.DataFrame(
         columns=[
@@ -1295,16 +1295,12 @@ def score_single_ticker(
 
     for c in sym_orth_df.columns:
         if c in orth_peers.columns and sym_orth_df[c].dtype != orth_peers[c].dtype:
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 sym_orth_df[c] = sym_orth_df[c].astype(orth_peers[c].dtype)
-            except Exception:
-                pass
     for c in sym_opt_df.columns:
         if c in opt_peers.columns and sym_opt_df[c].dtype != opt_peers[c].dtype:
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 sym_opt_df[c] = sym_opt_df[c].astype(opt_peers[c].dtype)
-            except Exception:
-                pass
 
     # 4. Assemble combined (514 + 1) panel & run SuperCore + US Apex inference
     comb_base = pd.concat([base_peers, sym_base_df], ignore_index=True)

@@ -320,7 +320,6 @@ def run_etf_lot_backtest(
     n_c = len(codes)
 
     ro_np = panel_dict["raw_open"][codes].to_numpy(dtype=np.float64)
-    rc_np = panel_dict["raw_close"][codes].to_numpy(dtype=np.float64)
     ao_np = panel_dict["adj_open"][codes].to_numpy(dtype=np.float64)
     ac_np = panel_dict["adj_close"][codes].to_numpy(dtype=np.float64)
     amt_np = panel_dict["amount_yuan"][codes].to_numpy(dtype=np.float64)
@@ -719,14 +718,12 @@ def main() -> None:
     # Compare SmallCap V2 (`B0_SlowMA60_120` & `B1_CrashBrake`) when risk-off sleeve (`1 - sc_exp`) is invested in:
     #   (i) Dead Cash 2% MMF, (ii) CSI300 ETF (`510300.SH`), (iii) Gold ETF (`518880.SH`), (iv) `is_winner_macro` (`CoreMacro_5` ThreeFactor)!
     crisis_sleeve_tests: dict[str, Any] = {}
-    sc_eval_json = Path("/Users/lee/code/qlib/outputs/small_cap_v2/evaluation_results.json")
     sc_regime_pq = Path("/Users/lee/.qlib/small_cap_v2_cache/small_cap_v2_regime.parquet")
     if sc_regime_pq.is_file():
         from small_cap_v2.backtest_engine import (
             RAW_CACHE_DIR,
             V2_CACHE_DIR,
             CascadeConfig,
-            CashLotSimConfig,
             build_causal_regime_frame,
             compute_eligibility_masks,
             cs_rank_pct,
@@ -736,7 +733,6 @@ def main() -> None:
             overlay_fast_crash_brake,
             overlay_legacy_slow_ma,
             pivot_flat_predictions,
-            run_cash_lot_backtest,
         )
 
         print("[T2-B] Testing CoreMacro_5 ThreeFactor & Gold ETF as active crisis replacement on SmallCap V2 (25w RMB)...")

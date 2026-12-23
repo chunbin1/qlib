@@ -266,8 +266,8 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
                         qc = to_qlib_code(k)
                         if qc and v:
                             names[qc] = str(v).strip()
-            except Exception:
-                pass
+            except (OSError, ValueError) as exc:
+                print(f"[WARN] Failed loading security names from {jp.name}: {exc}", file=sys.stderr, flush=True)
     try:
         hs = HubStore(hub_root)
         edf = hs.load_bars("etfs", columns=["name"], start="2026-01-01")
@@ -277,8 +277,8 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
                 nm = str(getattr(r, "name", "") or "").strip()
                 if qc and nm:
                     names.setdefault(qc, nm)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Failed loading ETF names from HubStore: {exc}", file=sys.stderr, flush=True)
     return names
 
 
@@ -547,8 +547,8 @@ def score_live_m1_dates_from_hub(
                     score_col="focal_minesweep_blend",
                     sub_cols=list(comp_map.keys()),
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] Failed appending signal health scores for cn_micro_m1: {exc}", file=sys.stderr, flush=True)
     return out_df
 
 
@@ -2566,8 +2566,8 @@ def export_star_c3_k6_catalyst_etf(
                         score_col="score",
                         sub_cols=["star_plus_5d", "dual20_plus_20d", "dual20_pure_5d"],
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] Failed appending signal health scores for cn_star_c3: {exc}", file=sys.stderr, flush=True)
     buy_elig = (star_liq30 & v4_cat_sig.notna()).fillna(False)
     hold_ok = ((c_store.amount_yuan > 0) & (~c_store.is_st) & (~c_store.exact_pit_fin_risk)).fillna(False)
 
@@ -2942,8 +2942,8 @@ def main(argv: list[str] | None = None) -> int:
             from signal_health.runner import build_signal_health_report
 
             build_signal_health_report()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] Signal health report refresh failed (non-blocking): {exc}", file=sys.stderr, flush=True)
     if args.json:
         print(json.dumps(summary, ensure_ascii=False))
     else:

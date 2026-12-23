@@ -207,7 +207,6 @@ def prepare_dynamic_colab_pack(
         DYNAMIC_MAP_FILENAME,
         build_dynamic_clusters_and_resonance,
     )
-    from us_supercore.fundamental_demand import build_pit_demand_panel
 
     t0 = time.time()
     pack_dir = Path(pack_dir).expanduser()

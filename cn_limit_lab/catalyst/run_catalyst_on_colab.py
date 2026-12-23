@@ -33,7 +33,6 @@ from small_cap_v2.run_on_colab import (
     _poll_kernel_after_disconnect,
     _remote_file_size,
     download_file,
-    upload_file_chunked,
 )
 
 ENV_FILES = [

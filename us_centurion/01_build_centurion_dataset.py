@@ -262,7 +262,6 @@ def main() -> None:
     w_mask = pd.read_parquet(APEX_CACHE / "wide_univ_mask.parquet")
 
     all_tdates = [d.strftime("%Y%m%d") for d in w_open.index]
-    prev_tdate_map = {all_tdates[i]: all_tdates[i - 1] for i in range(1, len(all_tdates))}
 
     prev_c = w_close.shift(1)
     lret = np.log(w_close / prev_c)

@@ -19,7 +19,6 @@ from us_data_hub.v1.alphapilot_us import (
     build_treasury_macro_d1,
     compute_delisting_aware_fwd_open,
     is_eligible_common_stock_symbol,
-    next_td_strictly_after,
 )
 
 

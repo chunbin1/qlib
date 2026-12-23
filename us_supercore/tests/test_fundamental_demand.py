@@ -19,7 +19,6 @@ from us_supercore.fundamental_demand import (
 )
 from us_supercore.score_single_ticker import score_single_ticker
 from us_supercore.supply_chain_graph import (
-    ECOSYSTEM_DEFS,
     build_supply_chain_map,
     resolve_symbol_ecosystem,
 )

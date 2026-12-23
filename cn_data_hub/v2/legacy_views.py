@@ -486,7 +486,6 @@ def project_star_picker_view(
             pos = np.asarray([cal_to_idx[pd.Timestamp(d)] - s_idx for d in g_s["date"]], dtype=np.int64)
 
             af = (g_s["adj_close"] / g_s["raw_close"].where(g_s["raw_close"] > 0)).fillna(1.0).to_numpy(dtype=np.float32)
-            rc = g_s["raw_close"].to_numpy(dtype=np.float32)
             ac = g_s["adj_close"].to_numpy(dtype=np.float32)
             ro = g_s["raw_open"].to_numpy(dtype=np.float32)
             rh = g_s["raw_high"].to_numpy(dtype=np.float32)

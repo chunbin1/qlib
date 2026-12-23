@@ -259,7 +259,7 @@ def main() -> None:
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=20)
 
         best_val, best_state, bad_ep = 1e9, None, 0
-        for ep in range(20):
+        for _ep in range(20):
             model.train()
             perm = np.random.permutation(tr_t)
             for b_start in range(0, len(perm), 64):

@@ -19,7 +19,6 @@ Hard guarantees:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import json
 import os
 import time
 from pathlib import Path
@@ -49,7 +48,6 @@ from .contract import (
     PARQUET_COMPRESSION_LEVEL,
     SILVER_ASHARE_INTERVALS_RELPATH,
     SILVER_DOMAIN_RELPATHS,
-    SILVER_FIRST_NOTICE_RELPATH,
     SILVER_INDUSTRY_DICT_RELPATH,
     SILVER_PIT_YJBB_RELPATH,
     build_date_filter,

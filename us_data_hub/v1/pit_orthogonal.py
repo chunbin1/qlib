@@ -19,8 +19,6 @@ Designed for optional, zero-breaking integration into `us_data_hub/v1` and `us_a
 from __future__ import annotations
 
 import bisect
-import gzip
-import json
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path

@@ -54,7 +54,7 @@ from micro_limit_engine import (
     precompute_daily_orders,
     run_account_lot_sim,
 )
-from run_axis_a_rules import build_pit_hygiene_rank, is_composite_score, pack_row, print_table
+from run_axis_a_rules import build_pit_hygiene_rank, pack_row, print_table
 
 
 def pivot_pred_col(df: pd.DataFrame, col: str, cal: pd.DatetimeIndex, codes: list[str]) -> np.ndarray:
@@ -245,7 +245,6 @@ def main() -> None:
         rk_rev5 = _rk(-facs["roc5"])
         rk_pit = np.nan_to_num(build_pit_hygiene_rank(facs, pm_ml), nan=0.5).astype(np.float32)
 
-        rk_v2 = _rk(sigs["v2_fusion_open"])
         rk_gbdt = _rk(sigs["gbdt_clean_open"])
         rk_mono = _rk(sigs["mono_deep_cat"])
         rk_delot = _rk(sigs["delottery_fusion"])

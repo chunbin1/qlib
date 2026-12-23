@@ -33,7 +33,6 @@ from micro_limit_engine import (
     OOS_END,
     OOS_START,
     AccountSimConfig,
-    FastMarketStore,
     PortfolioSpec,
     build_causal_micro_regime,
     build_eligibility_and_pools,

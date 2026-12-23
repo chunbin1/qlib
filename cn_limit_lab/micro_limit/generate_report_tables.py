@@ -78,8 +78,6 @@ def render_plateau_md(rows: list[dict[str, Any]]) -> str:
 
 def main() -> None:
     final_js = json.loads((CACHE_DIR / "final_synthesis_results.json").read_text(encoding="utf-8"))
-    axis_a = json.loads((CACHE_DIR / "axis_a_results.json").read_text(encoding="utf-8"))
-    axis_b = json.loads((CACHE_DIR / "axis_b_results.json").read_text(encoding="utf-8"))
     axis_c = json.loads((CACHE_DIR / "axis_c_results.json").read_text(encoding="utf-8"))
     audit = json.loads((CACHE_DIR / "gatekeeper_self_audit.json").read_text(encoding="utf-8"))
 

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-import sys
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -27,7 +25,6 @@ from cn_data_hub.v2.micro_5m import (
     MICRO_5M_DAILY_RAW_FEATS,
     append_bronze_5m_month,
     build_all_micro_5m,
-    compute_fg_micro_5m_rolling,
     normalize_and_aggregate_bars_5m,
     update_daily_micro_5m,
 )
@@ -51,7 +48,7 @@ def _make_synthetic_5m_bars(
     shift_min = -5 if left_closed else 0
     for s_idx, sym in enumerate(symbols):
         px = 10.0 + s_idx * 2.5
-        for d_idx, d_str in enumerate(dates):
+        for _d_idx, d_str in enumerate(dates):
             day_epoch_ms = int(pd.Timestamp(d_str).value // 1_000_000)
             for b_idx, m_right in enumerate(CANON_5M_MINS):
                 m_eff = int(m_right) + shift_min
@@ -142,7 +139,6 @@ def test_exact_truncation_invariance_and_stream_batch_isomorphism(tmp_path: Path
     # Span across year boundary 2025-12 -> 2026-01 to verify cross-year rolling & cold/hot split!
     dates_2025 = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-11-24", periods=25)]
     dates_2026 = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-01-05", periods=10)]
-    all_dates = dates_2025 + dates_2026
     syms = ["000001.XSHE", "600000.XSHG", "300015.XSHE"]
 
     bars_2025 = _make_synthetic_5m_bars(dates_2025, syms, left_closed=True, seed=101)
@@ -317,7 +313,6 @@ def test_sync_micro_5m_from_xtdata_overlap_audit_and_unavailable(tmp_path: Path)
     from cn_data_hub.v2.micro_5m import sync_micro_5m_from_xtdata
 
     dates_init = ["2026-10-28", "2026-10-29", "2026-10-30"]
-    dates_pull = ["2026-10-30", "2026-11-02"]
     syms = ["000001.XSHE", "600000.XSHG"]
 
     bronze = tmp_path / "bronze"
@@ -346,7 +341,6 @@ def test_sync_micro_5m_from_xtdata_overlap_audit_and_unavailable(tmp_path: Path)
     b_init12.to_parquet(bronze / "2026-10.parquet", index=False)
     build_all_micro_5m(bronze, hub, start_year=2026, emit_start_date="2026-10-28", hot_year=2026)
 
-    b_ov = _make_synthetic_5m_bars(["2026-10-29", "2026-10-30"], syms12, left_closed=False, seed=55)
     b_nov = _make_synthetic_5m_bars(["2026-11-02"], syms12, left_closed=False, seed=56)
     # Match exact 2026-10-30 bars by reusing b_init12 tail shifted +5min
     b_init12_right = b_init12.copy()
@@ -579,7 +573,6 @@ def test_cr2_xtdata_completeness_guard_self_heal_watermark_shift_false_and_stale
     - P2-2: build_all_micro_5m removes stale year=YYYY_ytd.parquet when freezing year=YYYY.parquet (yr < hot_year).
     - P3-2: sync_micro_5m_from_xtdata defaults shift_plus_5min=False so malformed 09:30 bars never mis-shift +5m.
     """
-    from cn_data_hub.v2.contract import write_parquet_zstd_atomic
     from cn_data_hub.v2.micro_5m import sync_micro_5m_from_xtdata
 
     # --- P2-2: stale _ytd cleanup when hot_year advances ---

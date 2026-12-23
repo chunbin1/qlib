@@ -91,7 +91,7 @@ from us_supercore.fundamental_demand import (
     build_pit_demand_panel,
     compute_supply_chain_resonance,
 )
-from us_supercore.supply_chain_graph import export_supply_chain_map, load_supply_chain_map
+from us_supercore.supply_chain_graph import export_supply_chain_map
 
 # ---------------------------------------------------------------------------
 # Paths & Frozen Data Contract Constants
@@ -2036,7 +2036,6 @@ def run_overnight_refresh(
     seed_raw_dir = stage4_root / "alphapilot" / "raw"
 
     ov_path = cache_dir / "supercore_overnight_signals.parquet"
-    macro_path = cache_dir / "supercore_macro_gate_d1.parquet"
 
     try:
         # 1. Download AlphaPilot incremental data (fail-closed on network/parquet error; NO silent stage4 raw fallback!)

@@ -87,7 +87,6 @@ def compute_news_matrices(
     cnt5 = cnt_df.rolling(5, min_periods=1).sum()
     cnt20 = cnt_df.rolling(20, min_periods=1).sum()
     sum5 = sum_df.rolling(5, min_periods=1).sum()
-    sum10 = sum_df.rolling(10, min_periods=1).sum()
     sum20 = sum_df.rolling(20, min_periods=1).sum()
     sum60 = sum_df.rolling(60, min_periods=1).sum()
     mean5 = sum5 / (cnt5 + 1e-3)

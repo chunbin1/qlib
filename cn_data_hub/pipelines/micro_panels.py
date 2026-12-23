@@ -36,8 +36,7 @@ import numpy as np
 import pandas as pd
 
 from cn_data_hub import __version__ as HUB_VERSION
-from cn_data_hub import adjust, codes as hub_codes, io as hub_io
-from cn_data_hub.calendar import cn_now, is_post_close_timestamp
+from cn_data_hub import codes as hub_codes, io as hub_io
 from cn_data_hub.chain import ProviderChain
 from cn_data_hub.schema import RAW_BAR_COLUMNS, Snapshot
 from cn_data_hub.universe import is_st_name

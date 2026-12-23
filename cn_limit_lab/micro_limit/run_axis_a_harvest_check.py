@@ -16,7 +16,6 @@ import warnings
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-import numpy as np
 
 from micro_limit_engine import (
     AccountSimConfig,

@@ -1,7 +1,6 @@
 """Tests for `cn_data_hub.pipelines.star_full`."""
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 

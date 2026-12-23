@@ -394,7 +394,6 @@ def main() -> None:
     s1a_ret_path = OUT_DIR / "stage1a_flagship_returns.parquet"
     apex_df = pd.read_parquet(s1a_ret_path)
     apex_ret = apex_df["2_A1_5seed_(rf10,b15)"] if "2_A1_5seed_(rf10,b15)" in apex_df.columns else apex_df.iloc[:, 0]
-    apex_base_ret = apex_df["1_Base_(rf20,b10)"]
 
     # Build strictly D-1 causal short-term mean reversion features over full 2018-2026
     wc = pd.read_parquet(CACHE_DIR / "wide_close.parquet")

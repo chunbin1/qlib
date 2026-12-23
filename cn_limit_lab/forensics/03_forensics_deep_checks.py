@@ -191,7 +191,6 @@ def main() -> None:
     )
     mv_rk_safe = circ_mv.where(safe_elig).rank(axis=1, ascending=True, method="first")
     pool400 = safe_elig & (mv_rk_safe <= 400)
-    pool800 = safe_elig & (mv_rk_safe <= 800)
 
     roc20 = ac / ac.shift(20) - 1.0
 
@@ -328,7 +327,7 @@ def main() -> None:
     if rot_path.exists():
         rd = json.loads(rot_path.read_text(encoding="utf-8"))
         # Inspect if csi300_v3v1 nav series is in rotation_summary
-        for k, v in rd.items():
+        for _k, v in rd.items():
             if isinstance(v, dict) and "series" in v:
                 pass
     # Also check daily_picks/backtest_summary.json or csi300_v2/v3_summary.json

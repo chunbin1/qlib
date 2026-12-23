@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import gc
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -70,7 +69,6 @@ def audit_colab_oof() -> dict[str, Any]:
 
     cal = pd.to_datetime(pd.read_parquet(RAW_DIR / "panels/adj_close.parquet", columns=[]).index).tz_localize(None)
     cal = cal[cal <= pd.Timestamp("2026-12-14")]
-    cal_pos = {d: i for i, d in enumerate(cal)}
 
     fold_audit = metrics.get("purge_gap_audit", [])
     min_gap1 = min((int(x["train_valid_td_gap"]) for x in fold_audit), default=999)
@@ -507,7 +505,7 @@ def audit_independent_rerun_and_adversarial_mutation() -> dict[str, Any]:
     store.turn_pct.loc[post] *= 1.9
     store.circ_mv.loc[post] *= 3.1
     store.adj_ret = store.adj_close.astype("float32").pct_change(fill_method=None)
-    for ec, edf in store.etfs.items():
+    for _ec, edf in store.etfs.items():
         m_ep = edf.index > cut
         for col in ("raw_open", "raw_close", "adj_open", "adj_close"):
             if col in edf.columns:

@@ -182,11 +182,9 @@ def main() -> None:
     z_rule = _cs_z_mat(raw_zml)
     z_lgb = _cs_z_mat(_piv(pa, "pred_lgb_mono"))
     z_cat = _cs_z_mat(_piv(pa, "pred_cat_mono"))
-    z_mg1 = _cs_z_mat(_piv(pa, "pred_master_gate"))
     z_mg5 = _cs_z_mat(_piv(pa, "pred_master_h40_5s"))
     trees_h40 = 0.5 * (z_lgb + z_cat)
 
-    sig_base = 0.50 * z_rule + 0.25 * z_mg1 + 0.25 * trees_h40
     sig_a1 = 0.50 * z_rule + 0.25 * z_mg5 + 0.25 * trees_h40
     valid_mask = np.isfinite(sig_a1)
 

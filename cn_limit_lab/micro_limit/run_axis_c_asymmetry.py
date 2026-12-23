@@ -11,7 +11,6 @@ single-account integer lots, then evaluated untouched on Pure OOS (`2023-01-03 .
 from __future__ import annotations
 
 import json
-import math
 import os
 from pathlib import Path
 import time
@@ -26,10 +25,6 @@ import pandas as pd
 
 from micro_limit_engine import (
     ANCHOR_DATE,
-    IS_END,
-    IS_START,
-    OOS_END,
-    OOS_START,
     AccountSimConfig,
     FastMarketStore,
     PortfolioSpec,
@@ -41,7 +36,7 @@ from micro_limit_engine import (
     precompute_daily_orders,
     run_account_lot_sim,
 )
-from run_axis_a_rules import build_pit_hygiene_rank, build_rule_family_signals, is_composite_score, pack_row, print_table
+from run_axis_a_rules import build_pit_hygiene_rank, build_rule_family_signals, pack_row, print_table
 from run_axis_b_hybrid import load_v2_ml_signals, pivot_pred_col
 
 

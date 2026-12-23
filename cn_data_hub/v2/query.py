@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Sequence
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -43,10 +43,7 @@ from .contract import (
     ALL_FEATURE_GROUP_DIRS,
     ASSET_DOMAINS,
     DATE_ARROW_TYPE,
-    DEFAULT_FEATURES_DIR,
     DEFAULT_HUB_ROOT,
-    DEFAULT_MANIFEST_PATH,
-    DEFAULT_SILVER_DIR,
     EQUITY_BAR_COLUMNS,
     FEATURE_GROUP_DIRS,
     INTRADAY_FEATURE_GROUP_DIRS,

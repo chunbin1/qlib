@@ -306,7 +306,6 @@ def analyze_holdings_xray(
         mv_all = panels["circ_mv"].loc[tdt].dropna()
         st_all = panels["is_st"].loc[tdt].fillna(False)
         ld_all = panels["listed_days"].loc[tdt].fillna(0)
-        amt_all = amt_med20.loc[tdt]
         active_mask = (mv_all > 0) & (~st_all.reindex(mv_all.index).fillna(False)) & (ld_all.reindex(mv_all.index).fillna(0) >= 60)
         mv_active = mv_all[active_mask]
         mv_rank_all = mv_active.rank(ascending=True, method="first")
@@ -314,7 +313,6 @@ def analyze_holdings_xray(
 
         # Cross-sectional percentiles inside All-A active & inside Bot800
         bot800_codes = mv_rank_all[mv_rank_all <= 800].index
-        bot1500_codes = mv_rank_all[mv_rank_all <= 1500].index
 
         def get_cs_series(panel_df: pd.DataFrame) -> pd.Series:
             return panel_df.loc[tdt]
@@ -585,7 +583,6 @@ def counterfactual_unshackled_320016(
     df = pd.DataFrame({"f320016": nav_320016, "bot400": bot400_ew}).dropna()
     df = df.loc["2023-02-21":"2026-12-14"]
     r_f = df["f320016"].pct_change().fillna(0.0)
-    r_b = df["bot400"].pct_change().fillna(0.0)
 
     # 1. Fee handcuff removal (+1.40%/yr mgmt+custody for A-class; +1.80%/yr for C-class)
     r_nofee = r_f + 0.014 / 252.0

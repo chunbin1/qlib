@@ -646,7 +646,6 @@ def build_cb_signals_and_masks(p: CbWidePanels) -> dict[str, tuple[pd.DataFrame,
     log_mv = np.log(p.stock_circ_mv.where(p.stock_circ_mv > 0))
     rk_small_mv = cs_rank_01(-log_mv, base_clean)
     rk_stock_mom20 = cs_rank_01(p.stock_ret_20d, base_clean)
-    rk_cb_mom20 = cs_rank_01(p.cb_ret_20d, base_clean)
     # Exclude top-10% extreme speculative CB frenzy (`妖债` turnover blowoff) in Double-Low!
     cb_turn_proxy = p.amount_yuan / (p.close_px * 1e6).where(p.close_px > 0)
     rk_cb_turn = cs_rank_01(cb_turn_proxy, base_clean)

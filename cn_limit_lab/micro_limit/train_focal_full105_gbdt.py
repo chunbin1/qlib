@@ -26,7 +26,6 @@ import json
 import math
 import os
 from pathlib import Path
-import sys
 import time
 from typing import Any
 import warnings
@@ -405,19 +404,16 @@ def main() -> None:
         X_all = np.ascontiguousarray(df[feat_cols].to_numpy(dtype=np.float32))
         cs_rank_normalize_inplace(X_all, dates_ns)
 
-    y3_open = df["y_3d_open"].to_numpy(dtype=np.float32)
     y5_open = df["y_5d_open"].to_numpy(dtype=np.float32)
     y10_open = df["y_10d_open"].to_numpy(dtype=np.float32)
     y5_sz = df["y_5d_open_szneut"].to_numpy(dtype=np.float32)
 
-    y5_z = cs_zscore_1d(dates_ns, y5_open, clip=3.0)
     y10_z = cs_zscore_1d(dates_ns, y10_open, clip=3.0)
     y5_sz_z = cs_zscore_1d(dates_ns, y5_sz, clip=3.0)
     y5_asym = build_asymmetric_anti_lottery_target(dates_ns, y5_open)
     y10_ms = build_minesweep_10d_target(dates_ns, y10_open)
 
     in_bot400 = df["in_bot400"].to_numpy(dtype=bool)
-    in_bot800 = df["in_bot800"].to_numpy(dtype=bool)
     codes_arr = df["code"].astype(str).to_numpy()
 
     folds = build_14_folds(dates_dt)

@@ -983,7 +983,7 @@ def train_5seed_gate(
         state_cpu = {k: v.detach().cpu() for k, v in net.state_dict().items()}
         for pname, tensor in state_cpu.items():
             if not torch.isfinite(tensor).all():
-                raise RuntimeError(f"Non-finite parameter {pname!r} detected in CenturionEventGateNet (seed={sd})")
+                raise RuntimeError(f"Non-finite parameter {pname!r} detected in CenturionEventGateNet (seed={seed})")
         if save_path is not None:
             saved_states.append(state_cpu)
         if has_te:
@@ -998,7 +998,7 @@ def train_5seed_gate(
                         st, ed, cnt = sl_te[i + loc_t]
                         fold_p[st:ed] = sc[loc_t, :cnt]
             if not np.isfinite(fold_p).all():
-                raise RuntimeError(f"Non-finite test predictions detected in CenturionEventGateNet (seed={sd})")
+                raise RuntimeError(f"Non-finite test predictions detected in CenturionEventGateNet (seed={seed})")
             preds_all += fold_p / len(SEEDS)
 
     if has_te and not np.isfinite(preds_all).all():

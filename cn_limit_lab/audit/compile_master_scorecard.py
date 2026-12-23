@@ -150,10 +150,6 @@ def main() -> None:
 
     # Load audit JSONs for exact 2x / 50w numbers & notes
     a_for = json.loads((AUDIT_CACHE / "audit_forensics.json").read_text(encoding="utf-8"))
-    a_ml = json.loads((AUDIT_CACHE / "audit_micro_limit.json").read_text(encoding="utf-8"))
-    a_cat = json.loads((AUDIT_CACHE / "audit_catalyst.json").read_text(encoding="utf-8"))
-    a_t12 = json.loads((AUDIT_CACHE / "audit_t0_multi_t1_t2.json").read_text(encoding="utf-8"))
-    a_t3 = json.loads((AUDIT_CACHE / "audit_t0_multi_final.json").read_text(encoding="utf-8"))
     t2_res = json.loads((T0_CACHE / "t2_etf_results.json").read_text(encoding="utf-8"))
     t3_res = json.loads((T0_CACHE / "t3_spot_centurion_results.json").read_text(encoding="utf-8"))
 

@@ -1,7 +1,6 @@
 """Tests for `cn_data_hub.shadow` (sandbox, rewind, diff, corp-action replay, failure gates)."""
 from __future__ import annotations
 
-import math
 from pathlib import Path
 
 import numpy as np

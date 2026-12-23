@@ -310,7 +310,7 @@ def train_us_apex_live_fold_local(
     best_val = float("inf")
     best_state = None
     bad_ep = 0
-    for ep in range(epochs):
+    for _ep in range(epochs):
         model.train()
         perm = np.random.permutation(tr_days)
         for i in range(0, len(perm), 64):

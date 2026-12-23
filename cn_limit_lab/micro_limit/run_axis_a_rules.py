@@ -36,13 +36,8 @@ os.environ.setdefault("OMP_NUM_THREADS", "4")
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 import numpy as np
-import pandas as pd
 
 from micro_limit_engine import (
-    IS_END,
-    IS_START,
-    OOS_END,
-    OOS_START,
     AccountSimConfig,
     FastMarketStore,
     PortfolioSpec,
@@ -83,16 +78,13 @@ def build_rule_family_signals(
     """Return `{rule_name: (score_np, buy_elig_np)}` strictly inside `pool_mask`."""
     rk_sz = cs_rank_pct_np(facs["neg_mv"], pool_mask)
     rk_low_turn20 = cs_rank_pct_np(-facs["turn20"], pool_mask)
-    rk_low_turn5 = cs_rank_pct_np(-facs["turn5"], pool_mask)
     rk_low_vol20 = cs_rank_pct_np(-facs["vol20"], pool_mask)
     rk_rev5 = cs_rank_pct_np(-facs["roc5"], pool_mask)
     rk_rev10 = cs_rank_pct_np(-facs["roc10"], pool_mask)
-    rk_rev20 = cs_rank_pct_np(-facs["roc20"], pool_mask)
     rk_imo20 = cs_rank_pct_np(facs["intra_minus_over_20d"], pool_mask)
     rk_imo5 = cs_rank_pct_np(facs["intra_minus_over_5d"], pool_mask)
     rk_vwap20 = cs_rank_pct_np(facs["close_vs_vwap_20d"], pool_mask)
     rk_vwap5 = cs_rank_pct_np(facs["close_vs_vwap_5d"], pool_mask)
-    rk_low_ushad = cs_rank_pct_np(-facs["upper_shadow_5d"], pool_mask)
     rk_low_vrcorr = cs_rank_pct_np(-facs["vol_ret_corr20"], pool_mask)
     rk_pit = build_pit_hygiene_rank(facs, pool_mask)
 

@@ -975,8 +975,8 @@ def main() -> None:
             from signal_health.runner import build_signal_health_report
 
             build_signal_health_report()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] Signal health report refresh failed (non-blocking): {exc}", file=sys.stderr, flush=True)
     print(json.dumps(res, ensure_ascii=False))
 
 

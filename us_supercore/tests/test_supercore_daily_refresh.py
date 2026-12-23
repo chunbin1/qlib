@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -215,7 +214,6 @@ def test_overnight_inference_truncation_invariance() -> None:
 def test_be_a50_f10_pessimistic_same_bar_order_and_causal_ml_z() -> None:
     """Verify pessimistic bar-by-bar ordering (stop checked BEFORE breakeven arming on same bar) & causal ml_z."""
     spec = EXIT_SPEC_BY_NAME["be_a50_f10"]
-    entry = 100.0
     stop_pct = 0.04  # initial SHORT stop at 104.0
 
     # Bar 0 (entry 09:40): wild single bar hits BOTH high=105 (stop breach) AND low=94 (+6% favorable > 5% arm)

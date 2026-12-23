@@ -1,7 +1,6 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import pandas as pd
 import pytest
 
 from cn_data_hub.chain import ProviderChain

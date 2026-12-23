@@ -166,7 +166,7 @@ def test_vanguard_dip_hammer_domain_news_ok_and_truncation_invariance(tmp_path: 
     folds = vmod.build_vanguard_walkforward_folds(cal, embargo_td=15)
     assert len(folds) == 18
     cal_idx = {d: i for i, d in enumerate(cal)}
-    for tr_end, te_start, te_end in folds:
+    for tr_end, te_start, _te_end in folds:
         first_te = next(d for d in cal if d >= te_start)
         assert cal_idx[first_te] - cal_idx[tr_end] >= 15, f"Embargo < 15td for {tr_end} -> {first_te}"
 
@@ -296,7 +296,6 @@ def test_daily_refresh_morning_0935_vanguard_long_and_news_ok_sandbox(tmp_path: 
         m_lgb.fit(x_mat, y_vec)
         m_cat = CatBoostRegressor(iterations=8, depth=3, random_seed=1, verbose=0, allow_writing_files=False)
         m_cat.fit(x_mat, y_vec)
-        net = tmod.CenturionEventGateNet(x_mat.shape[1], len(mkt_cols), d_model=16, nhead=4) if prefix == "0940" else vmod.CenturionEventGateNet(x_mat.shape[1], len(mkt_cols), d_model=32, nhead=4)
         # Keep d_model=32 matching CenturionEventGateNet default
         net32 = tmod.CenturionEventGateNet(x_mat.shape[1], len(mkt_cols), d_model=32, nhead=4)
         if prefix == "0940":

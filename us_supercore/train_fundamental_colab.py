@@ -18,7 +18,6 @@ Two-stage workflow (strictly obeys no heavy local Mac training):
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -231,7 +230,6 @@ def prepare_colab_pack(
         sys.path.insert(0, str(repo_root))
 
     from us_supercore.fundamental_demand import (
-        PIT_DEMAND_RAW_COLS,
         build_pit_demand_panel,
         compute_supply_chain_resonance,
     )
@@ -449,7 +447,7 @@ def _eval_signal_metrics(
         rets: list[float] = []
         turns: list[float] = []
         prev_set: set[str] = set()
-        for d, grp in top.groupby("date", sort=True):
+        for _d, grp in top.groupby("date", sort=True):
             cur_set = set(grp["symbol"].tolist())
             gross = float(grp["fwd_open_1"].clip(-0.5, 0.5).mean())
             if prev_set:

@@ -25,7 +25,6 @@ Anti-Leakage & Selection Discipline:
 from __future__ import annotations
 
 import json
-import math
 import os
 from pathlib import Path
 import sys
@@ -601,7 +600,6 @@ def main() -> None:
                     best_is_score = obj
                     best_by_track[track_pool] = {**rec, "res": res, "p_cfg": pc}
 
-    stage2_df = pd.DataFrame(stage2_rows)
     for tp, binfo in best_by_track.items():
         print(
             f"  [IS Winner - {tp}] {binfo['archetype']} + {binfo['regime_mode']} | "
@@ -612,7 +610,7 @@ def main() -> None:
         )
 
     # Pick Overall Primary Champion strictly by highest IS objective across tracks!
-    overall_winner_pool = max(best_by_track.keys(), key=lambda k: best_by_track[k]["is_obj"])
+    overall_winner_pool = max(best_by_track.items(), key=lambda item: item[1]["is_obj"])[0]
     champ = best_by_track[overall_winner_pool]
     print(f"\n[Overall IS-Selected Primary Champion]: {overall_winner_pool} -> OOS CAGR={champ['oos_cagr']}%, 7y CAGR={champ['full_7y_cagr']}%")
 

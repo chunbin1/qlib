@@ -232,7 +232,6 @@ def _fetch_one_sina_daily(code6: str) -> tuple[str, pd.DataFrame]:
         except Exception:
             pass
     sym = ("sh" if code6.startswith("11") else "sz") + code6
-    last_err: Exception | None = None
     for attempt in range(3):
         try:
             df = ak.bond_cb_daily_sina(symbol=sym)
@@ -247,8 +246,7 @@ def _fetch_one_sina_daily(code6: str) -> tuple[str, pd.DataFrame]:
             df = df[(df["close"] > 0) & (df["volume"] > 0)].drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
             df.to_parquet(cache_fp, index=False)
             return code6, df
-        except Exception as exc:
-            last_err = exc
+        except Exception:
             time.sleep(0.5 * (attempt + 1))
     return code6, pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
 

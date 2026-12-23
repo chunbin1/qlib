@@ -20,7 +20,6 @@ import time
 import uuid
 from typing import Any
 
-import pyarrow.parquet as pq
 import requests
 import websocket
 
@@ -81,7 +80,6 @@ def build_compact_focal_dataset() -> Path:
     """
     import numpy as np
     import pandas as pd
-    from scipy.stats import rankdata
 
     LOCAL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     dst = LOCAL_CACHE_DIR / "focal_micro_u8.parquet"
@@ -116,7 +114,6 @@ def build_compact_focal_dataset() -> Path:
 
     X_f32 = df[feat_cols].to_numpy(dtype=np.float32)
     X_u8 = np.zeros(X_f32.shape, dtype=np.uint8)
-    n_cols = X_f32.shape[1]
     for s, e in zip(starts, ends):
         blk = X_f32[s:e]
         out_blk = X_u8[s:e]

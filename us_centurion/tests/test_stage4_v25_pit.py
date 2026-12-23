@@ -5,7 +5,6 @@ All tests execute strictly inside `tmp_path` and NEVER write to `~/.qlib` or any
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 from pathlib import Path
 import sys
@@ -480,7 +479,7 @@ def test_morning_0935_v25_short_and_fail_closed(tmp_path: Path, monkeypatch) -> 
     cent_cache = tmp_path / "cent_cache"
     cent_cache.mkdir()
     bars = []
-    for s_i, sym in enumerate(("S0", "S1")):
+    for _s_i, sym in enumerate(("S0", "S1")):
         row = {c: 0.0 for c in base_feats + base_mkt}
         row.update({
             "sym": sym, "bar_date": "2026-12-23", "prev_feature_date": "2026-12-22",

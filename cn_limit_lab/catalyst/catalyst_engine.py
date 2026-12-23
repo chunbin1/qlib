@@ -755,7 +755,6 @@ def build_feature_workspace(store: CatalystStore) -> dict[str, Any]:
     # Market-cap rank inside clean tradable A-shares (to explicitly isolate Non-Micro vs All-A vs Dual-20cm!)
     mv_rank_asc = mv.where(hygiene & (amt_med20 >= 2e7)).rank(axis=1, ascending=True, method="first")
 
-    cols_20cm = [c for c in codes if is_20cm_code(c)]
     cols_star = [c for c in codes if is_star_code(c)]
     cols_chinext = [c for c in codes if c.startswith("SZ30")]
 
@@ -882,7 +881,6 @@ def build_feature_workspace(store: CatalystStore) -> dict[str, Any]:
 
     ind_nav_df = pd.DataFrame((1.0 + ind_ret_1d).cumprod(axis=0), index=cal)
     ind_mom5_df = ind_nav_df / ind_nav_df.shift(5) - 1.0
-    ind_mom10_df = ind_nav_df / ind_nav_df.shift(10) - 1.0
     ind_mom20_df = ind_nav_df / ind_nav_df.shift(20) - 1.0
 
     ind_br_df = pd.DataFrame(ind_breadth20, index=cal)

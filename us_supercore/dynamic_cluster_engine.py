@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
-import gzip
 import json
 import math
 import os
@@ -33,7 +32,6 @@ from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 
 try:
     from us_data_hub.v1.hub import (
@@ -52,7 +50,6 @@ from us_supercore.fundamental_demand import (
     DEFAULT_SEC_ON_DEMAND_DIR,
     DEFAULT_STAGE3_CIK_MAP_PATH,
     DEFAULT_STAGE3_FACTS_DIR,
-    DEMAND_CYCLE_LABELS,
     PIT_DEMAND_RAW_COLS,
     _cs_z_matrix,
     _load_ciks_interval_index,
@@ -445,7 +442,6 @@ def compute_pit_dna_affinity(
     pit_row_mat: dict[str, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute `(N, N)` positive cosine similarity on PIT SEC XBRL structural DNA at `anchor_t`."""
-    N = xbrl_flags.shape[0]
     dio = pit_row_mat["pit_dio_days"]
     gm = pit_row_mat["pit_gm_ttm"]
     capex = pit_row_mat["pit_capex_yoy"]
@@ -1518,7 +1514,7 @@ def build_dynamic_clusters_and_resonance(
             tier_buckets[cinfo["chain_tier"]].append(cid)
 
         # Assign deterministic slot order within each tier
-        for t_tier, cid_list in tier_buckets.items():
+        for _t_tier, cid_list in tier_buckets.items():
             for slot_i, cid in enumerate(sorted(cid_list)):
                 cluster_infos[cid]["chain_slot"] = slot_i
 

@@ -1537,8 +1537,8 @@ def _run_opt_iv_infer_safe(
         print(f"[WARN] Opt-IV incremental inference failed (non-blocking): {exc}", file=sys.stderr, flush=True)
         try:
             _write_opt_iv_status(cdir, {"ok": False, "reason": f"exception:{str(exc)[:200]}"})
-        except Exception:
-            pass
+        except OSError as status_exc:
+            print(f"[WARN] Failed to write opt-iv status file: {status_exc}", file=sys.stderr, flush=True)
         return {"ok": False, "reason": f"exception:{exc}"}
 
 
@@ -1803,8 +1803,8 @@ def main() -> None:
             from signal_health.runner import build_signal_health_report
 
             build_signal_health_report()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] Signal health report refresh failed (non-blocking): {exc}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

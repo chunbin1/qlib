@@ -1,6 +1,5 @@
 import logging
 import math
-import pandas as pd
 import pytest
 
 from cn_data_hub.providers.base import Capability, NotSupported, ProviderAuthError, ProviderError, ProviderNotReady

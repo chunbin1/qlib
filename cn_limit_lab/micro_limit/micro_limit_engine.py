@@ -22,11 +22,8 @@ Guarantees all 6 Hard Quant Gatekeepers:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import math
-import os
 from pathlib import Path
-import time
 from typing import Any, Literal
 
 import numpy as np
@@ -467,7 +464,6 @@ def build_pure_panel_factors(store: FastMarketStore) -> dict[str, np.ndarray]:
     ma5 = ac.rolling(5, min_periods=3).mean()
     ma10 = ac.rolling(10, min_periods=5).mean()
     ma20 = ac.rolling(20, min_periods=10).mean()
-    ma60 = ac.rolling(60, min_periods=20).mean()
     bias5 = ac / ma5 - 1.0
     bias10 = ac / ma10 - 1.0
     bias20 = ac / ma20 - 1.0

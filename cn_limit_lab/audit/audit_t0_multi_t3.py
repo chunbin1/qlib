@@ -12,7 +12,6 @@ from typing import Any
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-import numpy as np
 import pandas as pd
 
 REPO = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy")

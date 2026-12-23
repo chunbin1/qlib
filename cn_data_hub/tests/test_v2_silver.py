@@ -38,7 +38,6 @@ from cn_data_hub.v2 import (
     SILVER_INDUSTRY_DICT_RELPATH,
     SILVER_PIT_YJBB_RELPATH,
     SILVER_STATIC_SNAPSHOTS_RELPATH,
-    ShardEntry,
     append_bitemporal_events,
     append_daily_equities,
     append_pit_fundamentals_yjbb,
