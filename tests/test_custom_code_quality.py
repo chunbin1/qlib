@@ -39,6 +39,8 @@ def _is_broad_exception(exc_node: ast.expr | None) -> bool:
         return True
     if isinstance(exc_node, ast.Name):
         return exc_node.id in {"Exception", "BaseException"}
+    if isinstance(exc_node, ast.Attribute):
+        return exc_node.attr in {"Exception", "BaseException"}
     if isinstance(exc_node, ast.Tuple):
         return any(_is_broad_exception(elt) for elt in exc_node.elts)
     return False
