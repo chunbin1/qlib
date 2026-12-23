@@ -515,6 +515,17 @@ def test_us_hub_registers_supercore_gold_and_view_symlinks(tmp_path: Path) -> No
     (sc / "supercore_supply_chain_map.json").write_text(
         json.dumps({"ecosystems": {}, "symbol_to_ecosystem": {}}), encoding="utf-8"
     )
+    _atomic_to_parquet(
+        pd.DataFrame({"date": ["2026-12-21"], "symbol": ["NVDA"], "score_supercore_fund": [2.6]}),
+        sc / "supercore_dynamic_signals.parquet",
+    )
+    _atomic_to_parquet(
+        pd.DataFrame({"anchor_date": ["2026-12-10"], "cluster_id": ["dyn_c01"], "label": ["AI Compute"]}),
+        sc / "supercore_dynamic_anchors.parquet",
+    )
+    (sc / "supercore_dynamic_map.json").write_text(
+        json.dumps({"is_dynamic": True, "ecosystems": {}, "symbol_to_ecosystem": {}}), encoding="utf-8"
+    )
     _atomic_to_parquet(pd.DataFrame({"date": ["2026-12-21"], "ust_2y": [4.8]}), sc / "supercore_macro_gate_d1.parquet")
     _atomic_to_parquet(pd.DataFrame({"d": ["20261218"], "symbol": ["DRI"], "side": ["SHORT"]}), sc / "supercore_intraday_be_signals.parquet")
     _atomic_to_parquet(pd.DataFrame({"d": ["20261218"], "symbol": ["DRI"], "side": ["SHORT"]}), sc / "supercore_v25_short_signals.parquet")

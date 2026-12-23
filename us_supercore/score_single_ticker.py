@@ -85,6 +85,7 @@ from us_supercore.supply_chain_graph import (
     load_supply_chain_map,
     resolve_symbol_ecosystem,
 )
+from us_supercore.dynamic_cluster_engine import attach_ticker_to_dynamic_cluster_on_date
 
 DEFAULT_APEX_MODELS_DIR = Path(
     os.environ.get("CBQ_US_APEX_MODELS_DIR", str(Path.home() / ".qlib" / "us_apex_models"))
@@ -243,6 +244,8 @@ def _build_live_fundamental_block(
     models_dir: Path,
     raw_dir: Path,
     allow_network: bool,
+    ticker_close_series: pd.Series | None = None,
+    wide_close_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build strictly causal read-only `"fundamental"` payload for `sym` on the (514 + 1) cross-section."""
     sc_map = load_supply_chain_map(cache_dir=cache_dir)
@@ -401,6 +404,36 @@ def _build_live_fundamental_block(
     eco_label = str(last_row.get("sc_ecosystem_label") or eco_meta.get("label") or eco_key)
     demand_focus = str(eco_meta.get("demand_focus") or ECOSYSTEM_DEFS.get(eco_key, {}).get("demand_focus") or "")
 
+    dyn_cluster_payload: dict[str, Any] | None = None
+    try:
+        att_kwargs: dict[str, Any] = {"cache_dir": cache_dir}
+        if wide_close_path is not None:
+            att_kwargs["wide_close_path"] = wide_close_path
+        att = attach_ticker_to_dynamic_cluster_on_date(
+            sym,
+            ticker_close_series if ticker_close_series is not None else pd.Series(dtype=np.float64),
+            eff_ts,
+            **att_kwargs,
+        )
+        if att is not None:
+            dc_id, dc_meta, near_peers = att
+            dyn_cluster_payload = {
+                "cluster_id": dc_id,
+                "anchor_date": dc_meta.get("anchor_date"),
+                "label": dc_meta.get("label"),
+                "short_label": dc_meta.get("short_label"),
+                "demand_focus": dc_meta.get("demand_focus"),
+                "chain_tier": dc_meta.get("chain_tier"),
+                "cohesion": dc_meta.get("cohesion"),
+                "lifecycle": dc_meta.get("lifecycle"),
+                "lifecycle_label": dc_meta.get("lifecycle_label"),
+                "age_anchors": dc_meta.get("age_anchors"),
+                "leaders": dc_meta.get("leaders") or [],
+                "nearest_peers": [{"symbol": p, "corr": c} for p, c in near_peers[:6]],
+            }
+    except Exception:
+        dyn_cluster_payload = None
+
     return {
         "available": True,
         "score_supercore_fund": fund_score_val,
@@ -422,6 +455,7 @@ def _build_live_fundamental_block(
         "sec_last_filed": sec_meta.get("last_filed"),
         "metrics": metrics,
         "supply_chain": supply_chain,
+        "dynamic_cluster": dyn_cluster_payload,
     }
 
 
@@ -1372,6 +1406,8 @@ def score_single_ticker(
         models_dir=models_dir,
         raw_dir=raw_dir,
         allow_network=allow_network,
+        ticker_close_series=close_s,
+        wide_close_path=wc_p,
     )
 
     elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
