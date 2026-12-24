@@ -171,7 +171,6 @@ def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
 
 def _align_df_to_schema(df_new: pd.DataFrame, ref_df: pd.DataFrame) -> pd.DataFrame:
     """将增量 DataFrame 严格对齐到历史表 `ref_df` 的列顺序与精确 dtype，杜绝 concat 后 float64/object 漂移。"""
-    n = len(df_new)
     idx = df_new.index
     aligned: dict[str, pd.Series] = {}
     for col in ref_df.columns:
@@ -228,8 +227,8 @@ def _is_nyse_early_close(ymd: str) -> bool:
         early_set = getattr(news_core, "NYSE_EARLY_CLOSE_DAYS", None)
         if early_set is not None:
             return ymd in early_set
-    except Exception:
-        pass
+    except (ImportError, AttributeError, OSError, TypeError, ValueError) as exc:
+        print(f"[WARN] 查询 NYSE 半日市日历失败（{ymd}，按常规收盘处理）：{exc}", file=sys.stderr, flush=True)
     return False
 
 
@@ -379,7 +378,7 @@ def archive_post_close_intraday_signals(
     """
     c_dir = Path(cache_dir).expanduser() if cache_dir is not None else CACHE_DIR
     m_dir = Path(models_dir).expanduser() if models_dir is not None else MODELS_DIR
-    a_dir = Path(apex_cache).expanduser() if apex_cache is not None else APEX_CACHE
+    _ = apex_cache
     eff_ib, eff_alp = _resolve_5m_dirs(ib_dir=ib_dir, alpaca_dir=alpaca_dir)
     target_ymd = _norm_ymd(target_d)
     assert target_ymd is not None
@@ -1294,8 +1293,8 @@ def run_morning_0935(
                         raise RuntimeError(
                             f"Non-finite weight {pname!r} in {gate_path.name} state[{s_idx}]; refusing silent degradation"
                         )
-            xt = torch.from_numpy(x_mat).float().unsqueeze(0)
-            mt = torch.from_numpy(mkt_940[0:1]).float()
+            xt = torch.from_numpy(np.array(x_mat, copy=True)).float().unsqueeze(0)
+            mt = torch.from_numpy(np.array(mkt_940[0:1], copy=True)).float()
             pad = torch.zeros((1, len(day_df)), dtype=torch.bool)
             pred_g = np.zeros(len(day_df), dtype=np.float32)
             with torch.no_grad():
