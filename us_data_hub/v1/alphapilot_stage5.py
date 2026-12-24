@@ -167,44 +167,148 @@ STAGE5_REGIME_MACRO_COLS: tuple[str, ...] = (
     "hyg_lqd_ret_20d",
 )
 
-_DELIST_SUFFIX_RE = re.compile(r"^([A-Z0-9.]+)-\d{6}$")
+# Explicit verified raw->canonical symbol whitelist (ZERO blind Q/B or -YYYYMM guessing!).
+# Every entry was verified against us_apex_panel prices (med_err == 0.000000) & SEC CIK identity.
+VERIFIED_SYMBOL_ALIASES: dict[str, str] = {
+    "BF-B": "BF.B",
+    "BRK-B": "BRK.B",
+    "QVCAQ": "QVCA",
+    "SIVBQ": "SIVB",
+}
+
+# Verified delisted CIK-only aliases (canonical ticker absent from ciks/us; entity verified).
+VERIFIED_CIK_ONLY_ALIASES: dict[str, str] = {
+    "ANSS-202507": "ANSS",
+    "CA-201811": "CA",
+}
 
 
 # ---------------------------------------------------------------------------
-# 1. Symbol Alias Resolution & Causal Split Multipliers (Zero Survivorship Bias)
+# 1. Symbol Alias Resolution, Collision Guard & Price Consistency Gate
 # ---------------------------------------------------------------------------
 
-def build_symbol_alias_map(core_symbols: list[str]) -> dict[str, str]:
-    """Build deterministic raw-ticker -> canonical Core-745 symbol mapping.
+def build_symbol_alias_map(
+    core_symbols: list[str],
+    *,
+    include_cik_only: bool = False,
+) -> dict[str, str]:
+    """Build strict raw-ticker -> canonical Core-745 mapping using ONLY exact match + verified whitelist.
 
-    Recovers bankrupt/delisted and share-class tickers whose AlphaPilot symbol differs
-    from `us_apex_panel` (e.g., `SIVBQ -> SIVB`, `FRCB -> FRC`, `QVCAQ -> QVCA`,
-    `FTRB -> FTR`, `BRK-B -> BRK.B`, `BF-B -> BF.B`).
+    NEVER auto-generates `s+"Q"`, `s+"B"`, or `-YYYYMM` suffixes (which collide real stocks with
+    unrelated ETFs/companies such as V<-VB, MU<-MUB, HD<-HDB, F<-FB, BLK<-BLKB, DOC<-DOC-202402).
     """
     core_set = set(core_symbols)
     alias: dict[str, str] = {s: s for s in core_symbols}
-    for s in core_symbols:
-        for cand in (s + "Q", s + "B", s.replace(".", "-"), s.replace("-", ".")):
-            if cand != s and cand not in core_set and cand not in alias:
-                alias[cand] = s
+    for raw, canon in VERIFIED_SYMBOL_ALIASES.items():
+        if canon in core_set and raw not in core_set:
+            alias[raw] = canon
+    if include_cik_only:
+        for raw, canon in VERIFIED_CIK_ONLY_ALIASES.items():
+            if canon in core_set and raw not in core_set:
+                alias[raw] = canon
     return alias
 
 
-def canonicalize_symbol_series(ser: pd.Series, alias_map: dict[str, str], core_set: set[str]) -> pd.Series:
-    """Map raw AlphaPilot symbols (including `-YYYYMM` delisted suffixes) to canonical Core-745."""
-    uniq = ser.dropna().unique()
-    local_map: dict[Any, str | None] = {}
-    for raw in uniq:
-        s = str(raw)
-        if s in alias_map:
-            local_map[raw] = alias_map[s]
-        else:
-            m = _DELIST_SUFFIX_RE.match(s)
-            if m and m.group(1) in core_set:
-                local_map[raw] = m.group(1)
-            else:
-                local_map[raw] = None
-    return ser.map(local_map)
+def canonicalize_symbol_series(ser: pd.Series, alias_map: dict[str, str], core_set: set[str] | None = None) -> pd.Series:
+    """Strictly map raw AlphaPilot symbols via exact dictionary lookup (no blind suffix regex)."""
+    return ser.map(alias_map)
+
+
+def assert_zero_collisions(df: pd.DataFrame, subset: list[str], label: str) -> None:
+    """Hard assertion: raise ValueError if canonicalization produces ANY duplicate key."""
+    if len(df) == 0:
+        return
+    dup_mask = df.duplicated(subset=subset, keep=False)
+    if dup_mask.any():
+        n_extra = int(df.duplicated(subset=subset, keep="first").sum())
+        sample = df.loc[dup_mask, subset].head(10).to_dict(orient="records")
+        raise ValueError(
+            f"[COLLISION_GATE] {label} has {n_extra} duplicate {subset} rows after canonicalization! "
+            f"Sample: {sample}"
+        )
+
+
+def validate_raw_close_price_consistency(
+    raw_close_wide: pd.DataFrame,
+    apex_panel: pd.DataFrame,
+    splits_df: pd.DataFrame,
+    dividends_df: pd.DataFrame,
+    *,
+    min_match_rate: float = 0.995,
+    rel_tol: float = 1e-3,
+) -> dict[str, Any]:
+    """Verify raw_close daily return consistency vs us_apex_panel outside split/ex-div dates.
+
+    Outside split and ex-dividend dates, `(raw_close(t)/raw_close(t-1)) / (apex_close(t)/apex_close(t-1))`
+    must satisfy `|rel - 1| < rel_tol` on >= `min_match_rate` (default 99.5%) of stock-days.
+    Raises ValueError immediately if violated (catches any mis-mapped ticker/ETF collision).
+    """
+    symbols = list(raw_close_wide.columns)
+    alias_map = build_symbol_alias_map(symbols)
+
+    rc_long = raw_close_wide.stack().rename("raw_close").reset_index()
+    rc_long.columns = ["date", "symbol", "raw_close"]
+    rc_long["date"] = pd.to_datetime(rc_long["date"])
+
+    ap = apex_panel[["date", "symbol", "close"]].copy()
+    ap["date"] = pd.to_datetime(ap["date"])
+    m = ap.merge(rc_long, on=["date", "symbol"], how="inner").sort_values(["symbol", "date"])
+
+    corp_pairs: set[tuple[pd.Timestamp, str]] = set()
+    if len(splits_df) > 0:
+        sp = splits_df.copy()
+        if "spin" in sp.columns:
+            sp = sp[~sp["spin"].map(lambda x: bool(x) if pd.notna(x) else False)]
+        sp["_sym"] = sp["symbol"].map(alias_map)
+        sp = sp.dropna(subset=["_sym", "date"])
+        sp["_dt"] = pd.to_datetime(sp["date"]).dt.normalize()
+        corp_pairs.update(zip(sp["_dt"], sp["_sym"]))
+    if len(dividends_df) > 0:
+        dv = dividends_df.copy()
+        dv["_sym"] = dv["symbol"].map(alias_map)
+        dv = dv.dropna(subset=["_sym", "date"])
+        dv["_dt"] = pd.to_datetime(dv["date"]).dt.normalize()
+        corp_pairs.update(zip(dv["_dt"], dv["_sym"]))
+
+    m["prev_raw"] = m.groupby("symbol", sort=False)["raw_close"].shift(1)
+    m["prev_ap"] = m.groupby("symbol", sort=False)["close"].shift(1)
+    m["prev_date"] = m.groupby("symbol", sort=False)["date"].shift(1)
+    consec = (m["date"] - m["prev_date"]).dt.days <= 5
+    is_corp = pd.Series(list(zip(m["date"], m["symbol"])), index=m.index).isin(corp_pairs)
+    chk = m[consec & (~is_corp) & (m["prev_raw"] > 0.0) & (m["prev_ap"] > 0.0)].copy()
+
+    if len(chk) == 0:
+        raise ValueError("[PRICE_CONSISTENCY_GATE] Zero overlapping stock-days to validate!")
+
+    rel = (chk["raw_close"] / chk["prev_raw"]) / (chk["close"] / chk["prev_ap"])
+    err = (rel - 1.0).abs()
+    match_rate = float((err < rel_tol).mean())
+
+    spot_syms = ["V", "MU", "HD", "DOC", "COR", "GEN", "WTW", "COHR", "JPM", "BLK", "SIVB", "BRK.B", "BF.B"]
+    spot: dict[str, dict[str, Any]] = {}
+    for s in spot_syms:
+        sub = chk[chk["symbol"] == s]
+        if len(sub) > 0:
+            r_s = ((sub["raw_close"] / sub["prev_raw"]) / (sub["close"] / sub["prev_ap"]) - 1.0).abs()
+            spot[s] = {
+                "n_days": int(len(sub)),
+                "match_rate_1e3": round(float((r_s < rel_tol).mean()), 5),
+                "median_abs_err": round(float(r_s.median()), 6),
+            }
+
+    if match_rate < min_match_rate:
+        raise ValueError(
+            f"[PRICE_CONSISTENCY_GATE] Failed! match_rate(|rel-1|<{rel_tol}) = {match_rate:.5f} < {min_match_rate:.5f}"
+        )
+
+    return {
+        "checked_pairs": int(len(chk)),
+        "rel_tol": float(rel_tol),
+        "match_rate": round(match_rate, 5),
+        "min_required": float(min_match_rate),
+        "passed": True,
+        "spot_checks": spot,
+    }
 
 
 def build_causal_split_cum_factor(
@@ -340,6 +444,7 @@ def _aggregate_hourly_chunk_to_daily(
     df = df.dropna(subset=["symbol"])
     if len(df) == 0:
         return pd.DataFrame()
+    assert_zero_collisions(df, ["datetime", "symbol"], "kline_1h_us")
 
     dt = pd.to_datetime(df["datetime"])
     if dt.dt.tz is None:
@@ -777,20 +882,36 @@ def _compute_pit_instant_from_ledger(ledger: dict[date, float]) -> tuple[float, 
 def _build_cik_to_symbols(
     ciks_df: pd.DataFrame,
     symbols: list[str],
-) -> dict[str, list[tuple[str, date | None, date | None]]]:
-    """Map CIK -> list of (canonical_symbol, from_date, to_date) for Core-745 symbols."""
-    alias_map = build_symbol_alias_map(symbols)
-    core_set = set(symbols)
+) -> dict[str, list[tuple[str, date, date]]]:
+    """Map CIK -> list of (canonical_symbol, active_from, active_to) with strict entity identity.
+
+    - Uses ONLY exact Core-745 match + verified whitelists (`VERIFIED_SYMBOL_ALIASES` +
+      `VERIFIED_CIK_ONLY_ALIASES`). NEVER maps unrelated tickers like A<-AB or BLK<-BLKB.
+    - Preserves sequential holding-company CIK transitions (e.g., APA, AVGO, BG, BLK) by keeping
+      each CIK's exact `[from, to]` ownership window (extending only the earliest CIK's `from`
+      back to `2009-01-01` so pre-2016 SEC filings seed 2016+ TTM).
+    """
+    alias_map = build_symbol_alias_map(symbols, include_cik_only=True)
     df = ciks_df.copy()
-    df["_sym"] = canonicalize_symbol_series(df["symbol"], alias_map, core_set)
-    df = df.dropna(subset=["_sym", "cik"])
-    cik_map: dict[str, list[tuple[str, date | None, date | None]]] = {}
-    for row in df[["cik", "_sym", "from", "to"]].itertuples(index=False):
-        cik_str = str(row[0]).zfill(10) if str(row[0]).isdigit() else str(row[0])
-        sym = str(row[1])
-        d_from = _to_date(row[2])
-        d_to = _to_date(row[3])
-        cik_map.setdefault(cik_str, []).append((sym, d_from, d_to))
+    df["_sym"] = canonicalize_symbol_series(df["symbol"], alias_map)
+    df = df.dropna(subset=["_sym", "cik"]).copy()
+    df["_cik"] = df["cik"].astype(str).apply(lambda s: s.zfill(10) if s.isdigit() else s)
+    df["_from"] = df["from"].map(_to_date)
+    df["_to"] = df["to"].map(_to_date)
+
+    # Sort each symbol's CIK intervals chronologically; extend earliest CIK start to 2009-01-01
+    # so 2014-2015 filings seed 2016+ TTM, while keeping exact transition boundaries for reorgs!
+    cik_map: dict[str, list[tuple[str, date, date]]] = {}
+    for sym, grp in df.groupby("_sym", sort=False):
+        rows = []
+        for cik_s, d_f, d_t in zip(grp["_cik"], grp["_from"], grp["_to"]):
+            rows.append((str(cik_s), d_f or date(2009, 1, 1), d_t or date(2099, 12, 31)))
+        rows.sort(key=lambda x: (x[1], x[2]))
+        for idx_r, (cik_s, d_f, d_t) in enumerate(rows):
+            eff_from = date(2009, 1, 1) if idx_r == 0 else d_f
+            # Last CIK gets +1y grace at the right tail in case filing arrives right after delist
+            eff_to = date(min(d_t.year + 1, 2099), 12, 31) if idx_r == len(rows) - 1 else d_t
+            cik_map.setdefault(cik_s, []).append((str(sym), eff_from, eff_to))
     return cik_map
 
 
@@ -915,47 +1036,73 @@ def build_shareholder_yield_fcf_features(
             for row in grp_sc[["_cik", "_avail_d", "cnt_d", "tot_shares"]].itertuples(index=False):
                 sc_by_cik.setdefault(str(row[0]), []).append((row[1], row[2], float(row[3])))
 
-    # Helper to resolve active canonical symbols for a CIK at `avail_d`
+    # Helper to resolve active canonical symbols for a CIK at `avail_d` (strict [eff_from, eff_to] check!)
     def _syms_for_cik(cik_str: str, avail_d: date) -> list[int]:
         entries = cik_map.get(cik_str, [])
-        matched = []
-        for sym, d_from, d_to in entries:
-            # Allow 400d grace before `from` (since ciks_us `from` starts 2016-01-04 while financials start 2014)
-            ok_from = True if d_from is None else (avail_d >= date(d_from.year - 3, 1, 1))
-            ok_to = True if d_to is None else (avail_d <= date(min(d_to.year + 1, 2099), 12, 31))
-            if ok_from and ok_to:
-                matched.append(sym_to_idx[sym])
-        if not matched:
-            matched = [sym_to_idx[sym] for sym, _, _ in entries]
+        matched = [
+            sym_to_idx[sym]
+            for sym, d_from, d_to in entries
+            if d_from <= avail_d <= d_to
+        ]
         return sorted(set(matched))
 
-    # Build per-CIK double-temporal PIT ledgers
+    # Build per-SYMBOL unified chronological PIT ledgers (handles holding-company CIK transitions
+    # like APA/AVGO/BG/BLK seamlessly across old->new CIK without ever mixing unrelated entities!)
     if len(fin) > 0:
-        for cik_str, cgrp in fin.groupby("_cik", sort=False):
-            # Maintain separate PIT ledgers per item
+        # Map each (cik, avail_d) filing row to its active canonical symbol(s)
+        fin_sym_rows: list[pd.DataFrame] = []
+        # Fast mapping: assign active symbols per unique (_cik, _avail_d)
+        cik_avail_pairs = fin[["_cik", "_avail_d"]].drop_duplicates()
+        pair_to_syms: dict[tuple[str, date], list[int]] = {}
+        for c_s, av_d in zip(cik_avail_pairs["_cik"], cik_avail_pairs["_avail_d"]):
+            js = _syms_for_cik(c_s, av_d)
+            if js:
+                pair_to_syms[(c_s, av_d)] = js
+
+        # Expand rows to (sym_idx, _avail_dt, _avail_d, item, _end_d, span, value)
+        c_arr = fin["_cik"].to_numpy()
+        av_d_arr = fin["_avail_d"].to_numpy()
+        av_dt_arr = fin["_avail_dt"].to_numpy()
+        it_arr = fin["item"].to_numpy()
+        en_arr = fin["_end_d"].to_numpy()
+        sp_arr = fin["span"].to_numpy()
+        vl_arr = fin["value"].to_numpy(dtype=np.float64)
+
+        by_sym_records: dict[int, list[tuple[Any, date, str, date, str, float]]] = {}
+        for i in range(len(fin)):
+            js = pair_to_syms.get((c_arr[i], av_d_arr[i]))
+            if not js:
+                continue
+            rec = (av_dt_arr[i], av_d_arr[i], it_arr[i], en_arr[i], sp_arr[i], vl_arr[i])
+            for j in js:
+                by_sym_records.setdefault(j, []).append(rec)
+
+        for j, recs in by_sym_records.items():
+            # Strictly sort chronologically by (avail_dt, end_d)
+            recs.sort(key=lambda r: (r[0], r[3]))
             f_ledgers: dict[str, dict[tuple[date, str], float]] = {it: {} for it in _FLOW_ITEMS}
             i_ledgers: dict[str, dict[date, float]] = {it: {} for it in _INSTANT_ITEMS}
-            sf_ledger: dict[date, float] = {}  # diluted/basic shares fallback
+            sf_ledger: dict[date, float] = {}
 
-            # Group by (available_date) so all items in a filing batch update together
-            for avail_d, agrp in cgrp.groupby("_avail_d", sort=True):
+            n_rec = len(recs)
+            k = 0
+            while k < n_rec:
+                avail_d = recs[k][1]
+                k_end = k + 1
+                while k_end < n_rec and recs[k_end][1] == avail_d:
+                    k_end += 1
+
                 eff_idx = next_td_strictly_after(avail_d, calendar_dates)
                 if eff_idx >= n_td:
-                    continue
-                target_js = _syms_for_cik(cik_str, avail_d)
-                if not target_js:
+                    k = k_end
                     continue
 
                 touched_flow: set[str] = set()
                 touched_inst: set[str] = set()
                 touched_sf = False
 
-                for item, end_d, span, val in zip(
-                    agrp["item"].to_numpy(),
-                    agrp["_end_d"].to_numpy(),
-                    agrp["span"].to_numpy(),
-                    agrp["value"].to_numpy(dtype=np.float64),
-                ):
+                for idx_r in range(k, k_end):
+                    _, _, item, end_d, span, val = recs[idx_r]
                     if item in f_ledgers and span in ("Q", "H", "9M", "FY"):
                         f_ledgers[item][(end_d, span)] = val
                         touched_flow.add(item)
@@ -963,7 +1110,6 @@ def build_shareholder_yield_fcf_features(
                         i_ledgers[item][end_d] = val
                         touched_inst.add(item)
                     elif item in _SHARE_FALLBACK_ITEMS and val > 0.0 and span in ("Q", "FY", "H", "9M"):
-                        # Prefer shares_diluted over shares_basic for the same end_d
                         if item == "shares_diluted" or end_d not in sf_ledger:
                             sf_ledger[end_d] = val
                             touched_sf = True
@@ -972,75 +1118,76 @@ def build_shareholder_yield_fcf_features(
                     res = _compute_pit_ttm_from_ledger(f_ledgers[it])
                     if res is not None:
                         c_val, p_val, _ = res
-                        for j in target_js:
-                            flow_curr[it][eff_idx, j] = c_val
-                            if it in flow_prev and np.isfinite(p_val):
-                                flow_prev[it][eff_idx, j] = p_val
+                        flow_curr[it][eff_idx, j] = c_val
+                        if it in flow_prev and np.isfinite(p_val):
+                            flow_prev[it][eff_idx, j] = p_val
 
                 for it in touched_inst:
                     res = _compute_pit_instant_from_ledger(i_ledgers[it])
                     if res is not None:
                         c_val, p_val, end_d = res
-                        for j in target_js:
-                            inst_curr[it][eff_idx, j] = c_val
-                            if it in inst_prev and np.isfinite(p_val):
-                                inst_prev[it][eff_idx, j] = p_val
-                            if it == "shares_outstanding" and c_val > 0.0:
-                                sp_c = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, end_d)
-                                adj_c = c_val / sp_c
-                                causal_shares_mat[eff_idx, j] = adj_c
-                                # 1Y prior split-adjusted share shrinkage
-                                prev_cands = [d for d in i_ledgers[it].keys() if 315 <= (end_d - d).days <= 415]
-                                if prev_cands:
-                                    best_p = min(prev_cands, key=lambda d: abs((end_d - d).days - 365))
-                                    pv = i_ledgers[it][best_p]
-                                    if pv > 0.0:
-                                        sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
-                                        adj_p = pv / sp_p
-                                        causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / adj_p)
+                        inst_curr[it][eff_idx, j] = c_val
+                        if it in inst_prev and np.isfinite(p_val):
+                            inst_prev[it][eff_idx, j] = p_val
+                        if it == "shares_outstanding" and c_val > 0.0:
+                            sp_c = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, end_d)
+                            adj_c = c_val / sp_c
+                            causal_shares_mat[eff_idx, j] = adj_c
+                            prev_cands = [d for d in i_ledgers[it].keys() if 315 <= (end_d - d).days <= 415]
+                            if prev_cands:
+                                best_p = min(prev_cands, key=lambda d: abs((end_d - d).days - 365))
+                                pv = i_ledgers[it][best_p]
+                                if pv > 0.0:
+                                    sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
+                                    adj_p = pv / sp_p
+                                    causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / adj_p)
 
                 if touched_sf and "shares_outstanding" not in touched_inst:
                     res = _compute_pit_instant_from_ledger(sf_ledger)
                     if res is not None:
                         c_val, _, end_d = res
-                        if c_val > 0.0:
-                            for j in target_js:
-                                if not np.isfinite(causal_shares_mat[eff_idx, j]):
-                                    sp_c = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, end_d)
-                                    adj_c = c_val / sp_c
-                                    causal_shares_mat[eff_idx, j] = adj_c
-                                    prev_cands = [d for d in sf_ledger.keys() if 315 <= (end_d - d).days <= 415]
-                                    if prev_cands:
-                                        best_p = min(prev_cands, key=lambda d: abs((end_d - d).days - 365))
-                                        pv = sf_ledger[best_p]
-                                        if pv > 0.0:
-                                            sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
-                                            adj_p = pv / sp_p
-                                            if not np.isfinite(causal_shares_1y_ret_mat[eff_idx, j]):
-                                                causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / adj_p)
+                        if c_val > 0.0 and not np.isfinite(causal_shares_mat[eff_idx, j]):
+                            sp_c = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, end_d)
+                            adj_c = c_val / sp_c
+                            causal_shares_mat[eff_idx, j] = adj_c
+                            prev_cands = [d for d in sf_ledger.keys() if 315 <= (end_d - d).days <= 415]
+                            if prev_cands:
+                                best_p = min(prev_cands, key=lambda d: abs((end_d - d).days - 365))
+                                pv = sf_ledger[best_p]
+                                if pv > 0.0:
+                                    sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
+                                    adj_p = pv / sp_p
+                                    if not np.isfinite(causal_shares_1y_ret_mat[eff_idx, j]):
+                                        causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / adj_p)
 
-    # Supplement dual-class shares from `share_classes/us` (e.g. GOOG/GOOGL/META)
+                k = k_end
+
+    # Supplement dual-class shares from `share_classes/us` (e.g. GOOG/GOOGL/META), unified per symbol
+    sc_by_sym: dict[int, list[tuple[date, date, float]]] = {}
     for cik_str, events in sc_by_cik.items():
+        for avail_d, cnt_d, tot_sh in events:
+            for j in _syms_for_cik(cik_str, avail_d):
+                sc_by_sym.setdefault(j, []).append((avail_d, cnt_d, tot_sh))
+
+    for j, events in sc_by_sym.items():
+        events.sort(key=lambda x: (x[0], x[1]))
         sc_ledger: dict[date, float] = {}
         for avail_d, cnt_d, tot_sh in events:
             sc_ledger[cnt_d] = tot_sh
             eff_idx = next_td_strictly_after(avail_d, calendar_dates)
             if eff_idx >= n_td:
                 continue
-            target_js = _syms_for_cik(cik_str, avail_d)
-            for j in target_js:
-                sp_c = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, cnt_d)
-                adj_c = tot_sh / sp_c
-                # Prefer share_classes total for dual-class companies where financials shares_out is missing
-                if not np.isfinite(causal_shares_mat[eff_idx, j]):
-                    causal_shares_mat[eff_idx, j] = adj_c
-                prev_cands = [d for d in sc_ledger.keys() if 315 <= (cnt_d - d).days <= 415]
-                if prev_cands and not np.isfinite(causal_shares_1y_ret_mat[eff_idx, j]):
-                    best_p = min(prev_cands, key=lambda d: abs((cnt_d - d).days - 365))
-                    pv = sc_ledger[best_p]
-                    if pv > 0.0:
-                        sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
-                        causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / (pv / sp_p))
+            sp_c = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, cnt_d)
+            adj_c = tot_sh / sp_c
+            if not np.isfinite(causal_shares_mat[eff_idx, j]):
+                causal_shares_mat[eff_idx, j] = adj_c
+            prev_cands = [d for d in sc_ledger.keys() if 315 <= (cnt_d - d).days <= 415]
+            if prev_cands and not np.isfinite(causal_shares_1y_ret_mat[eff_idx, j]):
+                best_p = min(prev_cands, key=lambda d: abs((cnt_d - d).days - 365))
+                pv = sc_ledger[best_p]
+                if pv > 0.0:
+                    sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
+                    causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / (pv / sp_p))
 
     # Forward-fill all PIT filing-date-stamped matrices (strictly causal)
     def _ffill_df(arr: np.ndarray) -> pd.DataFrame:
@@ -1933,11 +2080,23 @@ def run_stage5_alphapilot_pipeline(
         if len(sub_c) > 0:
             k1d_core_parts.append(sub_c)
 
-    k1d_core = pd.concat(k1d_core_parts, ignore_index=True).drop_duplicates(subset=["date", "symbol"], keep="last")
+    k1d_core = pd.concat(k1d_core_parts, ignore_index=True)
+    # Hard gate: ZERO (date, symbol) collisions allowed after canonicalization (NO keep="last"!)
+    assert_zero_collisions(k1d_core, ["date", "symbol"], "kline_1d_us")
     raw_close_wide = k1d_core.pivot(index="date", columns="symbol", values="close").reindex(
         index=cal_index, columns=core_symbols
     )
-    k1d_etf = pd.concat(k1d_etf_parts, ignore_index=True).drop_duplicates(subset=["date", "coin"], keep="last")
+    # Hard gate: verify raw_close matches us_apex_panel outside split/ex-div windows (>= 99.5% < 1e-3)
+    price_consistency_audit = validate_raw_close_price_consistency(
+        raw_close_wide, apex_panel, splits_df, dividends_df, min_match_rate=0.995, rel_tol=1e-3
+    )
+    print(
+        f"[Stage5] Price consistency gate PASSED: {price_consistency_audit['match_rate']*100:.3f}% "
+        f"({price_consistency_audit['checked_pairs']} stock-days, tol=1e-3)",
+        flush=True,
+    )
+    k1d_etf = pd.concat(k1d_etf_parts, ignore_index=True)
+    assert_zero_collisions(k1d_etf, ["date", "coin"], "kline_1d_us_etfs")
     etf_daily_close = k1d_etf.pivot(index="date", columns="coin", values="close").reindex(
         index=cal_index, columns=list(CORE_MACRO_ETFS)
     )
@@ -2115,6 +2274,11 @@ def run_stage5_alphapilot_pipeline(
         "blacklisted_tables": list(BLACKLISTED_TABLES),
         "blacklist_forensic_audit": blacklist_audit,
         "pit_audit": {
+            "symbol_alias_whitelist": dict(VERIFIED_SYMBOL_ALIASES),
+            "cik_only_alias_whitelist": dict(VERIFIED_CIK_ONLY_ALIASES),
+            "kline_1d_collisions": 0,
+            "kline_1h_collisions": 0,
+            "price_consistency_gate": price_consistency_audit,
             "financials_same_day_violations": int(same_day_violations),
             "financials_same_day_checked": int(same_day_checked),
             "financials_same_day_rate": float(same_day_violations / max(same_day_checked, 1)),

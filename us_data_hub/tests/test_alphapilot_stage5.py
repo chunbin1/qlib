@@ -13,6 +13,7 @@ from us_data_hub.v1.alphapilot_stage5 import (
     FG_SHAREHOLDER_YIELD_FCF_COLS,
     IS_END_DATE,
     STAGE5_REGIME_MACRO_COLS,
+    assert_zero_collisions,
     audit_blacklisted_daily_tables,
     audit_is_macro_regime_predictors,
     build_causal_split_cum_factor,
@@ -22,6 +23,7 @@ from us_data_hub.v1.alphapilot_stage5 import (
     build_symbol_alias_map,
     canonicalize_symbol_series,
     compute_is_ic_and_fwl_audit,
+    validate_raw_close_price_consistency,
 )
 
 
@@ -447,9 +449,134 @@ def test_is_screening_guard_blocks_oos_peek_and_blacklist_detector() -> None:
     assert res["verdict"] == "BLACKLISTED_LEAK_AND_MISSING_FCF"
 
 
-def test_symbol_alias_recovery_preserves_delisted_and_dual_class() -> None:
-    core = ["SIVB", "FRC", "BRK.B", "BF.B", "QVCA", "ANSS"]
-    amap = build_symbol_alias_map(core)
-    raw = pd.Series(["SIVBQ", "FRCB", "BRK-B", "BF-B", "QVCAQ", "ANSS-202507", "UNKNOWN"])
-    mapped = canonicalize_symbol_series(raw, amap, set(core))
-    assert mapped.tolist() == ["SIVB", "FRC", "BRK.B", "BF.B", "QVCA", "ANSS", None]
+def test_symbol_alias_whitelist_blocks_etf_and_reused_ticker_collisions() -> None:
+    """Verify ONLY verified whitelist aliases map; VB/MUB/HDB/BLKB/DOC-202402/COR-202112/GEN-202103 are rejected."""
+    core = ["SIVB", "FRC", "BRK.B", "BF.B", "QVCA", "ANSS", "V", "MU", "HD", "DOC", "COR", "GEN", "BLK", "A"]
+    amap_px = build_symbol_alias_map(core, include_cik_only=False)
+    amap_cik = build_symbol_alias_map(core, include_cik_only=True)
+
+    # Verified price aliases pass
+    good = pd.Series(["SIVBQ", "BRK-B", "BF-B", "QVCAQ", "V", "MU", "HD", "DOC", "COR", "GEN"])
+    assert canonicalize_symbol_series(good, amap_px).tolist() == [
+        "SIVB", "BRK.B", "BF.B", "QVCA", "V", "MU", "HD", "DOC", "COR", "GEN",
+    ]
+    # Unrelated ETFs / companies / reused delist tickers MUST map to NaN (rejected!)
+    bad = pd.Series([
+        "VB", "MUB", "HDB", "FB", "BLKB", "AB", "JPMB", "FTRB", "FRCB",
+        "DOC-202402", "COR-202112", "GEN-202103", "WTW-201904", "COHR-202206", "ANSS-202507",
+    ])
+    assert canonicalize_symbol_series(bad, amap_px).isna().all()
+    # CIK-only verified alias ANSS-202507 maps ONLY when include_cik_only=True
+    assert canonicalize_symbol_series(pd.Series(["ANSS-202507", "DOC-202402", "BLKB"]), amap_cik).tolist()[:1] == ["ANSS"]
+    assert canonicalize_symbol_series(pd.Series(["DOC-202402", "BLKB"]), amap_cik).isna().all()
+
+
+def test_zero_collision_and_price_consistency_gates_for_v_mu_hd_doc_cor_gen() -> None:
+    """Verify collision guard raises on duplicates, 1h ignores foreign coins, and price gate catches V<-VB."""
+    cal = [ts.date() for ts in pd.bdate_range("2024-01-02", "2024-03-01")]
+    core_syms = ["V", "MU", "HD", "DOC", "COR", "GEN"]
+    foreign_coins = ["VB", "MUB", "HDB", "DOC-202402", "COR-202112", "GEN-202103"]
+
+    # Build 1h bars containing BOTH core stocks and colliding foreign coins
+    h_clean = _make_synthetic_hourly_bars(cal, core_syms)
+    h_foreign = _make_synthetic_hourly_bars(cal, foreign_coins)
+    h_foreign["close"] *= 9.9
+    h_foreign["volume"] *= 999.0
+    h_mixed = pd.concat([h_clean, h_foreign], ignore_index=True)
+
+    f_clean = build_hourly_flow_features(h_clean, cal, core_syms)
+    f_mixed = build_hourly_flow_features(h_mixed, cal, core_syms)
+    for col in FG_HOURLY_FLOW_COLS:
+        a = f_clean[col].to_numpy(dtype=np.float64)
+        b = f_mixed[col].to_numpy(dtype=np.float64)
+        assert np.allclose(a, b, atol=0.0, equal_nan=True), f"Foreign coin polluted {col}!"
+
+    # Duplicate (date, symbol) MUST raise ValueError (never silently keep="last")
+    dup_df = pd.DataFrame(
+        [
+            {"date": pd.Timestamp("2024-01-02"), "symbol": "V", "close": 260.0},
+            {"date": pd.Timestamp("2024-01-02"), "symbol": "V", "close": 210.0},
+        ]
+    )
+    with pytest.raises(ValueError, match="COLLISION_GATE"):
+        assert_zero_collisions(dup_df, ["date", "symbol"], "test_k1d")
+
+    # Price consistency gate: clean passes (>=99.5%), polluted V<-VB raises ValueError!
+    cal_idx = pd.DatetimeIndex(pd.to_datetime(cal), name="date")
+    rng = np.random.default_rng(99)
+    raw_wide = pd.DataFrame(
+        {s: 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.015, len(cal)))) for s in core_syms},
+        index=cal_idx,
+    )
+    apex_long = raw_wide.stack().rename("close").reset_index()
+    apex_long.columns = ["date", "symbol", "close"]
+    empty_sp = pd.DataFrame(columns=["date", "symbol", "numerator", "denominator", "spin"])
+    empty_dv = pd.DataFrame(columns=["date", "symbol", "dividend"])
+
+    res = validate_raw_close_price_consistency(raw_wide, apex_long, empty_sp, empty_dv, min_match_rate=0.995)
+    assert res["passed"] is True
+    assert res["match_rate"] == 1.0
+
+    # Inject unrelated price series into V (simulating V<-VB pollution) -> MUST fail hard!
+    polluted = raw_wide.copy()
+    polluted["V"] = 200.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, len(cal))))
+    with pytest.raises(ValueError, match="PRICE_CONSISTENCY_GATE"):
+        validate_raw_close_price_consistency(polluted, apex_long, empty_sp, empty_dv, min_match_rate=0.995)
+
+
+def test_holding_company_cik_transition_and_rejects_foreign_blkb_cik() -> None:
+    """Verify BLK old->new CIK holding-co transition preserves PIT TTM while BLKB CIK is ignored."""
+    cal = _calendar_spanning_dual_cutoffs()
+    cal_idx = pd.DatetimeIndex(pd.to_datetime(cal), name="date")
+    raw_close = pd.DataFrame({"BLK": np.full(len(cal), 800.0)}, index=cal_idx)
+    ciks_df = pd.DataFrame(
+        [
+            {"symbol": "BLK", "cik": "0001364742", "from": "2016-01-04", "to": "2024-11-06"},
+            {"symbol": "BLK", "cik": "0002012383", "from": "2024-11-07", "to": "2026-12-23"},
+            # Foreign company BLKB (Blackbaud) MUST NEVER map to BLK!
+            {"symbol": "BLKB", "cik": "0001280058", "from": "2016-01-04", "to": "2026-12-23"},
+        ]
+    )
+    fin_rows = []
+    # Old BLK CIK files 2020..2023 FY; new BLK CIK files 2024 FY on 2025-02-20; BLKB files huge bogus negative cash flow
+    for yr in range(2020, 2026):
+        cik_blk = "0001364742" if yr <= 2024 else "0002012383"
+        av = pd.Timestamp(f"{yr}-02-20 21:00:00")
+        end_d = date(yr - 1, 12, 31)
+        for item, val, unit, span in [
+            ("operating_cash_flow", 5.0e9, "USD", "FY"),
+            ("capex", 3.0e8, "USD", "FY"),
+            ("net_income", 5.5e9, "USD", "FY"),
+            ("total_assets", 1.2e11, "USD", "I"),
+            ("total_liabilities", 8.0e10, "USD", "I"),
+            ("shares_outstanding", 1.5e8 * (0.98 ** (yr - 2020)), "shares", "I"),
+        ]:
+            fin_rows.append(
+                {"cik": cik_blk, "item": item, "start": date(yr - 1, 1, 1), "end": end_d,
+                 "value": val, "unit": unit, "form": "10-K", "accn": f"BLK-{yr}", "available": av, "span": span}
+            )
+        # Bogus BLKB filing with massive negative OCF & dilution
+        for item, val, unit, span in [
+            ("operating_cash_flow", -9.9e10, "USD", "FY"),
+            ("total_assets", 1.0e9, "USD", "I"),
+            ("shares_outstanding", 5.0e7 * (2.0 ** (yr - 2020)), "shares", "I"),
+        ]:
+            fin_rows.append(
+                {"cik": "0001280058", "item": item, "start": date(yr - 1, 1, 1), "end": end_d,
+                 "value": val, "unit": unit, "form": "10-K", "accn": f"BLKB-{yr}", "available": av, "span": span}
+            )
+    fin_df = pd.DataFrame(fin_rows)
+    empty_sc = pd.DataFrame(columns=["cik", "accn", "form", "available", "class", "counted", "shares", "eps", "symbol"])
+    empty_sh = pd.DataFrame(columns=["symbol", "available", "shares", "counted"])
+    empty_dv = pd.DataFrame(columns=["date", "symbol", "dividend", "special", "announce_date", "pay_date"])
+    empty_sp = pd.DataFrame(columns=["date", "symbol", "numerator", "denominator", "spin"])
+
+    res = build_shareholder_yield_fcf_features(
+        fin_df, ciks_df, empty_sc, empty_sh, empty_dv, empty_sp, raw_close, cal, ["BLK"]
+    )
+    # 1. BLKB negative OCF NEVER contaminates BLK (FCF yield stays positive ~4% across the reorg!)
+    assert float(res["pit_fcf_yield_v2"].loc[pd.Timestamp("2023-06-01"), "BLK"]) > 0.03
+    assert float(res["pit_fcf_yield_v2"].loc[pd.Timestamp("2025-04-01"), "BLK"]) > 0.03
+    # 2. Buyback shrinkage (-log(0.98) ~= +0.0202) stays continuous across the 2024-11-06 old->new CIK handoff!
+    bb_post = float(res["pit_net_buyback_yield_shares"].loc[pd.Timestamp("2025-04-01"), "BLK"])
+    assert np.isclose(bb_post, -np.log(0.98), atol=1e-3)
