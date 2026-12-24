@@ -24,6 +24,14 @@ PRODUCTION_DAILY_SCRIPTS: tuple[str, ...] = (
     "cn_limit_lab/live_signals.py",
 )
 
+PRODUCTION_SPLIT_MODULE_GLOBS: tuple[str, ...] = (
+    "us_supercore/_refresh_*.py",
+    "us_apex/_refresh_*.py",
+    "cn_limit_lab/_live_signals_*.py",
+)
+
+MAX_PRODUCTION_SCRIPT_LINES = 1800
+
 
 def _iter_custom_python_files() -> list[Path]:
     files: list[Path] = []
@@ -31,6 +39,25 @@ def _iter_custom_python_files() -> list[Path]:
         base = QLIB_ROOT / rel_dir
         assert base.is_dir(), f"Missing expected custom module directory: {rel_dir}"
         files.extend(sorted(base.rglob("*.py")))
+    return files
+
+
+def _iter_production_script_files() -> list[Path]:
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for rel in PRODUCTION_DAILY_SCRIPTS:
+        path = QLIB_ROOT / rel
+        assert path.is_file(), f"Missing expected production script: {rel}"
+        if path not in seen:
+            seen.add(path)
+            files.append(path)
+    for pattern in PRODUCTION_SPLIT_MODULE_GLOBS:
+        matched = sorted(QLIB_ROOT.glob(pattern))
+        assert matched, f"Expected at least one split module matching {pattern!r}"
+        for path in matched:
+            if path not in seen:
+                seen.add(path)
+                files.append(path)
     return files
 
 
@@ -66,17 +93,16 @@ def test_custom_modules_parse_cleanly_and_have_no_bare_except() -> None:
             if isinstance(node, ast.ExceptHandler) and node.type is None:
                 bare_excepts.append(f"{rel}:{node.lineno}")
 
-    assert not syntax_errors, f"Syntax errors in custom modules:\n" + "\n".join(syntax_errors)
-    assert not bare_excepts, f"Bare `except:` handlers forbidden in custom modules:\n" + "\n".join(bare_excepts)
+    assert not syntax_errors, "Syntax errors in custom modules:\n" + "\n".join(syntax_errors)
+    assert not bare_excepts, "Bare `except:` handlers forbidden in custom modules:\n" + "\n".join(bare_excepts)
 
 
 def test_production_scripts_have_no_silent_broad_except() -> None:
-    """Production refresh & live-signal entrypoints must never silently swallow Exception/BaseException."""
+    """Production refresh & live-signal entrypoints and their split modules must never silently swallow Exception/BaseException."""
     violations: list[str] = []
 
-    for rel in PRODUCTION_DAILY_SCRIPTS:
-        path = QLIB_ROOT / rel
-        assert path.is_file(), f"Missing expected production script: {rel}"
+    for path in _iter_production_script_files():
+        rel = path.relative_to(QLIB_ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
 
         for node in ast.walk(tree):
@@ -91,4 +117,20 @@ def test_production_scripts_have_no_silent_broad_except() -> None:
     assert not violations, (
         "Silent broad `except (Exception|BaseException): pass|continue` found in production scripts:\n"
         + "\n".join(violations)
+    )
+
+
+def test_production_scripts_stay_within_line_limit() -> None:
+    """Production daily refresh & live-signal entrypoints and split submodules must stay <= 1,800 lines."""
+    oversized: list[str] = []
+
+    for path in _iter_production_script_files():
+        rel = path.relative_to(QLIB_ROOT).as_posix()
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        if line_count > MAX_PRODUCTION_SCRIPT_LINES:
+            oversized.append(f"{rel}: {line_count} lines > {MAX_PRODUCTION_SCRIPT_LINES}")
+
+    assert not oversized, (
+        f"Production scripts exceeding {MAX_PRODUCTION_SCRIPT_LINES}-line ceiling:\n"
+        + "\n".join(oversized)
     )
