@@ -151,7 +151,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
-        tmp.replace(target)
+        os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -163,10 +163,611 @@ def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
         df.to_parquet(tmp, index=False)
-        tmp.replace(target)
+        os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _align_df_to_schema(df_new: pd.DataFrame, ref_df: pd.DataFrame) -> pd.DataFrame:
+    """将增量 DataFrame 严格对齐到历史表 `ref_df` 的列顺序与精确 dtype，杜绝 concat 后 float64/object 漂移。"""
+    n = len(df_new)
+    idx = df_new.index
+    aligned: dict[str, pd.Series] = {}
+    for col in ref_df.columns:
+        ref_dtype = ref_df[col].dtype
+        has_col = col in df_new.columns
+        if pd.api.types.is_datetime64_any_dtype(ref_dtype):
+            s = pd.to_datetime(df_new[col], errors="coerce") if has_col else pd.Series(pd.NaT, index=idx)
+            aligned[col] = s.astype(ref_dtype)
+        elif pd.api.types.is_bool_dtype(ref_dtype):
+            s = df_new[col].fillna(False) if has_col else pd.Series(False, index=idx)
+            aligned[col] = s.astype(ref_dtype)
+        elif pd.api.types.is_float_dtype(ref_dtype):
+            s = pd.to_numeric(df_new[col], errors="coerce") if has_col else pd.Series(np.nan, index=idx, dtype=ref_dtype)
+            aligned[col] = s.astype(ref_dtype)
+        elif pd.api.types.is_integer_dtype(ref_dtype):
+            s = pd.to_numeric(df_new[col], errors="coerce").fillna(0) if has_col else pd.Series(0, index=idx)
+            aligned[col] = s.astype(ref_dtype)
+        else:
+            s = df_new[col].fillna("") if has_col else pd.Series("", index=idx)
+            aligned[col] = s.astype(ref_dtype)
+    out = pd.DataFrame(aligned, index=idx)[list(ref_df.columns)]
+    assert out.dtypes.equals(ref_df.dtypes), f"schema alignment failed: {out.dtypes.to_dict()} != {ref_df.dtypes.to_dict()}"
+    return out
+
+
+def _resolve_5m_dirs(
+    ib_dir: Path | str | None = None,
+    alpaca_dir: Path | str | None = None,
+) -> tuple[Path, Path]:
+    data_root = Path(os.environ.get("CBQ_DATA_DIR", str(CBQ_ROOT / "data"))).expanduser()
+    eff_ib = (
+        Path(ib_dir).expanduser()
+        if ib_dir is not None
+        else Path(os.environ.get("CBQ_IB_DIR", str(data_root / "ib"))).expanduser()
+    )
+    eff_alp = (
+        Path(alpaca_dir).expanduser()
+        if alpaca_dir is not None
+        else Path(os.environ.get("CBQ_ALPACA_DIR", str(data_root / "alpaca"))).expanduser()
+    )
+    return eff_ib, eff_alp
+
+
+def _is_nyse_early_close(ymd: str) -> bool:
+    cbq_src = CBQ_ROOT / "src"
+    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
+        sys.path.insert(0, str(cbq_src))
+    try:
+        from cb_quant import news_core  # type: ignore[import-not-found]
+
+        fn = getattr(news_core, "is_early_close_day", None)
+        if callable(fn):
+            return bool(fn(ymd))
+        early_set = getattr(news_core, "NYSE_EARLY_CLOSE_DAYS", None)
+        if early_set is not None:
+            return ymd in early_set
+    except Exception:
+        pass
+    return False
+
+
+def _load_symbol_5m_day(
+    sym: str,
+    target_ymd: str,
+    ib_dir: Path,
+    alpaca_dir: Path,
+) -> pd.DataFrame | None:
+    """读取单标的指定交易日 `target_ymd` 的常规时段（09:35..15:55/16:00）5m OHLCV K 线。"""
+    p = ib_dir / f"{sym}_5m_raw.csv"
+    if not p.is_file():
+        p = alpaca_dir / f"{sym}_5m.csv"
+    if not p.is_file():
+        return None
+    try:
+        bdf = pd.read_csv(p, usecols=["date", "open", "high", "low", "close", "volume"])
+    except Exception:
+        return None
+    if bdf.empty:
+        return None
+    d_s = bdf["date"].astype(str).str.slice(0, 8)
+    t_s = bdf["date"].astype(str).str.slice(9, 14)
+    m = (d_s == target_ymd) & (t_s >= "09:35") & (t_s <= "15:55")
+    if not m.any():
+        return None
+    sub = bdf.loc[m].copy()
+    sub["t"] = t_s.loc[m].to_numpy()
+    sub = sub.drop_duplicates("t", keep="last").sort_values("t").reset_index(drop=True)
+    return sub
+
+
+def _prepare_morning_derived_features(day_df: pd.DataFrame) -> pd.DataFrame:
+    df = day_df.copy()
+    vol20_s = pd.to_numeric(df["vol20"], errors="coerce").fillna(0.02) if "vol20" in df.columns else pd.Series(0.02, index=df.index)
+    if "b1_z" not in df.columns:
+        b1_r = pd.to_numeric(df["b1_ret"], errors="coerce").fillna(0.0) if "b1_ret" in df.columns else pd.Series(0.0, index=df.index)
+        df["b1_z"] = (b1_r / (vol20_s + 1e-6)).astype(np.float32)
+    df["abs_gap_z"] = pd.to_numeric(df["gap_z"], errors="coerce").fillna(0.0).abs().astype(np.float32)
+    pre_cnt_s = pd.to_numeric(df["pre_cnt"], errors="coerce").fillna(0.0) if "pre_cnt" in df.columns else pd.Series(0.0, index=df.index)
+    pre_qm_s = pd.to_numeric(df["pre_qm"], errors="coerce").fillna(0.0) if "pre_qm" in df.columns else pd.Series(0.0, index=df.index)
+    dv20_s = pd.to_numeric(df["dv20"], errors="coerce").fillna(0.0) if "dv20" in df.columns else pd.Series(0.0, index=df.index)
+    df["gap_no_news"] = np.where(pre_cnt_s == 0, pd.to_numeric(df["gap_z"], errors="coerce").fillna(0.0), 0.0).astype(np.float32)
+    df["log_dv20"] = np.log1p(dv20_s.clip(lower=0.0)).astype(np.float32)
+    df["gap_x_qw"] = (pd.to_numeric(df["gap_z"], errors="coerce").fillna(0.0) * pre_qm_s).astype(np.float32)
+    df["b1_x_qw"] = (pd.to_numeric(df["b1_z"], errors="coerce").fillna(0.0) * pre_qm_s).astype(np.float32)
+    cloc5_s = pd.to_numeric(df["cloc5"], errors="coerce").fillna(0.5) if "cloc5" in df.columns else pd.Series(0.5, index=df.index)
+    pos20_s = pd.to_numeric(df["pos_20d"], errors="coerce").fillna(0.5) if "pos_20d" in df.columns else pd.Series(0.5, index=df.index)
+    df["hammer_strength"] = (pd.to_numeric(df["b1_z"], errors="coerce").fillna(0.0) * cloc5_s).astype(np.float32)
+    df["dip_oversold"] = ((-pd.to_numeric(df["gap_z"], errors="coerce").fillna(0.0)).clip(0.0, 10.0) * (1.0 - pos20_s.clip(0.0, 1.0))).astype(np.float32)
+    df["cat_underreact"] = (pre_qm_s * (1.0 - pos20_s.clip(0.0, 1.0))).astype(np.float32)
+    df["base_headroom"] = (1.5 - pd.to_numeric(df["gap_z"], errors="coerce").fillna(0.0)).clip(0.0, 5.0).astype(np.float32)
+    return df
+
+
+def _predict_day_ensemble(
+    day_df: pd.DataFrame,
+    feat_cols: list[str],
+    mkt_mat: np.ndarray,
+    lgb_path: Path,
+    cat_path: Path,
+    gate_path: Path,
+    train_mod: Any,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_mat = _cs_rank_norm_single_day(day_df, feat_cols)
+    m_lgb = lgb.Booster(model_file=str(lgb_path))
+    m_cat = CatBoostRegressor()
+    m_cat.load_model(str(cat_path))
+    pred_l = m_lgb.predict(x_mat).astype(np.float32)
+    pred_c = np.asarray(m_cat.predict(x_mat), dtype=np.float32)
+    ckpt = torch.load(gate_path, map_location="cpu", weights_only=False)
+    states = list(ckpt.get("states") or [])
+    if not states:
+        raise RuntimeError(f"Gate checkpoint {gate_path.name} has empty states")
+    for s_idx, state in enumerate(states):
+        for pname, tensor in state.items():
+            if not torch.isfinite(tensor).all():
+                raise RuntimeError(f"Non-finite weight {pname!r} in {gate_path.name} state[{s_idx}]")
+    xt = torch.from_numpy(np.array(x_mat, copy=True)).float().unsqueeze(0)
+    mt = torch.from_numpy(np.array(mkt_mat[0:1], copy=True)).float()
+    pad = torch.zeros((1, len(day_df)), dtype=torch.bool)
+    pred_g = np.zeros(len(day_df), dtype=np.float32)
+    with torch.no_grad():
+        for state in states:
+            net = train_mod.CenturionEventGateNet(int(ckpt["d_feat"]), int(ckpt["d_mkt"]), d_model=32, nhead=4, dropout=0.25)
+            net.load_state_dict(state)
+            net.eval()
+            pred_g += net(xt, mt, pad).squeeze(0).cpu().numpy().astype(np.float32) / max(len(states), 1)
+    if not np.isfinite(pred_g).all():
+        raise RuntimeError(f"Non-finite gate predictions produced by {gate_path.name}")
+    return pred_c, pred_l, pred_g
+
+
+def _causal_z_from_hist(hist_df: pd.DataFrame, raw_vals: np.ndarray, col: str) -> np.ndarray:
+    if hist_df.empty or col not in hist_df.columns:
+        return np.zeros_like(raw_vals, dtype=np.float32)
+    d_mu = float(hist_df.groupby("d")[col].mean().mean())
+    d_sd = float(hist_df.groupby("d")[col].std().mean())
+    if not np.isfinite(d_sd) or d_sd <= 1e-6:
+        d_sd = 1.0
+    return ((raw_vals - d_mu) / (d_sd + 1e-6)).astype(np.float32)
+
+
+def _merge_idempotent_parquet(
+    old_df: pd.DataFrame,
+    new_df: pd.DataFrame,
+    path: Path,
+    *,
+    key_cols: list[str],
+    sort_cols: list[str],
+) -> tuple[pd.DataFrame, int]:
+    """幂等增量追加：严格对齐 dtype、按 key_cols 去重、按 sort_cols 排序、校验 dtype 一致后原子写盘。"""
+    if new_df.empty:
+        return old_df, 0
+    aligned_new = _align_df_to_schema(new_df, old_df)
+    merged = pd.concat([old_df, aligned_new], ignore_index=True)
+    merged = (
+        merged.drop_duplicates(subset=key_cols, keep="last")
+        .sort_values(sort_cols, kind="mergesort")
+        .reset_index(drop=True)
+    )
+    assert merged.dtypes.equals(old_df.dtypes), (
+        f"{path.name} dtype drift: {merged.dtypes.to_dict()} != {old_df.dtypes.to_dict()}"
+    )
+    _atomic_to_parquet(merged, path)
+    return merged, len(aligned_new)
+
+
+def archive_post_close_intraday_signals(
+    target_d: str,
+    *,
+    cache_dir: Path | None = None,
+    models_dir: Path | None = None,
+    apex_cache: Path | None = None,
+    ib_dir: Path | str | None = None,
+    alpaca_dir: Path | str | None = None,
+    prev_centurion_df: pd.DataFrame | None = None,
+    min_5m_coverage: float = 0.50,
+) -> dict[str, Any]:
+    """盘后日内信号增量归档：将已收盘且 5m K 线完整的当日事件幂等追加至
+    `centurion_intraday_signals.parquet` 与 `vanguard_intraday_signals.parquet`。
+
+    设计铁律：
+    - 若上游当日 5m K 线未补齐（覆盖率 < min_5m_coverage 或无收盘 bar），优雅跳过并打清晰 warning，绝不写残缺脏行；
+    - 严保 `merged.dtypes.equals(old_df.dtypes)` 与 `(d, sym)` 去重排序幂等性；
+    - 通过 `_atomic_to_parquet`（解析软链 + `.tmp` -> `os.replace`）自动同步更新 `us_hub_v1/gold/us_centurion`。
+    """
+    c_dir = Path(cache_dir).expanduser() if cache_dir is not None else CACHE_DIR
+    m_dir = Path(models_dir).expanduser() if models_dir is not None else MODELS_DIR
+    a_dir = Path(apex_cache).expanduser() if apex_cache is not None else APEX_CACHE
+    eff_ib, eff_alp = _resolve_5m_dirs(ib_dir=ib_dir, alpaca_dir=alpaca_dir)
+    target_ymd = _norm_ymd(target_d)
+    assert target_ymd is not None
+
+    cent_sig_p = c_dir / "centurion_intraday_signals.parquet"
+    vg_sig_p = c_dir / "vanguard_intraday_signals.parquet"
+
+    cent_old: pd.DataFrame | None = pd.read_parquet(cent_sig_p) if cent_sig_p.is_file() else None
+    vg_old: pd.DataFrame | None = pd.read_parquet(vg_sig_p) if vg_sig_p.is_file() else None
+
+    # 保护先前已归档的较新日期不被 03_export_and_audit.py 回写覆盖
+    if cent_old is not None and prev_centurion_df is not None and not prev_centurion_df.empty and "d" in cent_old.columns:
+        base_max_d = str(cent_old["d"].astype(str).max()) if not cent_old.empty else ""
+        newer_prev = prev_centurion_df[prev_centurion_df["d"].astype(str) > base_max_d]
+        if not newer_prev.empty:
+            cent_old, _ = _merge_idempotent_parquet(
+                cent_old, newer_prev, cent_sig_p, key_cols=["d", "sym"], sort_cols=["d", "sym"]
+            )
+
+    if cent_old is None and vg_old is None:
+        msg = "未找到 centurion_intraday_signals.parquet 或 vanguard_intraday_signals.parquet，跳过盘后日内增量归档"
+        print(f"[WARN] {msg}", file=sys.stderr, flush=True)
+        return {"status": "skipped", "target_d": target_ymd, "warning": msg, "centurion_appended": 0, "vanguard_appended": 0}
+
+    max_cent_d = str(cent_old["d"].astype(str).max()) if (cent_old is not None and not cent_old.empty) else ""
+    max_vg_d = str(vg_old["d"].astype(str).max()) if (vg_old is not None and not vg_old.empty) else ""
+    floor_d = min(d for d in (max_cent_d, max_vg_d) if d) if (max_cent_d or max_vg_d) else ""
+
+    # 收集需归档的日期：包括近期已落盘的 live_0935_bars_<YYYYMMDD>.json 与目标日 target_ymd
+    cand_dates: set[str] = {target_ymd}
+    for bp in sorted(c_dir.glob("live_0935_bars_*.json")):
+        stem_d = bp.stem.removeprefix("live_0935_bars_")
+        if len(stem_d) == 8 and stem_d.isdigit() and stem_d <= target_ymd and (not floor_d or stem_d > floor_d):
+            cand_dates.add(stem_d)
+    dates_to_process = sorted(cand_dates)[-10:]
+
+    b01_mod = _load_module("build_01_archive", US_CENTURION_DIR / "01_build_centurion_dataset.py")
+    vmod = _load_module("vanguard_04_archive", US_CENTURION_DIR / "04_build_and_train_vanguard.py")
+    train_mod = _load_module("train_02_archive", US_CENTURION_DIR / "02_train_centurion_colab.py")
+
+    cent_appended = 0
+    vg_appended = 0
+    archived_dates: list[str] = []
+    skipped_warnings: list[str] = []
+
+    for dv in dates_to_process:
+        bars_json_p = c_dir / f"live_0935_bars_{dv}.json"
+        if not bars_json_p.is_file():
+            warn_s = f"日期 {dv} 缺少 live_0935_bars_{dv}.json，跳过当日日内信号增量归档"
+            print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(warn_s)
+            continue
+        try:
+            raw_rows = json.loads(bars_json_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            warn_s = f"日期 {dv} 无法解析 {bars_json_p.name}：{exc}"
+            print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(warn_s)
+            continue
+        if not isinstance(raw_rows, list) or not raw_rows:
+            warn_s = f"日期 {dv} {bars_json_p.name} 为空，跳过当日日内信号增量归档"
+            print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(warn_s)
+            continue
+
+        day_df = pd.DataFrame(raw_rows)
+        day_df["d"] = dv
+        day_df = _prepare_morning_derived_features(day_df)
+        if "is_event_0940" in day_df.columns:
+            ev_df = day_df[day_df["is_event_0940"].fillna(False).astype(bool)].copy()
+        else:
+            m940 = (
+                (pd.to_numeric(day_df["gap_z"], errors="coerce").abs() >= 1.1)
+                | (pd.to_numeric(day_df["rvol5"], errors="coerce") >= 1.6)
+                | (pd.to_numeric(day_df.get("pre_cnt", 0), errors="coerce") > 0)
+            )
+            ev_df = day_df[m940].copy()
+        ev_df = ev_df.sort_values("sym").drop_duplicates("sym", keep="last").reset_index(drop=True)
+        if ev_df.empty:
+            archived_dates.append(dv)
+            continue
+
+        # 加载当日完整 5m K 线，严格验证收盘 bar 覆盖率，避免写入半日残缺脏行
+        min_close_t = "12:55" if _is_nyse_early_close(dv) else "15:50"
+        v_meta_p = m_dir / "vanguard_live_meta.json"
+        v_meta = json.loads(v_meta_p.read_text(encoding="utf-8")) if v_meta_p.is_file() else {}
+        sh_vwap_arm = float(v_meta.get("short_vwap_arm_pct", 0.0))
+        sh_vwap_t = str(v_meta.get("short_vwap_min_time", "09:40"))
+        lg_vwap_arm = float(v_meta.get("long_vwap_arm_pct", 0.0))
+        lg_vwap_t = str(v_meta.get("long_vwap_min_time", "09:40"))
+        sh_trail_arm = float(v_meta.get("short_trail_arm_pct", 0.0))
+        sh_trail_gb = float(v_meta.get("short_trail_giveback", 0.0))
+        lg_trail_arm = float(v_meta.get("long_trail_arm_pct", 0.0))
+        lg_trail_gb = float(v_meta.get("long_trail_giveback", 0.0))
+
+        m5_metrics: dict[str, dict[str, float]] = {}
+        for _, r in ev_df.iterrows():
+            sym = str(r["sym"])
+            sub5 = _load_symbol_5m_day(sym, dv, eff_ib, eff_alp)
+            if sub5 is None or len(sub5) < 2:
+                continue
+            ts_arr = sub5["t"].to_numpy()
+            if ts_arr[-1] < min_close_t:
+                continue
+            t_map = {str(tv): idx for idx, tv in enumerate(ts_arr)}
+            if "09:40" not in t_map:
+                continue
+            i940 = t_map["09:40"]
+            o_a = sub5["open"].to_numpy(dtype=np.float64)
+            h_a = sub5["high"].to_numpy(dtype=np.float64)
+            l_a = sub5["low"].to_numpy(dtype=np.float64)
+            c_a = sub5["close"].to_numpy(dtype=np.float64)
+            v_a = sub5["volume"].to_numpy(dtype=np.float64)
+            if not (np.isfinite(o_a[i940]) and o_a[i940] > 0.0 and np.isfinite(c_a[-1]) and c_a[-1] > 0.0):
+                continue
+            v20 = float(r.get("vol20") if pd.notna(r.get("vol20")) else 0.02)
+            stp_15 = max(0.025, 1.5 * v20)
+            stp_20 = max(0.025, 2.0 * v20)
+            raw_0940 = float(c_a[-1] / o_a[i940] - 1.0)
+            sh_15 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_15, "short"))
+            sh_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_20, "short"))
+            lg_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_20, "long"))
+            if sh_vwap_arm > 0.0:
+                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i940, stp_20, sh_vwap_arm, sh_vwap_t, "SHORT"))
+            elif sh_trail_arm > 0.0:
+                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i940, stp_20, sh_trail_arm, sh_trail_gb, "SHORT"))
+            else:
+                ret_sh_exec = sh_20
+            if lg_vwap_arm > 0.0:
+                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i940, stp_20, lg_vwap_arm, lg_vwap_t, "LONG"))
+            elif lg_trail_arm > 0.0:
+                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i940, stp_20, lg_trail_arm, lg_trail_gb, "LONG"))
+            else:
+                ret_lg_exec = lg_20
+            m5_metrics[sym] = {
+                "open_0940_m5": float(o_a[i940]),
+                "raw_0940": raw_0940,
+                "sh_0940_15": sh_15,
+                "sh_0940_20": sh_20,
+                "lg_0940_20": lg_20,
+                "ret_sh_exec": ret_sh_exec,
+                "ret_lg_exec": ret_lg_exec,
+            }
+
+        cov = len(m5_metrics) / max(len(ev_df), 1)
+        if not m5_metrics or cov < float(min_5m_coverage):
+            warn_s = (
+                f"日期 {dv} 上游 5m K 线尚未补齐（完整收盘覆盖 {len(m5_metrics)}/{len(ev_df)} = {cov:.1%} < {min_5m_coverage:.0%}），"
+                "优雅跳过日内信号增量归档，绝不写残缺脏行"
+            )
+            print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(warn_s)
+            continue
+
+        ev_done = ev_df[ev_df["sym"].isin(m5_metrics)].copy().reset_index(drop=True)
+        for col_k in ("raw_0940", "sh_0940_15", "sh_0940_20", "lg_0940_20", "ret_sh_exec", "ret_lg_exec"):
+            ev_done[col_k] = ev_done["sym"].map(lambda s, k=col_k: m5_metrics[s][k]).astype(np.float64)
+        ev_done["open_0940"] = ev_done["sym"].map(lambda s: m5_metrics[s]["open_0940_m5"]).astype(np.float64)
+
+        # 1) 增量追加 centurion_intraday_signals.parquet
+        c_meta_p = m_dir / "centurion_live_meta.json"
+        pi_p = c_dir / "preds_intraday_wf.parquet"
+        if (
+            cent_old is not None
+            and c_meta_p.is_file()
+            and pi_p.is_file()
+            and (m_dir / "lgb_0940.txt").is_file()
+            and (m_dir / "cat_0940.cbm").is_file()
+            and (m_dir / "gate_0940_5s.pt").is_file()
+        ):
+            c_meta = json.loads(c_meta_p.read_text(encoding="utf-8"))
+            feats_0940 = list(c_meta.get("feats_0940") or [])
+            c_mkt_cols = list(c_meta.get("mkt_cols") or [])
+            if feats_0940 and c_mkt_cols:
+                c_df = ev_done.copy()
+                for col in dict.fromkeys(feats_0940 + c_mkt_cols):
+                    if col not in c_df.columns:
+                        c_df[col] = 0.0
+                    c_df[col] = pd.to_numeric(c_df[col], errors="coerce").fillna(0.0).astype(np.float32)
+                c_mkt_mat = np.clip(c_df[c_mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
+                p_cat, p_lgb, p_gate = _predict_day_ensemble(
+                    c_df,
+                    feats_0940,
+                    c_mkt_mat,
+                    m_dir / "lgb_0940.txt",
+                    m_dir / "cat_0940.cbm",
+                    m_dir / "gate_0940_5s.pt",
+                    train_mod,
+                )
+                pi_hist = pd.read_parquet(
+                    pi_p,
+                    columns=["d", "gap_z", "rvol5", "pre_cnt", "pred_cat_sh940", "pred_lgb_sh940", "pred_gate_sh940"],
+                )
+                pi_hist = pi_hist[pi_hist["d"].astype(str) < dv]
+                pi_hist = pi_hist[(pi_hist["gap_z"].abs() >= 1.1) | (pi_hist["rvol5"] >= 1.6) | (pi_hist["pre_cnt"] > 0)]
+                c_df["ml_z"] = (
+                    0.45 * _causal_z_from_hist(pi_hist, p_cat, "pred_cat_sh940")
+                    + 0.30 * _causal_z_from_hist(pi_hist, p_lgb, "pred_lgb_sh940")
+                    + 0.25 * _causal_z_from_hist(pi_hist, p_gate, "pred_gate_sh940")
+                ).astype(np.float32)
+                news_ok_s = c_df["news_ok"].fillna(False).astype(bool) if "news_ok" in c_df.columns else pd.Series(True, index=c_df.index)
+                mom5_s = pd.to_numeric(c_df["mom_5d"], errors="coerce").fillna(0.0) if "mom_5d" in c_df.columns else pd.Series(0.0, index=c_df.index)
+                c_df["c_s1"] = (c_df["pre_cnt"] > 0) & (c_df["pre_qm"] < -0.30) & (c_df["gap_z"] < -1.8) & (c_df["gap"] > -0.10) & (c_df["b1_ret"] < 0)
+                c_df["c_s2"] = news_ok_s & (c_df["gap_z"] > 2.2) & (c_df["pre_qmax"] < 0.35) & (mom5_s > 0.02) & (c_df["b1_ret"] < -0.002)
+                c_df["c_s3"] = (c_df["gap_z"] > 3.0) & (c_df["b1_ret"] < -0.003)
+                c_df["prio"] = (
+                    c_df["gap_z"].abs()
+                    * (1.0 + (-c_df["pre_qmin"]).clip(0.0, 1.0))
+                    * (1.0 + 0.4 * c_df["ml_z"].clip(-1.0, 3.0))
+                ).astype(np.float32)
+                keep_c = c_df["c_s1"] | c_df["c_s2"] | c_df["c_s3"] | (c_df["ml_z"].abs() >= 0.5)
+                c_new = c_df.loc[keep_c].copy()
+                cent_old, n_c = _merge_idempotent_parquet(
+                    cent_old, c_new, cent_sig_p, key_cols=["d", "sym"], sort_cols=["d", "sym"]
+                )
+                cent_appended += n_c
+
+        # 2) 增量追加 vanguard_intraday_signals.parquet
+        vp_p = c_dir / "vanguard_preds_wf.parquet"
+        if (
+            vg_old is not None
+            and v_meta_p.is_file()
+            and vp_p.is_file()
+            and (m_dir / "vanguard_short_lgb.txt").is_file()
+            and (m_dir / "vanguard_short_cat.cbm").is_file()
+            and (m_dir / "vanguard_short_gate_5s.pt").is_file()
+        ):
+            import pyarrow.parquet as pq
+
+            feats_sh = list(v_meta.get("feats_short") or [])
+            feats_lg = list(v_meta.get("feats_long") or [])
+            v_mkt_cols = list(v_meta.get("mkt_cols") or [])
+            if feats_sh and v_mkt_cols:
+                v_df = ev_done.copy()
+                for col in dict.fromkeys(feats_sh + feats_lg + v_mkt_cols):
+                    if col not in v_df.columns:
+                        v_df[col] = 0.0
+                    v_df[col] = pd.to_numeric(v_df[col], errors="coerce").fillna(0.0).astype(np.float32)
+                v_mkt_mat = np.clip(v_df[v_mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
+                p_cat_s, p_lgb_s, p_gate_s = _predict_day_ensemble(
+                    v_df,
+                    feats_sh,
+                    v_mkt_mat,
+                    m_dir / "vanguard_short_lgb.txt",
+                    m_dir / "vanguard_short_cat.cbm",
+                    m_dir / "vanguard_short_gate_5s.pt",
+                    train_mod,
+                )
+                avail_vh_cols = set(pq.read_schema(vp_p).names)
+                want_vh_cols = [
+                    c for c in (
+                        "d", "is_event_0940", "pre_cnt", "pre_qm", "dv20", "gap_z",
+                        "pred_cat_short", "pred_lgb_short", "pred_gate_short",
+                        "pred_cat_long", "pred_lgb_long", "pred_gate_long",
+                    ) if c in avail_vh_cols
+                ]
+                vh = pd.read_parquet(vp_p, columns=want_vh_cols or None)
+                vh = vh[vh["d"].astype(str) < dv]
+                if "is_event_0940" in vh.columns:
+                    vh = vh[vh["is_event_0940"].fillna(True).astype(bool)]
+                v_df["ml_z_short"] = vmod.compute_causal_z_for_day(
+                    vh,
+                    {"pred_cat_short": p_cat_s, "pred_lgb_short": p_lgb_s, "pred_gate_short": p_gate_s},
+                    ("pred_cat_short", "pred_lgb_short", "pred_gate_short"),
+                    min_days=10,
+                )
+
+                long_mode = str(v_meta.get("long_mode") or "s_long_catrev")
+                has_long_models = (
+                    bool(feats_lg)
+                    and (m_dir / "vanguard_long_lgb.txt").is_file()
+                    and (m_dir / "vanguard_long_cat.cbm").is_file()
+                    and (m_dir / "vanguard_long_gate_5s.pt").is_file()
+                )
+                if has_long_models:
+                    try:
+                        p_cat_l, p_lgb_l, p_gate_l = _predict_day_ensemble(
+                            v_df,
+                            feats_lg,
+                            v_mkt_mat,
+                            m_dir / "vanguard_long_lgb.txt",
+                            m_dir / "vanguard_long_cat.cbm",
+                            m_dir / "vanguard_long_gate_5s.pt",
+                            train_mod,
+                        )
+                        lg_dom = vmod._long_domain_mask(vh, long_mode=long_mode) if not vh.empty else pd.Series(dtype=bool)
+                        v_df["ml_z_long"] = vmod.compute_causal_z_for_day(
+                            vh,
+                            {"pred_cat_long": p_cat_l, "pred_lgb_long": p_lgb_l, "pred_gate_long": p_gate_l},
+                            ("pred_cat_long", "pred_lgb_long", "pred_gate_long"),
+                            domain_mask=lg_dom,
+                            min_days=10,
+                        )
+                    except Exception as lg_exc:
+                        warn_lg = f"日期 {dv} vanguard_long 推理不可用（已跳过 LONG 腿，继续归档 SHORT 腿）：{lg_exc}"
+                        print(f"[WARN] {warn_lg}", file=sys.stderr, flush=True)
+                        skipped_warnings.append(warn_lg)
+                        has_long_models = False
+                        v_df["ml_z_long"] = np.full(len(v_df), -99.0, dtype=np.float32)
+                else:
+                    v_df["ml_z_long"] = np.full(len(v_df), -99.0, dtype=np.float32)
+
+                masks = vmod.compute_vanguard_trigger_masks(v_df)
+                ml_thr_sh = float(v_meta.get("ml_thr_short", -0.20))
+                ml_thr_lg = float(v_meta.get("ml_thr_long", 0.15))
+                stop_pct_arr = np.maximum(0.025, 2.0 * v_df["vol20"].fillna(0.02).to_numpy(dtype=np.float64)).astype(np.float32)
+                v_df["stop_pct"] = stop_pct_arr
+
+                parts_v: list[pd.DataFrame] = []
+                m_sh = masks["c_short"] & (v_df["ml_z_short"] >= ml_thr_sh)
+                if m_sh.any():
+                    sh_sub = v_df.loc[m_sh].copy()
+                    sh_sub["side"] = "SHORT"
+                    sh_sub["ml_z"] = sh_sub["ml_z_short"].astype(np.float32)
+                    sh_sub["ret_exec"] = sh_sub["ret_sh_exec"].astype(np.float32)
+                    pre_qmin_s = sh_sub["pre_qmin"].fillna(0.0) if "pre_qmin" in sh_sub.columns else 0.0
+                    sh_sub["prio"] = (
+                        sh_sub["gap_z"].abs()
+                        * (1.0 + (-pre_qmin_s).clip(0.0, 1.0))
+                        * (1.0 + 0.4 * sh_sub["ml_z"].clip(-1.0, 3.0))
+                    ).astype(np.float32)
+                    sh_sub["leg_tag"] = np.where(
+                        masks["c_s2"].loc[m_sh],
+                        "S2_Overheat",
+                        np.where(masks["c_s3"].loc[m_sh], "S3_ExtGap", "S1_BadNews"),
+                    )
+                    sh_sub["trail_arm_pct"] = np.float32(sh_trail_arm)
+                    sh_sub["trail_giveback"] = np.float32(sh_trail_gb)
+                    sh_sub["vwap_arm_pct"] = np.float32(sh_vwap_arm)
+                    sh_sub["vwap_min_time"] = str(sh_vwap_t)
+                    parts_v.append(sh_sub)
+
+                if has_long_models:
+                    is_catrev = long_mode == "s_long_catrev"
+                    m_lg = masks["c_s_long" if is_catrev else "c_l_dip"] & (v_df["ml_z_long"] >= ml_thr_lg)
+                    if m_lg.any():
+                        lg_sub = v_df.loc[m_lg].copy()
+                        lg_sub["side"] = "LONG"
+                        lg_sub["ml_z"] = lg_sub["ml_z_long"].astype(np.float32)
+                        lg_sub["ret_exec"] = lg_sub["ret_lg_exec"].astype(np.float32)
+                        if is_catrev:
+                            pos20_l = lg_sub["pos_20d"].fillna(0.30)
+                            pre_qm_l = lg_sub["pre_qm"].fillna(0.30)
+                            lg_sub["prio"] = (
+                                (1.5 + 2.0 * pre_qm_l.clip(0.0, 1.0))
+                                * (1.0 + 3.0 * (0.30 - pos20_l).clip(0.0, 0.30))
+                                * (1.0 + 25.0 * lg_sub["b1_ret"].clip(0.0, 0.08))
+                                * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
+                            ).astype(np.float32)
+                            lg_sub["leg_tag"] = "S_Long_CatRev"
+                        else:
+                            pos20_l = lg_sub["pos_20d"].fillna(0.25)
+                            lg_sub["prio"] = (
+                                lg_sub["gap_z"].abs()
+                                * (1.5 + (0.25 - pos20_l).clip(0.0, 0.25) * 4.0)
+                                * (1.0 + 40.0 * lg_sub["b1_ret"].clip(0.0, 0.10))
+                                * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
+                            ).astype(np.float32)
+                            lg_sub["leg_tag"] = "L_DipHammer"
+                        lg_sub["trail_arm_pct"] = np.float32(lg_trail_arm)
+                        lg_sub["trail_giveback"] = np.float32(lg_trail_gb)
+                        lg_sub["vwap_arm_pct"] = np.float32(lg_vwap_arm)
+                        lg_sub["vwap_min_time"] = str(lg_vwap_t)
+                        parts_v.append(lg_sub)
+
+                if parts_v:
+                    v_new = (
+                        pd.concat(parts_v, ignore_index=True)
+                        .sort_values(["d", "prio", "sym"], ascending=[True, False, True])
+                        .drop_duplicates(subset=["d", "sym"], keep="first")
+                        .reset_index(drop=True)
+                    )
+                    vg_old, n_v = _merge_idempotent_parquet(
+                        vg_old, v_new, vg_sig_p, key_cols=["d", "sym"], sort_cols=["d", "sym"]
+                    )
+                    vg_appended += n_v
+
+        archived_dates.append(dv)
+
+    status = "ok" if archived_dates else "skipped"
+    return {
+        "status": status,
+        "target_d": target_ymd,
+        "archived_dates": archived_dates,
+        "centurion_appended": cent_appended,
+        "vanguard_appended": vg_appended,
+        "warnings": skipped_warnings,
+    }
 
 
 def _norm_ymd(raw: str | None) -> str | None:
@@ -302,18 +903,45 @@ def run_post_close(
             for local_i, orig_idx in enumerate(grp.index):
                 x_new[pos_map[orig_idx]] = mat[local_i]
 
-        out_new = pd.DataFrame({c: new_dp[c] if c in new_dp.columns else np.nan for c in ps_old.columns})
-        out_new["pred_lgb_h5"] = lgb_5.predict(x_new).astype(np.float32)
-        out_new["pred_cat_h5"] = np.asarray(cat_5.predict(x_new), dtype=np.float32)
-        out_new["pred_gate_h5"] = np.float32(0.0)
-        out_new = out_new[list(ps_old.columns)]
+        out_new_raw = new_dp.copy()
+        out_new_raw["pred_lgb_h5"] = lgb_5.predict(x_new).astype(np.float32)
+        out_new_raw["pred_cat_h5"] = np.asarray(cat_5.predict(x_new), dtype=np.float32)
+        out_new_raw["pred_gate_h5"] = np.float32(0.0)
+        out_new = _align_df_to_schema(out_new_raw, ps_old)
         merged = pd.concat([ps_old, out_new], ignore_index=True)
-        merged = merged.sort_values(["date", "symbol"]).drop_duplicates(["date", "symbol"], keep="last").reset_index(drop=True)
+        merged = (
+            merged.drop_duplicates(["date", "symbol"], keep="last")
+            .sort_values(["date", "symbol"], kind="mergesort")
+            .reset_index(drop=True)
+        )
+        assert merged.dtypes.equals(ps_old.dtypes), (
+            f"preds_short_wf dtype drift: {merged.dtypes.to_dict()} != {ps_old.dtypes.to_dict()}"
+        )
         _atomic_to_parquet(merged, ps_p)
         appended_rows = len(out_new)
 
+    cent_intra_p = CACHE_DIR / "centurion_intraday_signals.parquet"
+    prev_cent_intra = pd.read_parquet(cent_intra_p) if cent_intra_p.is_file() else None
     mod_03 = _load_module("export_03", US_CENTURION_DIR / "03_export_and_audit.py")
     mod_03.main(cache_dir=CACHE_DIR, apex_cache=APEX_CACHE)
+    try:
+        intraday_archive = archive_post_close_intraday_signals(
+            expected_d,
+            cache_dir=CACHE_DIR,
+            models_dir=MODELS_DIR,
+            apex_cache=APEX_CACHE,
+            prev_centurion_df=prev_cent_intra,
+        )
+    except Exception as arch_exc:
+        warn_msg = f"Centurion post_close 日内信号增量归档异常（非阻塞）：{arch_exc}"
+        print(f"[WARN] {warn_msg}", file=sys.stderr, flush=True)
+        intraday_archive = {
+            "status": "error",
+            "target_d": expected_d.replace("-", ""),
+            "centurion_appended": 0,
+            "vanguard_appended": 0,
+            "warnings": [warn_msg],
+        }
     latest_d = pd.to_datetime(pd.read_parquet(ps_p, columns=["date"])["date"]).max().strftime("%Y-%m-%d")
     if latest_d < expected_d:
         msg = (
@@ -327,6 +955,7 @@ def run_post_close(
             "latest_signal_date": latest_d,
             "expected_signal_date": expected_d,
             "appended_rows": appended_rows,
+            "intraday_archive": intraday_archive,
             "error": msg,
             "elapsed_sec": round(time.time() - t0, 2),
             "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -340,6 +969,7 @@ def run_post_close(
         "latest_signal_date": latest_d,
         "expected_signal_date": expected_d,
         "appended_rows": appended_rows,
+        "intraday_archive": intraday_archive,
         "elapsed_sec": round(time.time() - t0, 2),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
