@@ -243,6 +243,8 @@ def execute_short_rev_whole_share(
     deal_price: str = "open",
     cash: float = 100_000.0,
     short_drag_ann: float = 0.0085,
+    exec_valid: np.ndarray | None = None,
+    max_consec_halted_days: int = 45,
 ) -> dict[str, Any]:
     all_dates = bundle.dates
     i0 = all_dates.index(start_date)
@@ -274,16 +276,24 @@ def execute_short_rev_whole_share(
     n_total = len(view_syms)
     exec_mat = np.zeros((T + 1, n_total), dtype=np.float64)
     suspended_mat = np.zeros((T + 1, n_total), dtype=bool)
-    bundle_susp = getattr(bundle, "suspended", None)
-    extra_susp = bundle_susp[sl] if bundle_susp is not None else None
+    if exec_valid is not None:
+        ext_valid = np.asarray(exec_valid[sl], dtype=bool)
+    else:
+        b_valid = getattr(bundle, "exec_close_valid" if use_close else "exec_open_valid", None)
+        if b_valid is None:
+            b_valid = getattr(bundle, "exec_valid", None)
+        if b_valid is not None:
+            ext_valid = np.asarray(b_valid[sl], dtype=bool)
+        else:
+            bundle_susp = getattr(bundle, "suspended", None)
+            ext_valid = ~np.asarray(bundle_susp[sl], dtype=bool) if bundle_susp is not None else None
 
     last_px = np.full(N, 100.0, dtype=np.float64)
     for k_i in range(T):
         v = np.isfinite(P_EXEC[k_i]) & (P_EXEC[k_i] > 0.0)
-        susp_row = ~v
-        if extra_susp is not None:
-            susp_row = susp_row | np.asarray(extra_susp[k_i], dtype=bool)
-        suspended_mat[k_i, :N] = susp_row
+        if ext_valid is not None:
+            v = v & ext_valid[k_i]
+        suspended_mat[k_i, :N] = ~v
         last_px = np.where(v, P_EXEC[k_i], last_px)
         exec_mat[k_i, :N] = last_px
     exec_mat[T, :N] = exec_mat[T - 1, :N] * (1.0 + R1[T - 1])
@@ -356,7 +366,14 @@ def execute_short_rev_whole_share(
         inv_vol_w=inv_vol_w,
         gross_scale=gross_scale,
     )
-    run_res = DailyEventRunner(daily_strat, view, broker, policy=policy, trade_days=frozenset(exec_dates)).run()
+    run_res = DailyEventRunner(
+        daily_strat,
+        view,
+        broker,
+        policy=policy,
+        trade_days=frozenset(exec_dates),
+        max_consec_halted_days=int(max_consec_halted_days),
+    ).run()
 
     eq_all = np.asarray(run_res.equity, dtype=np.float64)
     eq_arr = eq_all[1 : T + 1]
@@ -373,6 +390,7 @@ def execute_short_rev_whole_share(
         "yearly_returns": yr,
         "ib_fees": float(broker.total_commission),
         "n_trades": len(run_res.trades),
+        "trades": run_res.trades,
     }
 
 
@@ -414,8 +432,14 @@ def main() -> None:
     apex_ret = apex_df["2_A1_5seed_(rf10,b15)"] if "2_A1_5seed_(rf10,b15)" in apex_df.columns else apex_df.iloc[:, 0]
 
     # Build strictly D-1 causal short-term mean reversion features over full 2018-2026
+    wo = pd.read_parquet(CACHE_DIR / "wide_open.parquet")
+    wo.index = pd.to_datetime(wo.index)
     wc = pd.read_parquet(CACHE_DIR / "wide_close.parquet")
     wc.index = pd.to_datetime(wc.index)
+    wo_next = wo.shift(-1).reindex(index=dates_all, columns=syms).to_numpy(dtype=np.float64)
+    wc_next = wc.shift(-1).reindex(index=dates_all, columns=syms).to_numpy(dtype=np.float64)
+    exec_open_valid_s = np.isfinite(wo_next) & (wo_next > 0.0)
+    exec_close_valid_s = np.isfinite(wc_next) & (wc_next > 0.0)
 
     panel = pd.read_parquet(
         CACHE_DIR / "us_apex_panel.parquet",
@@ -493,6 +517,8 @@ def main() -> None:
         return out
 
     vol20_full = _pad(vol20_s, 0.30)
+    exec_open_valid_full = _pad(exec_open_valid_s, False)
+    exec_close_valid_full = _pad(exec_close_valid_s, False)
 
     # Frozen IS-selected candidates for Morph 1 and Morph 2
     specs = [
@@ -530,6 +556,7 @@ def main() -> None:
                     bundle, _pad(sm, np.nan), vol20_full, _pad(la, False), _pad(sa, False),
                     mode=md, hedge_etf=hetf, k=k, rebal_freq=rf, buffer=buf, inv_vol_w=iv,
                     gross_scale=gs, start_date=s_d, end_date=e_d, slippage_bps=slip, deal_price=dp,
+                    exec_valid=(exec_close_valid_full if dp == "close" else exec_open_valid_full),
                 )
                 m = res["metrics"]
                 yr = res["yearly_returns"]

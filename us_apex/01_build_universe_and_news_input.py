@@ -110,13 +110,18 @@ def make_renamer(
     raw_mp = load_rename_map() if table is None else table
     norm_mp: dict[str, tuple[str, pd.Timestamp | None, pd.Timestamp | None]] = {}
     bounds_in = date_bounds or {}
+    reuse_eff = getattr(news_core, "TICKER_REUSE_EFFECTIVE_DATES", {})
+    reuse_exp = getattr(news_core, "TICKER_REUSE_EXPIRY_DATES", {})
     for k_raw, v_raw in raw_mp.items():
         k = str(k_raw).strip().upper()
         if isinstance(v_raw, tuple):
             tgt, vf, vt = v_raw
         else:
             tgt = v_raw
-            vf, vt = bounds_in.get(k, (None, None))
+            if k in bounds_in:
+                vf, vt = bounds_in[k]
+            else:
+                vf, vt = reuse_eff.get(k), reuse_exp.get(k)
         vf_ts = pd.Timestamp(vf) if vf is not None else None
         vt_ts = pd.Timestamp(vt) if vt is not None else None
         norm_mp[k] = (str(tgt).strip().upper(), vf_ts, vt_ts)

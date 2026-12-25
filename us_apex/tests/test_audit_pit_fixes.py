@@ -144,43 +144,119 @@ def test_h6_stage1b_combo_metrics_no_bfill_lookahead_and_suspended_mask() -> Non
     assert "suspended=suspended_mat" in src
     assert "suspended=np.zeros(" not in src
 
-    # Synthetic execution check: SBNY halts (P_EXEC=NaN) from day 4 onward -> MUST NOT trade while halted
-    T = 10
-    d_strs = [d.strftime("%Y%m%d") for d in pd.bdate_range("2023-03-01", periods=T)]
-    exec_open = np.full((T, 2), 100.0, dtype=np.float64)
-    exec_open[4:, 1] = np.nan  # SBNY halted/delisted
-    ret1_open = np.zeros((T, 2), dtype=np.float64)
-    bundle = SimpleNamespace(
-        dates=d_strs,
+    # Adversarial Case A: exec_open is forward-filled at $70.0 (just like UsApexBundle),
+    # while exec_valid[:, 1] == False (SBNY halted) -> SBNY MUST have ZERO trades!
+    T_a = 10
+    d_strs_a = [d.strftime("%Y%m%d") for d in pd.bdate_range("2023-03-01", periods=T_a)]
+    exec_open_a = np.column_stack([np.full(T_a, 100.0), np.full(T_a, 70.0)])
+    exec_valid_a = np.column_stack([np.ones(T_a, dtype=bool), np.zeros(T_a, dtype=bool)])
+    ret1_a = np.zeros((T_a, 2), dtype=np.float64)
+    bundle_a = SimpleNamespace(
+        dates=d_strs_a,
         symbols=["AAPL", "SBNY"],
-        ret1_open=ret1_open,
-        ret1_close=ret1_open,
-        exec_open=exec_open,
-        exec_close=exec_open,
-        beta=np.ones((T, 2), dtype=np.float64),
-        etf_open_r={"SPY": np.zeros(T), "BIL": np.zeros(T)},
-        etf_close_r={"SPY": np.zeros(T), "BIL": np.zeros(T)},
-        etf_exec_open={"SPY": np.full(T, 400.0), "BIL": np.full(T, 91.0)},
-        etf_exec_close={"SPY": np.full(T, 400.0), "BIL": np.full(T, 91.0)},
+        ret1_open=ret1_a,
+        ret1_close=ret1_a,
+        exec_open=exec_open_a,
+        exec_close=exec_open_a,
+        beta=np.ones((T_a, 2), dtype=np.float64),
+        etf_open_r={"SPY": np.zeros(T_a), "BIL": np.zeros(T_a)},
+        etf_close_r={"SPY": np.zeros(T_a), "BIL": np.zeros(T_a)},
+        etf_exec_open={"SPY": np.full(T_a, 400.0), "BIL": np.full(T_a, 91.0)},
+        etf_exec_close={"SPY": np.full(T_a, 400.0), "BIL": np.full(T_a, 91.0)},
     )
-    scores = np.array([[0.1, 2.0]] * T, dtype=np.float64)
-    vol20 = np.full((T, 2), 0.25, dtype=np.float64)
-    allow = np.ones((T, 2), dtype=bool)
-    res = s1b.execute_short_rev_whole_share(
-        bundle,
-        scores,
-        vol20,
-        allow,
-        allow,
+    scores_a = np.array([[0.1, 2.0]] * T_a, dtype=np.float64)
+    vol20_a = np.full((T_a, 2), 0.25, dtype=np.float64)
+    allow_a = np.ones((T_a, 2), dtype=bool)
+    res_a = s1b.execute_short_rev_whole_share(
+        bundle_a,
+        scores_a,
+        vol20_a,
+        allow_a,
+        allow_a,
         mode="long_etf_hedge",
         hedge_etf="SPY",
         k=2,
         rebal_freq=2,
         buffer=0,
-        start_date=d_strs[0],
-        end_date=d_strs[-1],
+        start_date=d_strs_a[0],
+        end_date=d_strs_a[-1],
+        exec_valid=exec_valid_a,
     )
-    assert np.isfinite(res["metrics"]["cagr"])
+    sbny_trades_a = [
+        tr for tr in res_a["trades"] if (tr["symbol"] if isinstance(tr, dict) else tr.symbol) == "SBNY"
+    ]
+    assert len(sbny_trades_a) == 0, f"Expected 0 trades for halted SBNY, got {sbny_trades_a}"
+
+    # Adversarial Case B: buy SBNY on day 0 at $70, then SBNY halts for >45 consecutive days
+    # with ffilled $70 price -> max_consec_halted_days=45 MUST trigger causal write-off/liquidation
+    T_b = 55
+    d_strs_b = [d.strftime("%Y%m%d") for d in pd.bdate_range("2023-03-01", periods=T_b)]
+    exec_open_b = np.column_stack([np.full(T_b, 100.0), np.full(T_b, 70.0)])
+    exec_valid_b = np.ones((T_b, 2), dtype=bool)
+    exec_valid_b[1:, 1] = False  # SBNY permanently halts after day 0 entry
+    ret1_b = np.zeros((T_b, 2), dtype=np.float64)
+    bundle_b = SimpleNamespace(
+        dates=d_strs_b,
+        symbols=["AAPL", "SBNY"],
+        ret1_open=ret1_b,
+        ret1_close=ret1_b,
+        exec_open=exec_open_b,
+        exec_close=exec_open_b,
+        beta=np.ones((T_b, 2), dtype=np.float64),
+        etf_open_r={"SPY": np.zeros(T_b), "BIL": np.zeros(T_b)},
+        etf_close_r={"SPY": np.zeros(T_b), "BIL": np.zeros(T_b)},
+        etf_exec_open={"SPY": np.full(T_b, 400.0), "BIL": np.full(T_b, 91.0)},
+        etf_exec_close={"SPY": np.full(T_b, 400.0), "BIL": np.full(T_b, 91.0)},
+    )
+    scores_b = np.array([[0.1, 2.0]] * T_b, dtype=np.float64)
+    vol20_b = np.full((T_b, 2), 0.25, dtype=np.float64)
+    allow_b = np.ones((T_b, 2), dtype=bool)
+    res_b = s1b.execute_short_rev_whole_share(
+        bundle_b,
+        scores_b,
+        vol20_b,
+        allow_b,
+        allow_b,
+        mode="long_etf_hedge",
+        hedge_etf="SPY",
+        k=2,
+        rebal_freq=20,
+        buffer=0,
+        start_date=d_strs_b[0],
+        end_date=d_strs_b[-1],
+        exec_valid=exec_valid_b,
+    )
+    # Day 0 buys SBNY; after 45 consecutive halted days max_consec_halted_days=45 triggers
+    # causal prolonged_halt_delist liquidation (whereas max_consec_halted_days=0 never liquidates).
+    sbny_trades_b = [
+        tr for tr in res_b["trades"] if (tr["symbol"] if isinstance(tr, dict) else tr.symbol) == "SBNY"
+    ]
+    assert len(sbny_trades_b) >= 2, f"Expected day-0 buy + prolonged-halt liquidation, got {sbny_trades_b}"
+    assert any(
+        (tr.get("reason") == "prolonged_halt_delist" or tr.get("side") == "SELL")
+        for tr in sbny_trades_b[1:]
+        if isinstance(tr, dict)
+    ), f"Expected prolonged_halt_delist liquidation trade, got {sbny_trades_b}"
+    res_b_no_cap = s1b.execute_short_rev_whole_share(
+        bundle_b,
+        scores_b,
+        vol20_b,
+        allow_b,
+        allow_b,
+        mode="long_etf_hedge",
+        hedge_etf="SPY",
+        k=2,
+        rebal_freq=20,
+        buffer=0,
+        start_date=d_strs_b[0],
+        end_date=d_strs_b[-1],
+        exec_valid=exec_valid_b,
+        max_consec_halted_days=0,
+    )
+    sbny_trades_no_cap = [
+        tr for tr in res_b_no_cap["trades"] if (tr["symbol"] if isinstance(tr, dict) else tr.symbol) == "SBNY"
+    ]
+    assert len(sbny_trades_no_cap) == 1, f"Without max_consec_halted_days cap, SBNY stays stuck: {sbny_trades_no_cap}"
 
 
 def test_h6_06_backtest_fills_index_removal_returns_from_wide_open() -> None:
@@ -259,6 +335,14 @@ changes:
     assert ren("VIAB", as_of="2021-01-01") == "VIAB"
     # Backward compatible without as_of
     assert ren("FB") == "META"
+
+    # Default make_renamer() automatically inherits news_core TICKER_REUSE_EFFECTIVE/EXPIRY bounds
+    ren_default = m01.make_renamer({"HCP": "DOC", "FI": "FISV", "CDAY": "DAY"})
+    assert ren_default("HCP", as_of="2018-06-01") == "DOC"
+    assert ren_default("HCP", as_of="2022-06-01") == "HCP"  # post-2019-12-31 HashiCorp HCP
+    assert ren_default("FI", as_of="2019-06-01") == "FI"    # pre-2023-06-07 Frank's International FI
+    assert ren_default("FI", as_of="2024-06-01") == "FISV"  # post-2023-06-07 Fiserv FI
+    assert ren_default("CDAY", as_of="2020-06-01") == "DAY" # non-reused ticker stays mapped
 
 
 # ---------------------------------------------------------------------------
