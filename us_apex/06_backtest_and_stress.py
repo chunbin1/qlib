@@ -272,7 +272,11 @@ def main() -> None:
         wide_close,
         oos_dates,
     )
-    ret1_close_m = (wide_close.shift(-2) / wide_close.shift(-1) - 1.0)[ret1_m.columns].reindex(oos_dates).fillna(0.0)
+    ret1_close_m = (
+        (wide_close.shift(-2) / wide_close.shift(-1).where(wide_close.shift(-1) > 0.0) - 1.0)
+        .reindex(index=oos_dates, columns=ret1_m.columns)
+        .fillna(0.0)
+    )
 
     lines = []
     def log(s: str = "") -> None:

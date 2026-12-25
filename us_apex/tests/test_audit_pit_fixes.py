@@ -449,3 +449,66 @@ def test_p2_n3_stage1b_passes_prolonged_halt_haircut_030() -> None:
 
     assert captured["max_consec_halted_days"] == 45
     assert captured["prolonged_halt_haircut"] == pytest.approx(0.30)
+
+
+def test_06_backtest_main_tolerates_legacy_panel_columns_absent_in_wide_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure 06_backtest_and_stress.main() safely reindexes ret1_close_m when panel has legacy symbols absent in wide_close."""
+    mod06 = _load_module("apex_06_col_reindex", "06_backtest_and_stress.py")
+    dates = pd.bdate_range("2023-01-03", periods=45)
+    rows = []
+    for d in dates:
+        for i, sym in enumerate(("AAA", "LEGACY_CTL")):
+            rows.append(
+                {
+                    "date": d,
+                    "symbol": sym,
+                    "fwd_open_1": 0.002 if i == 0 else -0.001,
+                    "raw_log_dv_20d": 18.0,
+                    "beta_spy_60": 1.0,
+                    "idio_mom_120d": 0.1 * (1 - i),
+                    "fip_cont_60d": 0.1 * (1 - i),
+                    "fip_cont_120d": 0.1 * (1 - i),
+                    "mom_252_21": 0.1 * (1 - i),
+                    "sharpe_mom_120d": 0.1 * (1 - i),
+                    "high_252_ratio": 0.9,
+                    "m5_late_early_diff_20d_fill": 0.01,
+                    "anal_fb_60d": 0.1,
+                    "fb_sent_20d": 0.1,
+                    "fb_sent_accel": 0.05,
+                    "earn_pead_score": 0.1,
+                    "earn_fb_decay": 0.1,
+                    "m5_amihud_20d_fill": 0.01,
+                    "ivol_60d": 0.02,
+                    "max_ret_20d": 0.03,
+                }
+            )
+    pd.DataFrame(rows).to_parquet(tmp_path / "us_apex_panel.parquet", index=False)
+    tree_df = pd.DataFrame(
+        {
+            "date": [r["date"] for r in rows],
+            "symbol": [r["symbol"] for r in rows],
+            "fwd_open_1": [r["fwd_open_1"] for r in rows],
+            "raw_log_dv_20d": [r["raw_log_dv_20d"] for r in rows],
+            "pred_lgb_mono": 0.1,
+            "pred_cat_mono": 0.1,
+            "pred_nofb_mono": 0.1,
+            "pred_no5m_mono": 0.1,
+        }
+    )
+    tree_df.to_parquet(tmp_path / "pred_monotone_trees.parquet", index=False)
+    # Note: wide_open / wide_close deliberately omit LEGACY_CTL!
+    w_cols = {"AAA": np.linspace(100, 110, len(dates)), "SPY": np.linspace(400, 420, len(dates)), "QQQ": np.linspace(300, 320, len(dates)), "SPMO": np.linspace(60, 65, len(dates)), "IWM": np.linspace(180, 190, len(dates)), "GLD": np.linspace(170, 175, len(dates)), "BIL": np.full(len(dates), 91.5)}
+    pd.DataFrame(w_cols, index=dates).to_parquet(tmp_path / "wide_open.parquet")
+    pd.DataFrame(w_cols, index=dates).to_parquet(tmp_path / "wide_close.parquet")
+    pd.DataFrame(
+        {"spy_above_sma200": 1.0, "spy_sma50_200": 1.0, "spy_mom_20d": 0.02, "spx_breadth_200": 0.6, "gld_mom_60d": 0.03},
+        index=dates,
+    ).to_parquet(tmp_path / "market_state.parquet")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    monkeypatch.setattr(mod06, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(mod06, "OUT_DIR", out_dir)
+    mod06.main()
+    assert (out_dir / "us_apex_backtest_report.txt").is_file()
+
