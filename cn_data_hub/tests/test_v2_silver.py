@@ -1279,3 +1279,124 @@ def test_append_daily_equities_multiday_backfill_no_future_st_overwrite(tmp_path
     assert bool(df_c.loc[(pd.Timestamp("2026-03-12"), "SH688001"), "is_st"]) is False
     assert bool(df_c.loc[(pd.Timestamp("2026-03-13"), "SH688001"), "is_st"]) is False
     assert bool(df_c.loc[(pd.Timestamp("2026-03-16"), "SH688001"), "is_st"]) is False
+
+
+def test_bootstrap_equities_silver_reconciles_sh68_star_and_main_one_word_5pct(tmp_path: Path) -> None:
+    """[CR P1-1] bootstrap_equities_silver reconciles full-market namechange ST + Main Board one-word -5%
+    and recomputes close/open limit masks even when legacy panels/is_st.parquet and aux limit files are all False."""
+    from cn_data_hub.v2.silver import bootstrap_equities_silver
+
+    src = _build_synthetic_sources(tmp_path / "src_boot")
+    sc_dir = src["sc_dir"]
+    pdir = sc_dir / "panels"
+    st_dir = sc_dir / "st_snapshots"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    # Modify SH600000 on 2026-03-11 to be an exact one-word -5.0% limit-down (12.0 -> 11.40) while
+    # legacy panels/is_st.parquet, panels/limit_down.parquet, and aux limit_down_open.parquet remain ALL False!
+    rc = pd.read_parquet(pdir / "raw_close.parquet")
+    ro = pd.read_parquet(pdir / "raw_open.parquet")
+    rh = pd.read_parquet(pdir / "raw_high.parquet")
+    rl = pd.read_parquet(pdir / "raw_low.parquet")
+    ac = pd.read_parquet(pdir / "adj_close.parquet")
+    ao = pd.read_parquet(src["v2_dir"] / "exec_aux_panels" / "adj_open.parquet")
+    dt_cap = pd.Timestamp("2026-03-11")
+    for df_px in (ro, rh, rl, rc):
+        df_px.loc[dt_cap, "SH600000"] = np.float32(11.40)  # 12.00 * 0.95 exact one-word -5%
+    ac.loc[dt_cap, "SH600000"] = np.float32(22.80)
+    ao.loc[dt_cap, "SH600000"] = np.float32(22.80)
+    ro.to_parquet(pdir / "raw_open.parquet")
+    rh.to_parquet(pdir / "raw_high.parquet")
+    rl.to_parquet(pdir / "raw_low.parquet")
+    rc.to_parquet(pdir / "raw_close.parquet")
+    ac.to_parquet(pdir / "adj_close.parquet")
+    ao.to_parquet(src["v2_dir"] / "exec_aux_panels" / "adj_open.parquet")
+
+    # Place sh_change_name.parquet marking STAR stock SH688001 as *ST on 2026-03-10..2026-03-11
+    pd.DataFrame(
+        [
+            {"ts_code": "688001.SH", "name": "华兴源创", "start_date": "20190722", "end_date": "20260309"},
+            {"ts_code": "688001.SH", "name": "*ST源创", "start_date": "20260310", "end_date": None},
+        ]
+    ).to_parquet(st_dir / "sh_change_name.parquet", index=False)
+
+    sdir = tmp_path / "silver_boot"
+    bootstrap_equities_silver(
+        silver_dir=sdir,
+        small_cap_cache_dir=sc_dir,
+        v2_cache_dir=src["v2_dir"],
+        hot_year=2026,
+    )
+
+    df_2026 = pq.read_table(sdir / "bars_1d" / "equities" / "year=2026_ytd.parquet").to_pandas()
+    df_2026 = df_2026.set_index(["date", "code"])
+    # STAR SH688001 historical *ST reconciled accurately into Silver shard
+    assert bool(df_2026.loc[(pd.Timestamp("2026-03-10"), "SH688001"), "is_st"]) is True
+    assert bool(df_2026.loc[(pd.Timestamp("2026-03-11"), "SH688001"), "is_st"]) is True
+    # Main Board SH600000 single-day exact one-word -5% activates is_st AND refreshes close+open limit_down!
+    assert bool(df_2026.loc[(pd.Timestamp("2026-03-10"), "SH600000"), "is_st"]) is False
+    assert bool(df_2026.loc[(dt_cap, "SH600000"), "is_st"]) is True
+    assert bool(df_2026.loc[(dt_cap, "SH600000"), "limit_down_close"]) is True
+    assert bool(df_2026.loc[(dt_cap, "SH600000"), "limit_down_open"]) is True
+
+
+def test_pit_st_future_events_not_covered_and_interval_beats_legacy_event() -> None:
+    """[CR P1-2] Future-only events must NOT mark a code covered (preserving Main Board price fallback),
+    event-only pre-gap preserves price fallback, and interval records beat legacy event NaT overflow."""
+    from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
+    cal = pd.bdate_range("2024-05-01", "2024-05-15")
+    codes = ["SH600001", "SH600002", "SZ000001"]
+
+    # 1) SH600001: ONLY has a future event after cal[-1] (2024-06-01) -> MUST NOT be in covered_codes!
+    # 2) SH600002: event-only table with first event on 2024-05-10 -> pre-gap [0..2024-05-09] allows price fallback!
+    # 3) SZ000001: BOTH Tushare interval table (uncapped on 2024-05-08!) AND stale legacy sz_change_name event
+    #    table (still ST with end_date=NaT!) -> interval table MUST win so 2024-05-08..15 is False!
+    ts_interval = pd.DataFrame(
+        [
+            {"ts_code": "000001.SZ", "name": "*ST深主", "start_date": "20240401", "end_date": "20240507"},
+            {"ts_code": "000001.SZ", "name": "深主摘帽", "start_date": "20240508", "end_date": None},
+        ]
+    )
+    legacy_event = pd.DataFrame(
+        [
+            {"证券代码": "600001", "变更日期": "2024-06-01", "变更后简称": "*ST未来"},
+            {"证券代码": "600002", "变更日期": "2024-05-10", "变更后简称": "正常沪二"},
+            # Stale legacy SZ table missing the 2024-05-08 uncap!
+            {"证券代码": "000001", "变更日期": "2024-04-01", "变更后简称": "*ST深主"},
+        ]
+    )
+
+    ro = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float64")
+    rh = pd.DataFrame(10.2, index=cal, columns=codes, dtype="float64")
+    rl = pd.DataFrame(9.8, index=cal, columns=codes, dtype="float64")
+    rc = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float64")
+    # Inject exact one-word -5% on 2024-05-06 for BOTH SH600001 (future-only) and SH600002 (pre-first-event gap)
+    d_hit = pd.Timestamp("2024-05-06")
+    for c in ("SH600001", "SH600002"):
+        ro.loc[d_hit, c] = 9.50
+        rh.loc[d_hit, c] = 9.50
+        rl.loc[d_hit, c] = 9.50
+        rc.loc[d_hit, c] = 9.50
+
+    st_panel, covered = build_pit_st_panel_from_namechanges(
+        cal,
+        codes,
+        [ts_interval, legacy_event],
+        raw_open=ro,
+        raw_high=rh,
+        raw_low=rl,
+        raw_close=rc,
+        enable_price_fallback=True,
+        return_covered_codes=True,
+    )
+    # SH600001 had ONLY a future event (> cal[-1]) -> must NOT be marked covered, price fallback triggers on 05-06!
+    assert "SH600001" not in covered
+    assert bool(st_panel.loc[d_hit, "SH600001"]) is True
+    # SH600002 pre-first-event gap (05-06 < 05-10) activates via one-word -5%; post-05-10 follows event (False)
+    assert bool(st_panel.loc[d_hit, "SH600002"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-10"), "SH600002"]) is False
+    # SZ000001 interval beats stale legacy event NaT: True on 05-07, False on 05-08..05-15!
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-07"), "SZ000001"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-08"), "SZ000001"]) is False
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-15"), "SZ000001"]) is False

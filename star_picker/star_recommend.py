@@ -43,6 +43,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cn_data_hub.calendar import cn_now  # noqa: E402
 from cn_data_hub.universe import is_st_name  # noqa: E402
 from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges  # noqa: E402
 import train_star_lgb_experiments as lgb_exp  # noqa: E402
@@ -434,6 +435,7 @@ def resolve_star_is_st(
     data_dir: Path | None = None,
     namechange_sources: Any = None,
     is_st_panel: pd.DataFrame | None = None,
+    now_ts: pd.Timestamp | None = None,
 ) -> pd.Series:
     """Resolve strictly PIT ``is_st`` flags for STAR Market stocks on ``target_ts``.
 
@@ -441,19 +443,26 @@ def resolve_star_is_st(
       1. Explicit ``is_st_panel`` when supplied.
       2. Full-market / SSE namechange tables (``namechange.parquet``, ``sh_change_name.parquet``)
          via ``build_pit_st_panel_from_namechanges`` (zero look-ahead on historical dates).
-      3. Current exchange stock names (``is_st_name``) as live overlay/fallback for uncovered codes.
+      3. Current exchange stock names (``is_st_name``) ONLY when ``target_ts >= now_ts`` (live date),
+         never projecting future live ``*ST`` names backward onto historical replay dates!
     """
     code_idx = pd.Index([str(c) for c in codes])
     out = pd.Series(False, index=code_idx, dtype=bool)
     covered: set[str] = set()
+    norm_target = pd.Timestamp(target_ts).tz_localize(None).normalize()
+    eff_now = (
+        pd.Timestamp(now_ts).tz_localize(None).normalize()
+        if now_ts is not None
+        else pd.Timestamp(cn_now().date())
+    )
 
     if is_st_panel is not None and not is_st_panel.empty:
         p = is_st_panel.copy()
         p.index = pd.to_datetime(p.index).tz_localize(None)
-        if target_ts in p.index:
+        if norm_target in p.index:
             common = code_idx.intersection(p.columns)
             if len(common) > 0:
-                out.loc[common] = p.loc[target_ts, common].fillna(False).astype(bool)
+                out.loc[common] = p.loc[norm_target, common].fillna(False).astype(bool)
                 covered.update(str(c) for c in common)
 
     sources: list[Any] = []
@@ -465,7 +474,7 @@ def resolve_star_is_st(
 
     if sources:
         st_df, nc_cov = build_pit_st_panel_from_namechanges(
-            pd.DatetimeIndex([target_ts]),
+            pd.DatetimeIndex([norm_target]),
             list(code_idx),
             sources,
             enable_price_fallback=False,
@@ -473,13 +482,14 @@ def resolve_star_is_st(
         )
         for c in nc_cov:
             if c not in covered and c in out.index:
-                out.loc[c] = bool(st_df.at[target_ts, c])
+                out.loc[c] = bool(st_df.at[norm_target, c])
                 covered.add(c)
 
-    # Overlay/fallback with current names for uncovered codes (or live date when target_ts is today)
-    for c in code_idx:
-        if c not in covered:
-            out.loc[c] = is_st_name(names.get(c, ""))
+    # Overlay live exchange names ONLY on live date (target_ts >= now_ts); zero backward leak on historical dates!
+    if norm_target >= eff_now:
+        for c in code_idx:
+            if c not in covered:
+                out.loc[c] = is_st_name(names.get(c, ""))
     return out
 
 

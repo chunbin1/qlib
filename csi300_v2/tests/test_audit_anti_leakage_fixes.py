@@ -185,22 +185,36 @@ def test_star_picker_recommend_and_export_backtests_hard_filter_is_st() -> None:
     from star_picker.export_backtests import simulate_with_trades
     from star_picker.star_recommend import apply_star_hard_filters, resolve_star_is_st
 
-    # 1) star_recommend.py: resolve_star_is_st (from Tushare namechange) + apply_star_hard_filters
+    # 1) star_recommend.py: resolve_star_is_st (from Tushare namechange) + live vs historical guard + apply_star_hard_filters
     nc_df = pd.DataFrame(
         [
             {"ts_code": "688001.SH", "name": "*ST高分", "start_date": "20240430", "end_date": "20241231"},
             {"ts_code": "688002.SH", "name": "正常科创", "start_date": "20200101", "end_date": None},
         ]
     )
-    st_s = resolve_star_is_st(
+    # Live date (target_ts == now_ts): uncovered SH688003 falls back to live *ST name
+    st_live = resolve_star_is_st(
         ["SH688001", "SH688002", "SH688003"],
         pd.Timestamp("2024-05-15"),
         names={"SH688001": "已摘帽名", "SH688002": "正常科创", "SH688003": "*ST实时名"},
         namechange_sources=nc_df,
+        now_ts=pd.Timestamp("2024-05-15"),
     )
-    assert bool(st_s["SH688001"]) is True   # PIT namechange wins over stale/future live name
-    assert bool(st_s["SH688002"]) is False
-    assert bool(st_s["SH688003"]) is True   # Uncovered code falls back to live *ST name
+    assert bool(st_live["SH688001"]) is True   # PIT namechange wins over stale/future live name
+    assert bool(st_live["SH688002"]) is False
+    assert bool(st_live["SH688003"]) is True   # Uncovered code falls back to live *ST name on live date
+
+    # Historical replay date (target_ts < now_ts): uncovered SH688003 MUST NOT back-project future live *ST name!
+    st_hist = resolve_star_is_st(
+        ["SH688001", "SH688002", "SH688003"],
+        pd.Timestamp("2024-05-15"),
+        names={"SH688001": "已摘帽名", "SH688002": "正常科创", "SH688003": "*ST实时名"},
+        namechange_sources=nc_df,
+        now_ts=pd.Timestamp("2026-12-25"),
+    )
+    assert bool(st_hist["SH688001"]) is True   # PIT namechange still accurately flags SH688001
+    assert bool(st_hist["SH688002"]) is False
+    assert bool(st_hist["SH688003"]) is False  # Zero backward leak from 2026 live name onto 2024 historical date!
 
     raw_df = pd.DataFrame(
         {

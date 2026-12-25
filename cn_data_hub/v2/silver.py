@@ -328,20 +328,40 @@ def build_pit_st_panel_from_namechanges(
     frames = [normalize_namechange_df(s) for s in src_list]
     frames = [f for f in frames if not f.empty]
 
+    event_pre_gap_end: dict[str, int] = {}
+
     if frames:
         nc = pd.concat(frames, ignore_index=True)
         nc = nc[nc["code"].isin(code_set)].copy()
         if not nc.empty:
+            cal_start = cal_idx[0]
+            cal_end = cal_idx[-1]
+            # Strictly exclude future events (start_date > cal_end) BEFORE computing covered_codes!
+            nc = nc[nc["start_date"] <= cal_end].copy()
+
+        if not nc.empty:
             # Sort chronologically per code; open-ended intervals come after closed ones on same start_date
             nc["_end_is_na"] = nc["end_date"].isna().astype(np.int8)
             nc = nc.sort_values(["code", "start_date", "_end_is_na", "end_date"], kind="mergesort")
-            cal_start = cal_idx[0]
-            cal_end = cal_idx[-1]
 
             for code_val, grp in nc.groupby("code", sort=False):
-                covered_codes.add(str(code_val))
+                c_str = str(code_val)
+                # When both interval (e.g. Tushare namechange) and event (e.g. legacy sz_change_name)
+                # sources exist for the same code, prefer interval records so legacy event end_date=NaT
+                # cannot clobber closed uncap intervals!
+                has_interval = bool((grp["source_kind"] == "interval").any())
+                grp_use = grp[grp["source_kind"] == "interval"] if has_interval else grp
+                if grp_use.empty:
+                    continue
+
+                covered_codes.add(c_str)
                 col_st = np.zeros(n_days, dtype=bool)
-                for row in grp.itertuples(index=False):
+                if not has_interval:
+                    first_s_pos = int(cal_idx.searchsorted(grp_use["start_date"].min(), side="left"))
+                    if first_s_pos > 0:
+                        event_pre_gap_end[c_str] = first_s_pos
+
+                for row in grp_use.itertuples(index=False):
                     s_dt = row.start_date
                     e_dt = row.end_date
                     if pd.isna(s_dt) or s_dt > cal_end:
@@ -352,15 +372,20 @@ def build_pit_st_panel_from_namechanges(
                     e_pos = int(cal_idx.searchsorted(e_dt, side="right")) if pd.notna(e_dt) else n_days
                     if s_pos < e_pos:
                         col_st[s_pos:e_pos] = is_st_name(str(row.name))
-                is_st[str(code_val)] = col_st
+                is_st[c_str] = col_st
 
     # Pure-price fallback for Main Board (SH60/SZ00) stocks missing namechange records
+    # (and pre-first-event gap on event-only tables lacking IPO initial name records)
     if enable_price_fallback and raw_close is not None and raw_high is not None and raw_low is not None:
-        uncovered_main = [c for c in code_list if c.startswith(("SH60", "SZ00")) and c not in covered_codes]
-        if uncovered_main:
-            rc_m = raw_close.reindex(index=cal_idx, columns=uncovered_main).astype(np.float64)
-            rh_m = raw_high.reindex(index=cal_idx, columns=uncovered_main).astype(np.float64)
-            rl_m = raw_low.reindex(index=cal_idx, columns=uncovered_main).astype(np.float64)
+        fallback_main = [
+            c
+            for c in code_list
+            if c.startswith(("SH60", "SZ00")) and (c not in covered_codes or c in event_pre_gap_end)
+        ]
+        if fallback_main:
+            rc_m = raw_close.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
+            rh_m = raw_high.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
+            rl_m = raw_low.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
             prev_rc = rc_m.ffill().shift(1)
             r_m = rc_m / prev_rc.where(prev_rc > 0) - 1.0
 
@@ -369,7 +394,7 @@ def build_pit_st_panel_from_namechanges(
             st_40d_2 = (hit_5_up | hit_5_dn).rolling(40, min_periods=1).sum() >= 2
 
             if raw_open is not None:
-                ro_m = raw_open.reindex(index=cal_idx, columns=uncovered_main).astype(np.float64)
+                ro_m = raw_open.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
                 one_word = (
                     rc_m.notna()
                     & (rc_m > 0.0)
@@ -382,9 +407,17 @@ def build_pit_st_panel_from_namechanges(
                 abs_ret = r_m.abs()
                 hit_one_word_5 = one_word & (abs_ret >= 0.048) & (abs_ret <= 0.052)
             else:
-                hit_one_word_5 = pd.DataFrame(False, index=cal_idx, columns=uncovered_main)
+                hit_one_word_5 = pd.DataFrame(False, index=cal_idx, columns=fallback_main)
 
-            is_st[uncovered_main] = (st_40d_2 | hit_one_word_5).fillna(False).astype(bool)
+            price_st = (st_40d_2 | hit_one_word_5).fillna(False).astype(bool)
+            for c in fallback_main:
+                if c not in covered_codes:
+                    is_st[c] = price_st[c]
+                else:
+                    gap_end = event_pre_gap_end[c]
+                    is_st.iloc[:gap_end, is_st.columns.get_loc(c)] = (
+                        is_st.iloc[:gap_end, is_st.columns.get_loc(c)] | price_st[c].iloc[:gap_end]
+                    )
 
     return (is_st, covered_codes) if return_covered_codes else is_st
 
@@ -562,6 +595,7 @@ def bootstrap_equities_silver(
     v2_cache_dir: Path | str | None = DEFAULT_SMALL_CAP_V2_CACHE_DIR,
     hot_year: int = DEFAULT_HOT_YEAR,
     end_date: str | None = None,
+    namechange_sources: Path | str | pd.DataFrame | Sequence[Path | str | pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Materialize ``silver/bars_1d/equities/year=*.parquet`` + ``ashare_universe_intervals.parquet``
 
@@ -606,6 +640,49 @@ def bootstrap_equities_silver(
         if list(panels[name].columns) != sorted_codes or not panels[name].index.equals(cal):
             panels[name] = panels[name].reindex(index=cal, columns=sorted_codes)
 
+    # Reconcile full-market PIT ST state machine (SH60/SH68/SZ00/SZ30/BJ) + Main Board one-word ±5% fallback
+    # so re-bootstrapping Silver never inherits legacy SH68* *ST omissions or first-day -5% cap misses.
+    if namechange_sources is not None:
+        eff_nc_sources: list[Any] = (
+            [namechange_sources]
+            if isinstance(namechange_sources, (str, Path, pd.DataFrame))
+            else list(namechange_sources)
+        )
+    else:
+        eff_nc_sources = [
+            p
+            for p in (
+                cdir / "st_snapshots" / "namechange.parquet",
+                cdir / "st_snapshots" / "sh_change_name.parquet",
+                cdir / "st_snapshots" / "sz_change_name.parquet",
+                sdir / "pit_ledger" / "namechange.parquet",
+                sdir / "pit_ledger" / "sh_change_name.parquet",
+                sdir / "pit_ledger" / "sz_change_name.parquet",
+            )
+            if p.is_file()
+        ]
+
+    orig_is_st = panels["is_st"].fillna(False).astype(bool)
+    pit_st_df, nc_covered = build_pit_st_panel_from_namechanges(
+        cal,
+        sorted_codes,
+        eff_nc_sources,
+        raw_open=panels["raw_open"],
+        raw_high=panels["raw_high"],
+        raw_low=panels["raw_low"],
+        raw_close=panels["raw_close"],
+        enable_price_fallback=True,
+        return_covered_codes=True,
+    )
+    reconciled_is_st = orig_is_st.copy()
+    for c in sorted_codes:
+        if c in nc_covered:
+            reconciled_is_st[c] = pit_st_df[c]
+        elif c.startswith(("SH60", "SZ00")):
+            reconciled_is_st[c] = orig_is_st[c] | pit_st_df[c]
+    panels["is_st"] = reconciled_is_st
+    changed_st_cols = [c for c in sorted_codes if not reconciled_is_st[c].equals(orig_is_st[c])]
+
     # Load or derive exec_aux_panels (strictly read-only!)
     if aux_dir is not None and (aux_dir / "adj_open.parquet").is_file():
         adj_open_df = pd.read_parquet(aux_dir / "adj_open.parquet")
@@ -636,6 +713,41 @@ def bootstrap_equities_silver(
             panels["amount_yuan"],
             lim_pct,
         )
+
+    # Refresh close & open limit masks for any columns whose is_st changed after PIT reconciliation
+    if changed_st_cols:
+        lim_pct_chg = compute_board_limit_pct_panel(cal, changed_st_cols, panels["is_st"][changed_st_cols])
+        rc_chg = panels["raw_close"][changed_st_cols]
+        rh_chg = panels["raw_high"][changed_st_cols]
+        rl_chg = panels["raw_low"][changed_st_cols]
+        prev_rc_chg = rc_chg.ffill().shift(1)
+        panels["limit_up"] = panels["limit_up"].copy()
+        panels["limit_down"] = panels["limit_down"].copy()
+        panels["limit_up"][changed_st_cols] = (
+            prev_rc_chg.notna()
+            & (prev_rc_chg > 0)
+            & (rc_chg >= prev_rc_chg * (1.0 + lim_pct_chg - 0.002))
+            & (rh_chg <= rc_chg + 1e-4)
+        ).fillna(False).astype(bool)
+        panels["limit_down"][changed_st_cols] = (
+            prev_rc_chg.notna()
+            & (prev_rc_chg > 0)
+            & (rc_chg <= prev_rc_chg * (1.0 - lim_pct_chg + 0.002))
+            & (rl_chg >= rc_chg - 1e-4)
+        ).fillna(False).astype(bool)
+
+        lu_open_chg, ld_open_chg = compute_open_limit_panels(
+            panels["raw_open"][changed_st_cols],
+            rc_chg,
+            adj_open_df[changed_st_cols],
+            panels["adj_close"][changed_st_cols],
+            panels["amount_yuan"][changed_st_cols],
+            lim_pct_chg,
+        )
+        lu_open_df = lu_open_df.copy()
+        ld_open_df = ld_open_df.copy()
+        lu_open_df[changed_st_cols] = lu_open_chg
+        ld_open_df[changed_st_cols] = ld_open_chg
 
     if aux_dir is not None and (aux_dir / "industry_map.parquet").is_file():
         ind_df = pd.read_parquet(aux_dir / "industry_map.parquet")
