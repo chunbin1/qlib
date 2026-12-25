@@ -233,8 +233,8 @@ def resolve_stage6_ap_features_is_only(
                     fv = float(v)
                     if math.isfinite(fv):
                         return fv
-                except Exception:
-                    pass
+                except (TypeError, ValueError):
+                    continue
         return None
 
     def _ingest(cname: str, entry: dict[str, Any]) -> None:
@@ -384,9 +384,29 @@ def _build_minesweep_target(dates_ns: np.ndarray, y_raw: np.ndarray, *, cap: flo
     return out
 
 
-def _is_only_ic_diag(df: pd.DataFrame, pred_col: str, y_col: str, *, is_end: str = IS_END_DATE) -> dict[str, float]:
-    """Strictly IS (`<= 2022-12-30`) Rank IC & Decile Spread diagnostic — NEVER inspects 2023-2026 OOS!"""
-    sub = df[(df["date"] <= pd.Timestamp(is_end)) & df[pred_col].notna() & df[y_col].notna()][["date", pred_col, y_col]].copy()
+def _is_only_ic_diag(
+    df: pd.DataFrame,
+    pred_col: str,
+    y_col: str,
+    *,
+    is_end: str = IS_END_DATE,
+    horizon_td: int | None = None,
+) -> dict[str, float]:
+    """Strictly IS (`<= 2022-12-30` with exit-date clamp) Rank IC & Decile Spread diagnostic — NEVER inspects 2023-2026 OOS!"""
+    if horizon_td is None:
+        if "10d" in y_col:
+            horizon_td = 11
+        elif "5d" in y_col:
+            horizon_td = 6
+        elif "1d" in y_col:
+            horizon_td = 2
+        else:
+            horizon_td = 11
+    is_dates = np.sort(df.loc[df["date"] <= pd.Timestamp(is_end), "date"].dropna().unique())
+    if len(is_dates) <= max(0, int(horizon_td)):
+        return {"IS_n_days": 0, "IS_ic": 0.0, "IS_icir": 0.0}
+    eff_end = pd.Timestamp(is_dates[-1 - int(horizon_td)]) if horizon_td > 0 else pd.Timestamp(is_end)
+    sub = df[(df["date"] <= eff_end) & df[pred_col].notna() & df[y_col].notna()][["date", pred_col, y_col]].copy()
     if len(sub) < 500:
         return {"IS_n_days": 0, "IS_ic": 0.0, "IS_icir": 0.0}
     r_p = sub.groupby("date", sort=False)[pred_col].rank(pct=True)
@@ -571,7 +591,8 @@ def run_remote_stage6_training(
             try:
                 m_cat = CatBoostRegressor(**cb_kwargs)
                 m_cat.fit(X_tr, y_tr, eval_set=(X_va, y_va), early_stopping_rounds=35, verbose=False)
-            except Exception:
+            except Exception as exc:
+                print(f"  [{tag}] CatBoost GPU failed ({exc}), falling back to CPU...", flush=True)
                 cb_kwargs.pop("task_type", None)
                 cb_kwargs.pop("gpu_ram_part", None)
                 cb_kwargs["thread_count"] = n_jobs
@@ -1190,6 +1211,7 @@ def prepare_and_dispatch_colab_l4(
     print("[Host-Stage6] Selecting colab-gpu-router C2 Quant Default Tier: GPU / L4 / SHAPE_STANDARD (Ada bf16, 24GB VRAM, 53GB RAM, ~4.8 CU/h)...", flush=True)
     mgr = ColabAutoRuntime(gpu_order=("L4",), provision_timeout_sec=300.0)
     rt_name = ""
+    had_exc = False
     try:
         rt = mgr.acquire()
         rt_name = str(rt.runtime_name or "")
@@ -1221,7 +1243,7 @@ with tar_path.open("wb") as out_f:
         out_f.write(p.read_bytes())
         p.unlink(missing_ok=True)
 with tarfile.open(tar_path, "r:gz") as tf:
-    tf.extractall(work)
+    tf.extractall(work, **({{"filter": "data"}} if hasattr(tarfile, "data_filter") else {{}}))
 tar_path.unlink(missing_ok=True)
 
 for pkg in ("catboost", "lightgbm"):
@@ -1257,7 +1279,7 @@ if rc != 0:
         local_tar = out_dir / "stage6_outputs.tar.gz"
         colab_download_file(rt, sess, f"{remote_rel}/stage6_outputs.tar.gz", local_tar)
         with tarfile.open(local_tar, "r:gz") as tf:
-            tf.extractall(out_dir)
+            tf.extractall(out_dir, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         local_tar.unlink(missing_ok=True)
 
         # Hard finiteness check on all downloaded OOF prediction tables
@@ -1273,29 +1295,83 @@ if rc != 0:
                 fin_r = float(np.isfinite(df_chk[c].to_numpy(dtype=np.float64)).mean())
                 assert fin_r > 0.95 or smoke_folds > 0, f"Low finiteness in {fn}:{c} ({fin_r:.4f})"
         print("[Host-Stage6] VERIFIED all downloaded Stage 6 OOF artifacts 100% finite!", flush=True)
+    except BaseException:
+        had_exc = True
+        raise
     finally:
-        ok_rel = mgr.release()
-        rem = mgr._colab_api("GET", "/v1beta/runtimes").get("runtimes") or []
-        for r in rem:
-            rname = str(r.get("name") or "")
-            if rname:
-                try:
-                    mgr._colab_api("DELETE", f"/v1beta/{rname.lstrip('/')}")
-                except Exception:
-                    pass
-        rem_after = mgr._colab_api("GET", "/v1beta/runtimes").get("runtimes") or []
-        proof = {
-            "released_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "runtime_name": scrub_secrets(rt_name),
-            "tier": "C2 · GPU / L4 / SHAPE_STANDARD",
-            "release_ok": bool(ok_rel),
-            "active_runtimes": len(rem_after),
-        }
-        (out_dir / "colab_release_proof.json").write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
-        print(f"[Host-Stage6] Colab Release Proof: {proof}", flush=True)
-        assert len(rem_after) == 0, f"Colab runtime leak detected! active_runtimes={len(rem_after)}"
+        _release_stage6_colab_runtime(mgr, rt_name, out_dir, had_active_exc=had_exc)
 
     return json.loads((out_dir / "stage6_cn_colab_train_meta.json").read_text(encoding="utf-8"))
+
+
+def _release_stage6_colab_runtime(
+    mgr: Any,
+    rt_name: str,
+    out_dir: Path,
+    *,
+    had_active_exc: bool = False,
+) -> dict[str, Any]:
+    """Release ONLY this job's Colab runtime safely without touching unrelated runtimes or masking training errors."""
+    ok_rel = False
+    errors: list[str] = []
+    try:
+        ok_rel = bool(mgr.release())
+    except Exception as exc:
+        errors.append(f"release:{exc}")
+        print(f"[Host-Stage6] WARNING: mgr.release() raised: {exc}", flush=True)
+
+    norm_own = str(rt_name or "").strip().lstrip("/")
+
+    def _is_own_runtime(name_str: str) -> bool:
+        if not norm_own:
+            return False
+        cand = str(name_str or "").strip().lstrip("/")
+        return cand == norm_own or cand.endswith(f"/{norm_own}") or norm_own.endswith(f"/{cand}")
+
+    if norm_own:
+        try:
+            rem = mgr._colab_api("GET", "/v1beta/runtimes").get("runtimes") or []
+            for r in rem:
+                rname = str(r.get("name") or "")
+                if rname and _is_own_runtime(rname):
+                    try:
+                        mgr._colab_api("DELETE", f"/v1beta/{rname.lstrip('/')}")
+                    except Exception as exc:
+                        errors.append(f"delete:{exc}")
+                        print(f"[Host-Stage6] WARNING: DELETE own runtime failed: {exc}", flush=True)
+        except Exception as exc:
+            errors.append(f"list_pre:{exc}")
+            print(f"[Host-Stage6] WARNING: GET /v1beta/runtimes failed during cleanup: {exc}", flush=True)
+
+    rem_after: list[dict[str, Any]] = []
+    list_after_ok = False
+    try:
+        rem_after = list(mgr._colab_api("GET", "/v1beta/runtimes").get("runtimes") or [])
+        list_after_ok = True
+    except Exception as exc:
+        errors.append(f"list_post:{exc}")
+        print(f"[Host-Stage6] WARNING: post-release GET /v1beta/runtimes failed: {exc}", flush=True)
+
+    own_still_active = any(_is_own_runtime(str(r.get("name") or "")) for r in rem_after)
+    try:
+        from cn_data_hub.v2.colab_auto_runtime import scrub_secrets as _scrub_secrets
+    except ImportError:
+        _scrub_secrets = lambda s: str(s)
+    proof = {
+        "released_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "runtime_name": _scrub_secrets(rt_name),
+        "tier": "C2 · GPU / L4 / SHAPE_STANDARD",
+        "release_ok": bool(ok_rel),
+        "own_runtime_active": bool(own_still_active),
+        "active_runtimes": len(rem_after) if list_after_ok else None,
+        "cleanup_errors": errors,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "colab_release_proof.json").write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+    print(f"[Host-Stage6] Colab Release Proof: {proof}", flush=True)
+    if own_still_active and not had_active_exc:
+        raise RuntimeError(f"Colab runtime leak detected for own runtime! proof={proof}")
+    return proof
 
 
 def main() -> int:

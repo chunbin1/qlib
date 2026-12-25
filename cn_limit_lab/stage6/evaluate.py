@@ -677,7 +677,7 @@ def run_is_freeze() -> dict[str, Any]:
     best_c4_cfg = None
     best_c4_res = None
     best_c4_obj = -1e9
-    pspec_c4 = Stage6PortfolioSpec(mode="buffer", top_k=10, hold_buffer=60, rebal_freq=5, rebal_harvest_band=0.25, rebal_harvest_freq=5, max_per_ind=2)
+    pspec_c4 = Stage6PortfolioSpec(mode="buffer", top_k=10, hold_buffer=60, rebal_freq=5, rebal_harvest_band=0.25, rebal_harvest_freq=5, max_per_ind=2, force_exit_vetoed=False)
 
     for tag, (wA, wB, wC), w_el, sw, vmode in c4_grid:
         c_try = {
@@ -1096,7 +1096,7 @@ def run_blind_oos() -> dict[str, Any]:
         for sw_v in (round(c4_sw0 - 0.05, 2), c4_sw0, round(c4_sw0 + 0.05, 2)):
             c_p = {**c4_cfg, "sweep_cut": sw_v}
             sc_p, el_p, hs_p, vm_p, ex_p = build_c4_signal_from_cfg(bundle, cat_base, art, c_p, universe="dual20_3y")
-            ps_p = Stage6PortfolioSpec(mode="buffer", top_k=k_v, hold_buffer=k_v * 6, rebal_freq=5, rebal_harvest_band=0.25, rebal_harvest_freq=5, max_per_ind=int(c4_cfg["max_per_ind"]))
+            ps_p = Stage6PortfolioSpec(mode="buffer", top_k=k_v, hold_buffer=k_v * 6, rebal_freq=5, rebal_harvest_band=0.25, rebal_harvest_freq=5, max_per_ind=int(c4_cfg["max_per_ind"]), force_exit_vetoed=False)
             rp = run_5phase_eval(store, sc_p, el_p, hs_p, ps_p, Stage6SimConfig(capital=250_000.0, start_date=OOS_START, end_date=OOS_END, stock_slip_rt_bps=30.0, etf_slip_rt_bps=10.0, min_comm=5.0, def_mode="etf_lot"), exposure_s=ex_p, etf_target_weights_np=cat_base["etf_s2"], veto_mask_np=vm_p if c_p["veto_mode"] != "none" else None)
             c4_plateau[f"K{k_v}_SW{int(sw_v*100)}"] = {"cagr_mean": rp["cagr_mean"], "cagr_std": rp["cagr_std"], "sharpe_mean": rp["sharpe_mean"], "maxdd_mean": rp["maxdd_mean"]}
 
@@ -1160,7 +1160,9 @@ def run_blind_oos() -> dict[str, Any]:
     results["falsification_ledger"] = ledger
 
     results["elapsed_sec"] = round(time.time() - t0, 1)
-    BLIND_OOS_RESULT_PATH.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_out = BLIND_OOS_RESULT_PATH.with_suffix(".json.tmp")
+    tmp_out.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_out, BLIND_OOS_RESULT_PATH)
     print(f"\n[Stage6-Blind-OOS] COMPLETE in {results['elapsed_sec']}s -> {BLIND_OOS_RESULT_PATH}", flush=True)
     return results
 

@@ -193,11 +193,21 @@ def run_supercore_multi_pillar_lot_sim(
         day_buy = 0.0
         day_sell = 0.0
 
-        def _sell_s(s_i: int, j: int, qty_adj: float, slip_side: float) -> bool:
+        def _sell_s(
+            s_i: int,
+            j: int,
+            qty_adj: float,
+            slip_side: float,
+            *,
+            exec_adj_px: float | None = None,
+        ) -> bool:
             nonlocal cash, day_sell, total_comm, total_stamp, total_slip
             if qty_adj <= 1e-12:
                 return False
-            gross = qty_adj * float(ao[j])
+            px = float(ao[j]) if exec_adj_px is None else float(exec_adj_px)
+            if not (math.isfinite(px) and px > 0.0):
+                return False
+            gross = qty_adj * px
             fill = gross * (1.0 - slip_side)
             comm = max(cfg.min_comm, fill * cfg.sell_comm_rate)
             stamp = fill * cfg.stamp_duty
@@ -277,12 +287,15 @@ def run_supercore_multi_pillar_lot_sim(
             total_slip += float(n_raw) * raw_p * etf_slip
             return True
 
-        # Delist force-closes
+        # Delist force-closes (use finite open_mark fallback, aligned with engine.py)
         for s_i, slv in enumerate(equity_sleeves):
             slip_s = (slv.slip_rt_bps / 10_000.0) * 0.5
             for j in np.flatnonzero(sh_ledgers[s_i] > 1e-12):
                 if is_delisted[j] and t >= last_valid_idx[j]:
-                    _sell_s(s_i, int(j), sh_ledgers[s_i][j], slip_s)
+                    mk_px = float(open_mark[j])
+                    if not _sell_s(s_i, int(j), sh_ledgers[s_i][j], slip_s, exec_adj_px=mk_px):
+                        sh_ledgers[s_i][j] = 0.0
+                        hd_ledgers[s_i][j] = 0
 
         pre_eq = sum(
             float(np.sum(sh_ledgers[s_i] * open_mark)) for s_i in range(n_slv)

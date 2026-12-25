@@ -211,3 +211,119 @@ def test_frozen_config_sha256_and_oos_touched_guard(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="oos_touched"):
         load_and_verify_frozen_is_config(p)
 
+
+def test_colab_release_only_deletes_own_runtime_and_handles_api_failure(tmp_path: Path) -> None:
+    from cn_limit_lab.stage6.colab_trainer import _release_stage6_colab_runtime
+
+    class _MockColabMgr:
+        def __init__(self, fail_get: bool = False) -> None:
+            self.fail_get = fail_get
+            self.deleted: list[str] = []
+            self.runtimes = [
+                {"name": "projects/p/locations/us/runtimes/own-rt-123"},
+                {"name": "projects/p/locations/us/runtimes/other-job-999"},
+            ]
+
+        def release(self) -> bool:
+            return True
+
+        def _colab_api(self, method: str, path: str) -> dict:
+            if method == "GET":
+                if self.fail_get:
+                    raise RuntimeError("transient network error")
+                return {"runtimes": list(self.runtimes)}
+            if method == "DELETE":
+                self.deleted.append(path)
+                self.runtimes = [r for r in self.runtimes if r["name"] not in path]
+                return {}
+            return {}
+
+    # 1. Must delete ONLY own runtime and leave unrelated runtime untouched
+    mgr = _MockColabMgr(fail_get=False)
+    proof = _release_stage6_colab_runtime(mgr, "projects/p/locations/us/runtimes/own-rt-123", tmp_path)
+    assert len(mgr.deleted) == 1
+    assert "own-rt-123" in mgr.deleted[0]
+    assert len(mgr.runtimes) == 1 and "other-job-999" in mgr.runtimes[0]["name"]
+    assert proof["own_runtime_active"] is False
+    assert (tmp_path / "colab_release_proof.json").is_file()
+
+    # 2. Must still write proof JSON and NOT raise/mask original exception when GET fails
+    mgr_err = _MockColabMgr(fail_get=True)
+    proof_err = _release_stage6_colab_runtime(
+        mgr_err, "projects/p/locations/us/runtimes/own-rt-123", tmp_path, had_active_exc=True
+    )
+    assert proof_err["active_runtimes"] is None
+    assert len(proof_err["cleanup_errors"]) >= 1
+    assert (tmp_path / "colab_release_proof.json").is_file()
+
+
+def test_multi_pillar_delist_with_nan_open_keeps_nav_finite() -> None:
+    from cn_limit_lab.micro_limit.micro_limit_engine import ETFPanelStore
+    from cn_limit_lab.stage6.multi_pillar import (
+        EquitySleeveInput,
+        MultiPillarSimConfig,
+        run_supercore_multi_pillar_lot_sim,
+    )
+
+    store = _make_synthetic_store(n_days=20, n_stocks=4)
+    # Mark stock 0 as delisted on day 6 with NaN open price on its delist day
+    store.last_valid_idx[0] = 6
+    store.adj_open[6:, 0] = np.nan
+    store.raw_open[6:, 0] = np.nan
+    store.adj_close[6:, 0] = np.nan
+    store.raw_close[6:, 0] = np.nan
+
+    n_days, n_st = store.raw_close.shape
+    etf_px = np.full((n_days, 1), 100.0, dtype=np.float64)
+    store.etfs = ETFPanelStore(
+        cal=store.cal,
+        codes=["SH511010"],
+        raw_open=etf_px.copy(),
+        raw_close=etf_px.copy(),
+        adj_open=etf_px.copy(),
+        adj_close=etf_px.copy(),
+        amount_yuan=np.full((n_days, 1), 1e8, dtype=np.float64),
+        adj_close_df=pd.DataFrame({"SH511010": etf_px[:, 0]}, index=store.cal),
+    )
+    scores = np.tile(np.array([10.0, 5.0, 4.0, 3.0], dtype=np.float32), (n_days, 1))
+    elig = np.ones((n_days, n_st), dtype=bool)
+    pspec = Stage6PortfolioSpec(mode="buffer", top_k=2, hold_buffer=4, rebal_freq=5, rebal_harvest_band=0.0)
+    sleeve = EquitySleeveInput(
+        name="test_s",
+        score_np=scores,
+        buy_elig_np=elig,
+        hold_elig_np=elig,
+        pspec=pspec,
+        exposure_s=pd.Series(1.0, index=store.cal),
+    )
+    cfg = MultiPillarSimConfig(
+        capital=500_000.0,
+        start_date=str(store.cal[1].date()),
+        end_date=str(store.cal[-1].date()),
+    )
+    res = run_supercore_multi_pillar_lot_sim(
+        store,
+        [sleeve],
+        {"test_s": 0.80},
+        np.ones((n_days, 1), dtype=np.float64),
+        cfg,
+    )
+    assert np.isfinite(res["nav"]).all()
+    assert float(res["nav"].iloc[-1]) > 400_000.0
+
+
+def test_is_only_ic_diag_clamps_label_exit_dates() -> None:
+    from cn_limit_lab.stage6.colab_trainer import _is_only_ic_diag
+
+    dates = pd.bdate_range("2022-01-03", "2023-02-15")
+    rows = []
+    for d in dates:
+        for i in range(40):
+            rows.append({"date": d, "pred": float(i), "y_10d_open": float(i) * 0.001})
+    df = pd.DataFrame(rows)
+    res = _is_only_ic_diag(df, "pred", "y_10d_open", is_end="2022-12-30")
+    total_is_days = int((dates <= pd.Timestamp("2022-12-30")).sum())
+    assert res["IS_n_days"] == total_is_days - 11
+    assert res["IS_ic"] > 0.99
+
+

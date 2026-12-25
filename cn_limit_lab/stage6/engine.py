@@ -373,7 +373,7 @@ def run_stage6_lot_sim(
 
     anchor_pos = int(pd.DatetimeIndex(cal).searchsorted(ANCHOR_DATE))
     harvest_freq = max(1, pspec.rebal_harvest_freq)
-    harvest_day_mask = ((np.arange(n_cal, dtype=np.int64) - anchor_pos) % harvest_freq) == 0
+    harvest_day_mask = ((np.arange(n_cal, dtype=np.int64) - anchor_pos - int(cfg.phase_offset)) % harvest_freq) == 0
 
     cash = float(cfg.capital)
     sc_shares = np.zeros(n_stocks, dtype=np.float64)
@@ -845,11 +845,12 @@ def run_stage6_lot_sim(
                 adj_c_j = float(ac[j])
                 if not (math.isfinite(raw_c_j) and raw_c_j > 0 and math.isfinite(adj_c_j) and adj_c_j > 0):
                     continue
-                raw_vwap_pm = (
-                    float(m5_vwap_1430_1455_np[t, j])
-                    if (m5_vwap_1430_1455_np is not None and math.isfinite(float(m5_vwap_1430_1455_np[t, j])) and float(m5_vwap_1430_1455_np[t, j]) > 0)
-                    else raw_c_j
-                )
+                # Strictly causal 14:30-14:55 VWAP; if unavailable, defer exit to next-day open (never peek 15:00 close)
+                if m5_vwap_1430_1455_np is None:
+                    continue
+                raw_vwap_pm = float(m5_vwap_1430_1455_np[t, j])
+                if not (math.isfinite(raw_vwap_pm) and raw_vwap_pm > 0.0):
+                    continue
                 exec_adj_pm = raw_vwap_pm * (adj_c_j / raw_c_j)
                 if _sell_stock_at_px(j, sc_shares[j], exec_adj_pm, sc_slip):
                     exited_any = True
