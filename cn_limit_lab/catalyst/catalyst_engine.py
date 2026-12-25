@@ -63,6 +63,7 @@ class CatalystStore:
     ind_id_to_name: dict[int, str]
     pit_audit: dict[str, Any]
     _last_valid_idx: np.ndarray | None = field(default=None, repr=False)
+    m5_c_0935: pd.DataFrame | None = field(default=None, repr=False)
 
     def get_last_valid_idx(self) -> np.ndarray:
         if self._last_valid_idx is None:
@@ -1389,6 +1390,65 @@ def compute_metrics(
     return out
 
 
+def load_m5_c_0935_panel(
+    cal: pd.DatetimeIndex,
+    codes: list[str],
+    *,
+    hithink_dir: Path | None = None,
+    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
+) -> pd.DataFrame | None:
+    """Load strictly causal `09:35` (`[09:30, 09:35)` bar-end) unadjusted intraday price panel `m5_c_0935`."""
+    if hithink_dir is not None:
+        local_p = Path(hithink_dir) / "m5_c_0935.parquet"
+        if local_p.is_file():
+            df = pd.read_parquet(local_p)
+            if {"date", "code", "m5_c_0935"}.issubset(df.columns):
+                df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+                df = df[df["date"] <= cal[-1]]
+                piv = df.pivot_table(index="date", columns="code", values="m5_c_0935", aggfunc="last")
+                return piv.reindex(index=cal, columns=codes).astype("float32")
+            df.index = pd.to_datetime(df.index).tz_localize(None)
+            df = df.loc[df.index <= cal[-1]]
+            return df.reindex(index=cal, columns=codes).astype("float32")
+
+    silver_5m_dir = Path(hub_root).expanduser() / "silver" / "micro_5m_daily"
+    if silver_5m_dir.is_dir():
+        end_yr = int(cal[-1].year)
+        parts: list[pd.DataFrame] = []
+        for fp in sorted(silver_5m_dir.glob("year=*.parquet")):
+            stem_yr = int(fp.stem.split("=")[1][:4])
+            if stem_yr < int(cal[0].year) or stem_yr > end_yr:
+                continue
+            part = pd.read_parquet(fp, columns=["date", "code", "m5_c_0935"])
+            part["date"] = pd.to_datetime(part["date"]).dt.tz_localize(None)
+            part = part[part["date"] <= cal[-1]]
+            if not part.empty:
+                parts.append(part)
+        if parts:
+            all_5m = pd.concat(parts, ignore_index=True)
+            n_cal, n_st = len(cal), len(codes)
+            out = np.full((n_cal, n_st), np.nan, dtype=np.float32)
+            cal_ns = cal.values.astype("datetime64[ns]").astype(np.int64)
+            codes_np = np.asarray(codes, dtype=str)
+            d_ns = all_5m["date"].values.astype("datetime64[ns]").astype(np.int64)
+            c_raw = all_5m["code"].astype(str).to_numpy(dtype=str)
+            d_idx = np.searchsorted(cal_ns, d_ns)
+            c_idx = np.searchsorted(codes_np, c_raw)
+            valid = (
+                (d_idx >= 0)
+                & (d_idx < n_cal)
+                & (cal_ns[np.clip(d_idx, 0, max(n_cal - 1, 0))] == d_ns)
+                & (c_idx >= 0)
+                & (c_idx < n_st)
+                & (codes_np[np.clip(c_idx, 0, max(n_st - 1, 0))] == c_raw)
+            )
+            if valid.any():
+                vals = pd.to_numeric(all_5m["m5_c_0935"], errors="coerce").to_numpy(dtype=np.float32, copy=False)
+                out[d_idx[valid], c_idx[valid]] = vals[valid]
+            return pd.DataFrame(out, index=cal, columns=codes, dtype="float32")
+    return None
+
+
 def run_catalyst_lot_backtest(
     store: CatalystStore,
     score_df: pd.DataFrame,
@@ -1400,13 +1460,15 @@ def run_catalyst_lot_backtest(
     defensive_etf_choice: pd.Series | None = None,
     morning_auction_allow_t: pd.DataFrame | None = None,
     morning_auction_boost_t: pd.DataFrame | None = None,
+    morning_exec_raw_px_t: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Single-account exact RMB integer-lot simulator (`T` close -> `T+1` open execution).
 
     Note on optional `morning_auction_allow_t` / `morning_auction_boost_t`:
       - MUST be None for all standard `NextOpen` (`T` close -> `T+1` open) backtests!
-      - ONLY provided on the dedicated `2025.12-2026.12` / `2024-2026` Hithink `09:25 -> 09:35` morning-auction
-        experiment (where signals are verified `<= 09:25:05` on day `t` and paired with `extra_open_buy_slip_bps`).
+      - When provided (signals depending on day `t` `09:25` call-auction outcome), buy execution MUST use
+        day `t` `09:35` intraday unadjusted price `m5_c_0935` (via `morning_exec_raw_px_t` or `store.m5_c_0935`);
+        never executes backwards in time at `09:25` `raw_open[t]`.
     """
     p_cfg = port_cfg or PortfolioConfig()
     cfg = sim_cfg or AccountSimConfig()
@@ -1452,6 +1514,19 @@ def run_catalyst_lot_backtest(
         if morning_auction_boost_t is not None
         else None
     )
+    use_morning_auction = (auc_allow_np is not None) or (auc_boost_np is not None)
+    m5_raw_np: np.ndarray | None = None
+    lim_pct_np: np.ndarray | None = None
+    if use_morning_auction:
+        m5_src = morning_exec_raw_px_t if morning_exec_raw_px_t is not None else store.m5_c_0935
+        if m5_src is None:
+            raise ValueError(
+                "Look-ahead violation: morning_auction_allow_t / morning_auction_boost_t depends on day-T 09:25 "
+                "call-auction results and requires 09:35 intraday price panel `m5_c_0935` (via `morning_exec_raw_px_t` "
+                "or `store.m5_c_0935`); buying at 09:25 `raw_open[t]` is strictly forbidden."
+            )
+        m5_raw_np = m5_src.reindex(index=cal, columns=codes).to_numpy(dtype=np.float64, copy=False)
+        lim_pct_np = build_board_lim_pct(cal, codes, store.is_st).to_numpy(dtype=np.float64, copy=False)
 
     amt_np = store.amount_yuan.to_numpy(dtype=np.float64, copy=False)
     adj_close_np = store.adj_close.to_numpy(dtype=np.float64, copy=False)
@@ -1526,13 +1601,42 @@ def run_catalyst_lot_backtest(
 
         valid_deal = np.isfinite(d_adj) & (d_adj > 0.0) & np.isfinite(d_raw) & (d_raw > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_deal
-        can_buy = tradable & (~lim_up_np[t])
+        if use_morning_auction and m5_raw_np is not None and lim_pct_np is not None:
+            m5_t = m5_raw_np[t]
+            has_0935_t = np.isfinite(m5_t) & (m5_t > 0.0) & valid_deal
+            safe_d_raw = np.where(valid_deal, d_raw, 1.0)
+            cur_af = np.where(valid_deal, d_adj / safe_d_raw, np.nan)
+            prev_af = np.where(
+                np.isfinite(last_raw_close) & (last_raw_close > 0.0) & np.isfinite(last_adj_close) & (last_adj_close > 0.0),
+                last_adj_close / np.where(last_raw_close > 0.0, last_raw_close, 1.0),
+                np.nan,
+            )
+            is_corp_t = np.isfinite(prev_af) & (prev_af > 0.0) & np.isfinite(cur_af) & (np.abs(cur_af / prev_af - 1.0) >= 0.005)
+            ref_prev_rc = np.where(is_corp_t & (cur_af > 0.0), last_adj_close / np.where(cur_af > 0.0, cur_af, 1.0), last_raw_close)
+            lim_up_0935 = (
+                has_0935_t
+                & np.isfinite(ref_prev_rc)
+                & (ref_prev_rc > 0.0)
+                & (m5_t >= ref_prev_rc * (1.0 + lim_pct_np[t] - 0.002))
+            )
+            buy_raw_px = np.where(has_0935_t, m5_t, np.nan)
+            buy_adj_px = np.where(has_0935_t, m5_t * cur_af, np.nan)
+            can_buy = tradable & has_0935_t & (~lim_up_0935)
+        else:
+            has_0935_t = np.ones(n_stocks, dtype=bool)
+            buy_raw_px = d_raw
+            buy_adj_px = d_adj
+            can_buy = tradable & (~lim_up_np[t])
         if auc_allow_np is not None:
             can_buy = can_buy & auc_allow_np[t]
         can_sell = tradable & (~lim_dn_np[t])
 
         exec_mark_px = np.where(valid_deal, d_adj, last_adj_close)
         exec_mark_px = np.where(np.isfinite(exec_mark_px) & (exec_mark_px > 0.0), exec_mark_px, 0.0)
+        if use_morning_auction:
+            buy_mark_px = np.where(has_0935_t & np.isfinite(buy_adj_px) & (buy_adj_px > 0.0), buy_adj_px, exec_mark_px)
+        else:
+            buy_mark_px = exec_mark_px
 
         day_buy_notl = 0.0
         day_sell_notl = 0.0
@@ -1651,8 +1755,10 @@ def run_catalyst_lot_backtest(
             bud = min(slot_budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(d_raw[j])
-            adj_p = float(d_adj[j])
+            raw_p = float(buy_raw_px[j])
+            adj_p = float(buy_adj_px[j])
+            if not (math.isfinite(raw_p) and raw_p > 0.0 and math.isfinite(adj_p) and adj_p > 0.0):
+                return False
             unit_raw_fill = raw_p * (1.0 + slip_buy)
             n_raw, notl, comm = calc_buy_lot_order(
                 code=codes[j],
@@ -1684,8 +1790,11 @@ def run_catalyst_lot_backtest(
         if t > 0 and pre_nav > 1e-6:
             sig_prev = score_np[t - 1].copy()
             if auc_boost_np is not None:
-                sig_prev = sig_prev + auc_boost_np[t]
+                # Stocks missing 09:35 intraday price cannot enjoy 09:25 auction boost or execute at 09:25 open
+                sig_prev = sig_prev + np.where(has_0935_t, auc_boost_np[t], 0.0)
             elig_prev = buy_elig_np[t - 1]
+            if use_morning_auction:
+                elig_prev = elig_prev & has_0935_t
             hold_elig_prev = hold_elig_np[t - 1]
             ind_prev_day = ind_np[t - 1]
             target_exp = float(exp_np[t - 1])
@@ -1841,7 +1950,7 @@ def run_catalyst_lot_backtest(
                             limit_up_skips += 1
                             continue
                         rem_slots = buy_slots - filled
-                        cur_eq_tmp = float(np.sum(adj_shares[adj_shares > 1e-12] * exec_mark_px[adj_shares > 1e-12]))
+                        cur_eq_tmp = float(np.sum(adj_shares[adj_shares > 1e-12] * buy_mark_px[adj_shares > 1e-12]))
                         rem_eq_add = max(0.0, target_eq_budget - cur_eq_tmp)
                         if rem_eq_add <= 1e-6:
                             break
@@ -1856,7 +1965,7 @@ def run_catalyst_lot_backtest(
                 # Step E: Top up held positions if exposure increased OR on ew_harvest rebalance
                 if (exposure_s is not None or (do_rotate and p_cfg.ew_harvest_band > 0.0)) and cash > 1e-6:
                     rem_held = [int(j) for j in np.where(adj_shares > 1e-12)[0]]
-                    cur_rem_eq = float(np.sum(adj_shares[rem_held] * exec_mark_px[rem_held])) if rem_held else 0.0
+                    cur_rem_eq = float(np.sum(adj_shares[rem_held] * buy_mark_px[rem_held])) if rem_held else 0.0
                     if (
                         (target_eq_budget - cur_rem_eq > pre_nav * cfg.exposure_deadband)
                         or (do_rotate and p_cfg.ew_harvest_band > 0.0)
@@ -1865,7 +1974,7 @@ def run_catalyst_lot_backtest(
                         for j in rem_held:
                             if not can_buy[j]:
                                 continue
-                            cur_vj = adj_shares[j] * exec_mark_px[j]
+                            cur_vj = adj_shares[j] * buy_mark_px[j]
                             thresh_add = tgt_per * p_cfg.ew_harvest_band if (do_rotate and p_cfg.ew_harvest_band > 0.0) else 1000.0
                             need_v = tgt_per - cur_vj
                             if need_v > max(1500.0, thresh_add):

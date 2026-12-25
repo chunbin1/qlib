@@ -234,10 +234,7 @@ def load_fast_market_store_from_hub(
         adj_close_df=eac,
     )
 
-    valid_bar = np.isfinite(adj_close) & (adj_close > 0.0) & np.isfinite(amount_yuan) & (amount_yuan > 0.0)
-    any_valid = valid_bar.any(axis=0)
-    rev_first = np.argmax(valid_bar[::-1, :], axis=0)
-    lvi = np.where(any_valid, n_cal - 1 - rev_first, -1).astype(np.int32)
+    lvi = np.full(n_stocks, -1, dtype=np.int32)
 
     is_star = np.array([c.startswith("SH68") for c in codes], dtype=bool)
     is_mc = np.array([c.startswith(("SH60", "SZ00", "SZ30")) for c in codes], dtype=bool)

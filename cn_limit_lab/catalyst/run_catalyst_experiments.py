@@ -219,13 +219,18 @@ def run_hithink_5y_ths_industry_track(store: CatalystStore, fw: dict[str, Any], 
     # Project onto 5,464 stocks; for 243 delisted stocks missing from 2026 THS snapshot, seamlessly fallback
     # to their causal PIT `yjbb` industry percentile so delisted stocks suffer ZERO exclusion survivorship!
     pit_rk_pct = cs_rank_pct(fw["stock_ind_score"], fw["hygiene"])
+    from evaluate_catalyst_final import resolve_ths_static_industry_valid_from
+
+    valid_from_ts = resolve_ths_static_industry_valid_from(hdir)
+    valid_gate_mask = cal >= valid_from_ts
     ths_proj = pd.DataFrame(np.nan, index=cal, columns=codes, dtype="float32")
     mapped_cnt = 0
     for c in codes:
         ti = code_to_ths_ind.get(c)
         if ti is not None and ti in ths_ind_rk_pct.columns:
-            ths_proj[c] = ths_ind_rk_pct[ti].astype("float32")
             mapped_cnt += 1
+            if bool(valid_gate_mask.any()):
+                ths_proj.loc[valid_gate_mask, c] = ths_ind_rk_pct.loc[valid_gate_mask, ti].astype("float32")
     unmapped_delisted_backfilled = int((~ pd.Index(codes).isin(code_to_ths_ind.keys())).sum())
     ths_proj = ths_proj.combine_first(pit_rk_pct)
 
@@ -285,9 +290,12 @@ def run_hithink_morning_auction_track(
     stat_path = hdir / "hithink_limit_stats_202512_202612.parquet"
     bench_path = hdir / "hithink_auction_bench_2024_2026.parquet"
 
+    from catalyst_engine import load_m5_c_0935_panel
+
     cal = store.cal
     codes = store.codes
     out: dict[str, Any] = {}
+    m5_exec_df = store.m5_c_0935 if store.m5_c_0935 is not None else load_m5_c_0935_panel(cal, codes, hithink_dir=hdir)
 
     # 1) Cross-verify our 7-year derived physical seal rate (`1 - fried_rate_1d`) vs Hithink official `seal_rate`
     if stat_path.is_file():
@@ -369,6 +377,7 @@ def run_hithink_morning_auction_track(
                 etf_ch,
                 morning_auction_allow_t=auc_allow_panel,
                 morning_auction_boost_t=auc_boost_panel,
+                morning_exec_raw_px_t=m5_exec_df,
             )
             out[f"window_202512_202612_{tag}"] = {
                 "blind_T1_open_entry": r_blind["metrics_full"],
@@ -408,6 +417,7 @@ def run_hithink_morning_auction_track(
             etf_ch,
             morning_auction_allow_t=allow_3y,
             morning_auction_boost_t=b_boost,
+            morning_exec_raw_px_t=m5_exec_df,
         )
         out["window_2024_2026_3y_auction_benchmark_1x_30bps"] = {
             "blind_T1_open_entry": r3_blind["metrics_full"],

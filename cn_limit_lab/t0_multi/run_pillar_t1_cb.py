@@ -99,7 +99,8 @@ class CbWidePanels:
     cb_ret_20d: pd.DataFrame
     cb_ew_nav: pd.Series
     cb_ew_above_ma40: pd.Series
-    last_valid_idx: np.ndarray
+    last_valid_idx: np.ndarray | None = None
+    limit_down_close: pd.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +119,8 @@ class CbSwingConfig:
     min_comm: float = 5.0
     cash_yield_annual: float = 0.015
     delist_haircut: float = 0.0
-    delist_tail_guard: int = 3
+    delist_tail_guard: int = 3  # deprecated; unused under strictly causal consec_halted settlement
+    max_consec_halted_days: int = 20
 
 
 def load_cb_wide_panels(cache_dir: Path, max_date: str | None = None) -> CbWidePanels:
@@ -170,12 +172,16 @@ def load_cb_wide_panels(cache_dir: Path, max_date: str | None = None) -> CbWideP
     cb_ew_ma40 = cb_ew_nav.rolling(40, min_periods=20).mean()
     cb_ew_above_ma40 = (cb_ew_nav >= cb_ew_ma40).fillna(True)
 
-    # Last valid trading session index per bond (used ONLY by exchange delisting execution mechanics, NEVER by signal!)
-    valid_bar = np.isfinite(close_px.to_numpy()) & (close_px.to_numpy() > 0) & np.isfinite(amount_yuan.to_numpy()) & (amount_yuan.to_numpy() > 0)
-    n_days = len(cal)
-    any_v = valid_bar.any(axis=0)
-    rev_first = np.argmax(valid_bar[::-1, :], axis=0)
-    lvi = np.where(any_v, n_days - 1 - rev_first, -1).astype(np.int32)
+    # Strictly causal close limit-down mask (-20% CB price limit with 0.2% tolerance)
+    prev_c = close_px.ffill().shift(1)
+    limit_down_close = (
+        prev_c.notna()
+        & (prev_c > 0.0)
+        & close_px.notna()
+        & (close_px > 0.0)
+        & (listed_days_cb.fillna(3.0) >= 2.0)
+        & (close_px <= prev_c * 0.802)
+    ).fillna(False).astype(bool)
 
     return CbWidePanels(
         cal=cal,
@@ -207,7 +213,8 @@ def load_cb_wide_panels(cache_dir: Path, max_date: str | None = None) -> CbWideP
         cb_ret_20d=cb_ret_20d,
         cb_ew_nav=cb_ew_nav,
         cb_ew_above_ma40=cb_ew_above_ma40,
-        last_valid_idx=lvi,
+        last_valid_idx=None,
+        limit_down_close=limit_down_close,
     )
 
 
@@ -243,15 +250,15 @@ def run_cb_buffer_lot_backtest(
     sc_np = score_df.reindex(index=cal, columns=codes).to_numpy(dtype=np.float64, copy=False)
     be_np = buy_elig_df.reindex(index=cal, columns=codes).fillna(False).to_numpy(dtype=bool, copy=False)
     he_np = hold_elig_df.reindex(index=cal, columns=codes).fillna(False).to_numpy(dtype=bool, copy=False)
+    red_np = p.pit_redeem_days30.reindex(index=cal, columns=codes).fillna(0.0).to_numpy(dtype=np.float64, copy=False)
     exp_np = (
         exposure_s.reindex(cal).fillna(1.0).clip(0.0, 1.0).to_numpy(dtype=np.float64)
         if exposure_s is not None
         else np.ones(n_cal, dtype=np.float64)
     )
 
-    lvi = p.last_valid_idx
-    tail_guard = min(cfg.delist_tail_guard, max(1, n_cal - 1))
-    is_delisted = (lvi >= 0) & (lvi < n_cal - tail_guard)
+    consec_halted = np.zeros(n_c, dtype=np.int32)
+    max_halt = max(1, int(cfg.max_consec_halted_days))
 
     slip = (cfg.slip_rt_bps / 10_000.0) * 0.5
     daily_cash_rate = (1.0 + cfg.cash_yield_annual) ** (1.0 / 252.0) - 1.0 if cfg.cash_yield_annual > 0 else 0.0
@@ -262,6 +269,8 @@ def run_cb_buffer_lot_backtest(
     for t_pre in range(start_i):
         ok = np.isfinite(c_np[t_pre]) & (c_np[t_pre] > 0.0)
         last_close[ok] = c_np[t_pre, ok]
+        active_pre = np.isfinite(amt_np[t_pre]) & (amt_np[t_pre] > 0.0) & ok
+        consec_halted = np.where(active_pre, 0, consec_halted + 1)
 
     nav_arr = np.zeros(n_sim, dtype=np.float64)
     turn_arr = np.zeros(n_sim, dtype=np.float64)
@@ -283,8 +292,7 @@ def run_cb_buffer_lot_backtest(
         amt = amt_np[t]
 
         valid_o = np.isfinite(op) & (op > 0.0) & np.isfinite(amt) & (amt > 0.0)
-        not_delist_last = (~is_delisted) | (t < lvi)
-        can_buy = valid_o & (~lu_np[t]) & not_delist_last
+        can_buy = valid_o & (~lu_np[t])
         can_sell = valid_o & (~ld_np[t])
 
         open_mark = np.where(valid_o, op, np.where(np.isfinite(last_close) & (last_close > 0), last_close, 0.0))
@@ -292,9 +300,9 @@ def run_cb_buffer_lot_backtest(
         day_buy = 0.0
         day_sell = 0.0
 
-        # Force-close any held bond reaching its final tradable session (`lvi[j]`)
+        # Strictly causal prolonged-halt / delisting settlement (>= max_consec_halted_days observed <= t-1)
         for j in np.where(bonds_held > 0)[0]:
-            if is_delisted[j] and t >= lvi[j]:
+            if consec_halted[j] >= max_halt and (not valid_o[j]):
                 px_m = open_mark[j]
                 gross = float(bonds_held[j]) * px_m
                 fill_n = gross * (1.0 - slip) * (1.0 - cfg.delist_haircut)
@@ -315,6 +323,7 @@ def run_cb_buffer_lot_backtest(
             sig_prev = sc_np[t - 1]
             be_prev = be_np[t - 1]
             he_prev = he_np[t - 1]
+            red_prev = red_np[t - 1]
             held_idxs = [int(j) for j in np.where(bonds_held > 0)[0]]
 
             if tgt_exp <= 1e-6:
@@ -333,9 +342,10 @@ def run_cb_buffer_lot_backtest(
                     bonds_held[j] = 0
                     sell_trades += 1
             else:
-                # Always exit held bonds that violated mandatory safety hold_elig (e.g. forced-redemption danger >= 14d or ST!)
+                # Always exit held bonds that violated mandatory safety hold_elig or triggered 15/30 forced redemption
+                # strictly on normal sellable trading sessions (never bypassing limit-down or suspension locks!)
                 for j in list(held_idxs):
-                    if not he_prev[j]:
+                    if (not he_prev[j]) or (red_prev[j] >= 15.0):
                         if can_sell[j]:
                             gross = float(bonds_held[j]) * float(op[j])
                             fill_n = gross * (1.0 - slip)
@@ -346,9 +356,11 @@ def run_cb_buffer_lot_backtest(
                             total_slip += gross * slip
                             bonds_held[j] = 0
                             sell_trades += 1
+                        elif valid_o[j] and ld_np[t, j]:
+                            lim_dn_locks += 1
 
                 held_idxs = [int(j) for j in np.where(bonds_held > 0)[0]]
-                elig_cands = np.where(be_prev & np.isfinite(sig_prev))[0]
+                elig_cands = np.where(be_prev & (red_prev < 15.0) & np.isfinite(sig_prev))[0]
                 has_sig = len(elig_cands) > 0
                 do_rebal = has_sig and ((rebal_step % cfg.rebal_freq == 0) or (len(held_idxs) == 0))
                 if has_sig:
@@ -468,6 +480,8 @@ def run_cb_buffer_lot_backtest(
 
         ok_c = np.isfinite(cp) & (cp > 0.0)
         last_close[ok_c] = cp[ok_c]
+        active_day = np.isfinite(amt) & (amt > 0.0) & ok_c
+        consec_halted = np.where(active_day, 0, consec_halted + 1)
         close_mark = np.where(np.isfinite(last_close) & (last_close > 0.0), last_close, 0.0)
         eq_c = float(np.sum(bonds_held.astype(np.float64) * close_mark))
         nav = cash + eq_c
@@ -517,16 +531,26 @@ def run_cb_t0_sameday_backtest(
     slip_rt_bps: float = 16.0,
     min_comm: float = 5.0,
     stop_loss_pct: float | None = None,
+    *,
+    start_date: str = IS_START,
+    end_date: str = END_DATE,
+    max_consec_halted_days: int = 20,
+    delist_haircut: float = 0.0,
 ) -> dict[str, Any]:
     """Native `T+0` Same-Day CB Strategy: `T-1` close breakout trigger -> Buy `T` Open (`09:30`), Exit `T` Close (`15:00`).
 
-    Zero overnight exposure! Uses exact 10-bond lots, `万1.1` commission (`min_comm`), `0` stamp duty,
-    strictly blocks buying if `limit_up_open[T]`, and optionally applies pessimistic intraday stop-loss
-    (`low[T] <= open[T]*(1 - stop_loss_pct)` -> exit at `min(stop_px, open[T])` with slippage).
+    Enforces strict A-share CB execution physics:
+      - Zero look-ahead (`last_valid_idx` forbidden);
+      - Blocks buying on `limit_up_open[T]`;
+      - Checks `15:00` close `-20%` limit-down lock (`limit_down_close[T]`): if a bond closes sealed at `-20%`
+        limit-down (and was not stopped out earlier above limit-down), exit is deferred to the next sellable
+        trading session (first open not locked at `-20%` limit-down, or close if unsealed intraday, or causal
+        `consec_halted >= max_consec_halted_days` settlement).
     """
     cal = p.cal
     codes = p.codes
-    mask = (cal >= pd.Timestamp(IS_START)) & (cal <= pd.Timestamp(END_DATE))
+    n_c = len(codes)
+    mask = (cal >= pd.Timestamp(start_date)) & (cal <= pd.Timestamp(end_date))
     dates = cal[mask]
     start_i = int(cal.get_loc(dates[0]))
     end_i = int(cal.get_loc(dates[-1]))
@@ -537,34 +561,85 @@ def run_cb_t0_sameday_backtest(
     c_np = p.close_px.to_numpy(dtype=np.float64, copy=False)
     amt_np = p.amount_yuan.to_numpy(dtype=np.float64, copy=False)
     lu_np = p.limit_up_open.to_numpy(dtype=bool, copy=False)
+    ld_open_np = p.limit_down_open.to_numpy(dtype=bool, copy=False)
+    if p.limit_down_close is not None:
+        ld_close_np = p.limit_down_close.reindex(index=cal, columns=codes).fillna(False).to_numpy(dtype=bool, copy=False)
+    else:
+        prev_c_df = p.close_px.ffill().shift(1)
+        ld_close_df = (
+            prev_c_df.notna()
+            & (prev_c_df > 0.0)
+            & p.close_px.notna()
+            & (p.close_px > 0.0)
+            & (p.listed_days_cb.fillna(3.0) >= 2.0)
+            & (p.close_px <= prev_c_df * 0.802)
+        ).fillna(False)
+        ld_close_np = ld_close_df.to_numpy(dtype=bool, copy=False)
+
     sc_np = score_df.reindex(index=cal, columns=codes).to_numpy(dtype=np.float64, copy=False)
     el_np = trig_elig_df.reindex(index=cal, columns=codes).fillna(False).to_numpy(dtype=bool, copy=False)
 
-    lvi = p.last_valid_idx
-    is_delisted = (lvi >= 0) & (lvi < len(cal) - 3)
     slip = (slip_rt_bps / 10_000.0) * 0.5
     daily_cash_rate = (1.0 + 0.015) ** (1.0 / 252.0) - 1.0
+    max_halt = max(1, int(max_consec_halted_days))
 
     cash = float(capital)
+    carry_bonds = np.zeros(n_c, dtype=np.int32)
+    last_close = np.full(n_c, np.nan, dtype=np.float64)
+    consec_halted = np.zeros(n_c, dtype=np.int32)
+    for t_pre in range(start_i):
+        ok_p = np.isfinite(c_np[t_pre]) & (c_np[t_pre] > 0.0)
+        last_close[ok_p] = c_np[t_pre, ok_p]
+        act_p = np.isfinite(amt_np[t_pre]) & (amt_np[t_pre] > 0.0) & ok_p
+        consec_halted = np.where(act_p, 0, consec_halted + 1)
+
     nav_arr = np.zeros(n_sim, dtype=np.float64)
     turn_arr = np.zeros(n_sim, dtype=np.float64)
     exp_arr = np.zeros(n_sim, dtype=np.float64)
     trades = 0
     active_days = 0
     total_comm = 0.0
+    lim_dn_close_locks = 0
+    delist_closes = 0
 
     for k, t in enumerate(range(start_i, end_i + 1)):
-        pre_nav = cash
+        valid_o = np.isfinite(o_np[t]) & (o_np[t] > 0.0) & np.isfinite(amt_np[t]) & (amt_np[t] > 0.0)
+        valid_c = np.isfinite(c_np[t]) & (c_np[t] > 0.0) & np.isfinite(amt_np[t]) & (amt_np[t] > 0.0)
+        open_mark = np.where(valid_o, o_np[t], np.where(np.isfinite(last_close) & (last_close > 0.0), last_close, 0.0))
+
         day_buy = 0.0
         day_sell = 0.0
 
-        if t > 0:
+        # 0. Settle or exit any overnight carried bonds locked by prior close limit-down / suspension
+        for j in np.where(carry_bonds > 0)[0]:
+            if consec_halted[j] >= max_halt and (not valid_o[j]):
+                fill_d = float(carry_bonds[j]) * open_mark[j] * (1.0 - slip) * (1.0 - delist_haircut)
+                comm_d = max(min_comm, fill_d * 0.00011) if fill_d > 0.0 else 0.0
+                cash += max(0.0, fill_d - comm_d)
+                day_sell += fill_d
+                total_comm += comm_d
+                carry_bonds[j] = 0
+                delist_closes += 1
+                trades += 1
+            elif valid_o[j] and (not ld_open_np[t, j]):
+                fill_co = float(carry_bonds[j]) * float(o_np[t, j]) * (1.0 - slip)
+                comm_co = max(min_comm, fill_co * 0.00011)
+                cash += fill_co - comm_co
+                day_sell += fill_co
+                total_comm += comm_co
+                carry_bonds[j] = 0
+                trades += 1
+
+        pre_carry_eq = float(np.sum(carry_bonds.astype(np.float64) * open_mark))
+        pre_nav = cash + pre_carry_eq
+
+        # 1. Intraday T+0 Open entry -> 15:00 Close exit (unless locked at -20% close limit-down)
+        bought_today = np.zeros(n_c, dtype=bool)
+        if t > 0 and cash > 1e-6:
             cands = np.where(el_np[t - 1] & np.isfinite(sc_np[t - 1]))[0]
             if len(cands) > 0:
                 order = cands[np.lexsort((cands, -sc_np[t - 1, cands]))]
-                valid_o = np.isfinite(o_np[t]) & (o_np[t] > 0) & np.isfinite(c_np[t]) & (c_np[t] > 0) & (amt_np[t] > 0)
-                not_last = (~is_delisted) | (t < lvi)
-                can_b = valid_o & (~lu_np[t]) & not_last
+                can_b = valid_o & (~lu_np[t]) & (carry_bonds == 0)
 
                 picks = [int(j) for j in order if can_b[j]][:top_k]
                 if picks:
@@ -582,42 +657,84 @@ def run_cb_t0_sameday_backtest(
                             cash -= notl_b + comm_b
                             day_buy += notl_b
                             total_comm += comm_b
+                            trades += 1
+                            bought_today[j] = True
 
-                            exit_px = float(c_np[t, j])
-                            if stop_loss_pct is not None:
+                            stopped_intraday = False
+                            if stop_loss_pct is not None and (not ld_open_np[t, j]):
                                 stop_px = float(o_np[t, j]) * (1.0 - stop_loss_pct)
-                                if float(l_np[t, j]) <= stop_px:
-                                    exit_px = stop_px
-                            fill_s = float(q_bonds) * exit_px * (1.0 - slip)
-                            comm_s = max(min_comm, fill_s * 0.00011)
-                            cash += fill_s - comm_s
-                            day_sell += fill_s
-                            total_comm += comm_s
-                            trades += 2
+                                prev_cj = float(last_close[j])
+                                lim_dn_px = prev_cj * 0.802 if (np.isfinite(prev_cj) and prev_cj > 0.0) else 0.0
+                                if stop_px > lim_dn_px and np.isfinite(l_np[t, j]) and float(l_np[t, j]) <= stop_px:
+                                    fill_s = float(q_bonds) * stop_px * (1.0 - slip)
+                                    comm_s = max(min_comm, fill_s * 0.00011)
+                                    cash += fill_s - comm_s
+                                    day_sell += fill_s
+                                    total_comm += comm_s
+                                    trades += 1
+                                    stopped_intraday = True
 
-        if day_buy == 0.0 and k > 0:
+                            if not stopped_intraday:
+                                if valid_c[j] and (not ld_close_np[t, j]):
+                                    exit_px = float(c_np[t, j])
+                                    fill_s = float(q_bonds) * exit_px * (1.0 - slip)
+                                    comm_s = max(min_comm, fill_s * 0.00011)
+                                    cash += fill_s - comm_s
+                                    day_sell += fill_s
+                                    total_comm += comm_s
+                                    trades += 1
+                                else:
+                                    # Locked at -20% close limit-down (or suspended into close): defer to next sellable day!
+                                    carry_bonds[j] += q_bonds
+                                    lim_dn_close_locks += 1
+
+        # 2. If any prior carried bond was open-limit-down locked at 09:30 but unsealed by 15:00 Close, exit at 15:00 Close
+        for j in np.where((carry_bonds > 0) & (~bought_today))[0]:
+            if valid_c[j] and (not ld_close_np[t, j]):
+                fill_cc = float(carry_bonds[j]) * float(c_np[t, j]) * (1.0 - slip)
+                comm_cc = max(min_comm, fill_cc * 0.00011)
+                cash += fill_cc - comm_cc
+                day_sell += fill_cc
+                total_comm += comm_cc
+                carry_bonds[j] = 0
+                trades += 1
+            elif valid_c[j] and ld_close_np[t, j]:
+                lim_dn_close_locks += 1
+
+        if day_buy == 0.0 and k > 0 and cash > 0.0:
             cash *= 1.0 + daily_cash_rate
 
-        nav_arr[k] = cash
+        ok_c = np.isfinite(c_np[t]) & (c_np[t] > 0.0)
+        last_close[ok_c] = c_np[t, ok_c]
+        act_d = np.isfinite(amt_np[t]) & (amt_np[t] > 0.0) & ok_c
+        consec_halted = np.where(act_d, 0, consec_halted + 1)
+        close_mark = np.where(np.isfinite(last_close) & (last_close > 0.0), last_close, 0.0)
+        carry_eq = float(np.sum(carry_bonds.astype(np.float64) * close_mark))
+
+        nav_t = cash + carry_eq
+        nav_arr[k] = nav_t
         turn_arr[k] = 0.5 * (day_buy + day_sell) / pre_nav if pre_nav > 1e-6 else 0.0
-        exp_arr[k] = day_buy / pre_nav if pre_nav > 1e-6 else 0.0
+        exp_arr[k] = (day_buy + carry_eq) / pre_nav if pre_nav > 1e-6 else 0.0
 
     nav_s = pd.Series(nav_arr / float(capital), index=dates, name="nav")
     turn_s = pd.Series(turn_arr, index=dates, name="turnover")
     exp_s = pd.Series(exp_arr, index=dates, name="exposure")
     return {
         "nav": nav_s,
+        "nav_rmb": pd.Series(nav_arr, index=dates, name="nav_rmb"),
         "turnover": turn_s,
         "exposure": exp_s,
         "stats": {
             "active_days": active_days,
             "roundtrip_legs": trades,
+            "lim_dn_close_locks": lim_dn_close_locks,
+            "delist_force_closes": delist_closes,
             "total_comm_rmb": round(total_comm, 2),
             "final_nav_rmb": round(float(nav_arr[-1]), 2),
         },
         "is_2020_2022": compute_perf_metrics(nav_s, turn_s, exp_s, IS_START, IS_END),
-        "oos_2023_2026": compute_perf_metrics(nav_s, turn_s, exp_s, OOS_START, END_DATE),
-        "full_2020_2026": compute_perf_metrics(nav_s, turn_s, exp_s, IS_START, END_DATE),
+        "oos_2023_2026": compute_perf_metrics(nav_s, turn_s, exp_s, OOS_START, end_date),
+        "full_2020_2026": compute_perf_metrics(nav_s, turn_s, exp_s, start_date, end_date),
         "yearly": compute_yearly_breakdown(nav_s, turn_s, exp_s),
     }
 
@@ -636,10 +753,11 @@ def build_cb_signals_and_masks(p: CbWidePanels) -> dict[str, tuple[pd.DataFrame,
         & p.stock_circ_mv.notna()
     )
 
-    # Mandatory hold-safety: force-exit if underlying becomes ST, maturity < 60d, or high-price bond hits 13/30 redeem count!
+    # Mandatory hold-safety: force-exit if underlying becomes ST, maturity < 60d, 15/30 redeem triggered, or high-price bond hits 13/30 redeem count!
     hold_safe = (
         (~p.stock_is_st)
         & (p.days_to_maturity >= 60)
+        & (p.pit_redeem_days30.fillna(0) < 15)
         & (~((p.pit_redeem_days30 >= 13) & (p.close_px >= 128.0) & (p.conv_prem_pct >= 8.0)))
     )
 
@@ -745,11 +863,10 @@ def verify_cb_truncation_invariance(
     cfg_t = CbSwingConfig(**{**cfg.__dict__, "end_date": cut_date})
     bt_tr = run_cb_buffer_lot_backtest(p_tr, sc_t, be_t, he_t, exp_t, cfg_t)
 
-    # Note: delist_tail_guard only triggers on bonds delisted strictly BEFORE `cut_date - 3 trading days`;
-    # compare up to `cut_date - 5 trading days` (`2024-06-21`) where delisting knowledge is 100% identical!
-    chk_idx = bt_tr["nav_rmb"].index[:-4]
+    # Full-window exact truncation invariance across ALL trading days <= cut_date (zero tail days sliced off!)
+    chk_idx = bt_tr["nav_rmb"].index
     diff = float((bt_full["nav_rmb"].loc[chk_idx] - bt_tr["nav_rmb"].loc[chk_idx]).abs().max())
-    assert diff < 1e-6, f"CB truncation invariance failed: max_diff={diff}"
+    assert diff == 0.0, f"CB truncation invariance failed: max_diff={diff}"
     return {"cut_date": cut_date, "checked_through": str(chk_idx[-1].date()), "max_abs_nav_rmb_diff": diff, "passed": True}
 
 

@@ -60,6 +60,8 @@ class MultiPillarSimConfig:
     stamp_duty: float = 0.0005
     cash_yield_annual: float = 0.02
     rebal_deadband: float = 0.06
+    delist_haircut: float = 0.0
+    max_consec_halted_days: int = 45
     phase_offset: int = 0
 
 
@@ -125,13 +127,11 @@ def run_supercore_multi_pillar_lot_sim(
     amt_np = store.amount_yuan
     adj_close_np = store.adj_close
     adj_open_np = store.adj_open
-    raw_close_np = store.raw_close
     raw_open_np = store.raw_open
     lim_up_np = store.limit_up_open
     lim_dn_np = store.limit_down_open
-    last_valid_idx = store.last_valid_idx
-    tail_guard = min(5, max(1, n_cal - 1))
-    is_delisted = (last_valid_idx >= 0) & (last_valid_idx < n_cal - tail_guard)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
+    max_halt = max(1, int(cfg.max_consec_halted_days))
 
     etf_slip = (cfg.etf_slip_rt_bps / 10_000.0) * 0.5
     daily_cash_rate = (1.0 + cfg.cash_yield_annual) ** (1.0 / 252.0) - 1.0 if cfg.cash_yield_annual > 0.0 else 0.0
@@ -149,6 +149,9 @@ def run_supercore_multi_pillar_lot_sim(
         c_p = adj_close_np[t_pre]
         ok_c = np.isfinite(c_p) & (c_p > 0.0)
         last_adj_close[ok_c] = c_p[ok_c]
+        amt_pre = amt_np[t_pre]
+        active_pre = np.isfinite(amt_pre) & (amt_pre > 0.0) & ok_c
+        consec_halted = np.where(active_pre, 0, consec_halted + 1)
 
     last_etf_adj = np.full(n_etfs, np.nan, dtype=np.float64)
     for t_pre in range(start_i):
@@ -163,6 +166,7 @@ def run_supercore_multi_pillar_lot_sim(
     total_comm = 0.0
     total_stamp = 0.0
     total_slip = 0.0
+    delist_closes = 0
 
     def _ind_of(t_sig: int, j: int) -> int:
         if ind_map is None:
@@ -177,8 +181,7 @@ def run_supercore_multi_pillar_lot_sim(
         amt_t = amt_np[t]
         valid_open = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_open
-        not_delist_last = (~is_delisted) | (t < last_valid_idx)
-        can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+        can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
         open_mark = np.where(valid_open, ao.astype(np.float64), last_adj_close)
         open_mark = np.where(np.isfinite(open_mark) & (open_mark > 0.0), open_mark, 0.0)
@@ -287,15 +290,23 @@ def run_supercore_multi_pillar_lot_sim(
             total_slip += float(n_raw) * raw_p * etf_slip
             return True
 
-        # Delist force-closes (use finite open_mark fallback, aligned with engine.py)
+        # Strictly causal delisting / prolonged-halt settlement (>= max_consec_halted_days observed <= t-1)
         for s_i, slv in enumerate(equity_sleeves):
             slip_s = (slv.slip_rt_bps / 10_000.0) * 0.5
             for j in np.flatnonzero(sh_ledgers[s_i] > 1e-12):
-                if is_delisted[j] and t >= last_valid_idx[j]:
-                    mk_px = float(open_mark[j])
-                    if not _sell_s(s_i, int(j), sh_ledgers[s_i][j], slip_s, exec_adj_px=mk_px):
-                        sh_ledgers[s_i][j] = 0.0
-                        hd_ledgers[s_i][j] = 0
+                if consec_halted[j] >= max_halt and (not tradable[j]):
+                    gross = sh_ledgers[s_i][j] * float(open_mark[j])
+                    fill_g = gross * (1.0 - slip_s) * (1.0 - cfg.delist_haircut)
+                    comm = max(cfg.min_comm, fill_g * cfg.sell_comm_rate) if fill_g > 0 else 0.0
+                    stamp = fill_g * cfg.stamp_duty if fill_g > 0 else 0.0
+                    cash += max(0.0, fill_g - comm - stamp)
+                    day_sell += fill_g
+                    total_comm += comm
+                    total_stamp += stamp
+                    total_slip += gross * slip_s
+                    sh_ledgers[s_i][j] = 0.0
+                    hd_ledgers[s_i][j] = 0
+                    delist_closes += 1
 
         pre_eq = sum(
             float(np.sum(sh_ledgers[s_i] * open_mark)) for s_i in range(n_slv)
@@ -528,6 +539,8 @@ def run_supercore_multi_pillar_lot_sim(
             hd_ledgers[s_i][sh_ledgers[s_i] <= 1e-12] = 0
         etf_hold_days[etf_shares > 1e-12] += 1
         etf_hold_days[etf_shares <= 1e-12] = 0
+        active_day = np.isfinite(amt_t) & (amt_t > 0.0) & vc
+        consec_halted = np.where(active_day, 0, consec_halted + 1)
 
     nav_s = pd.Series(nav_arr, index=dates, name="nav")
     turn_s = pd.Series(turn_arr, index=dates, name="turnover")
@@ -543,6 +556,7 @@ def run_supercore_multi_pillar_lot_sim(
             "total_comm_rmb": round(total_comm, 2),
             "total_stamp_rmb": round(total_stamp, 2),
             "total_slip_rmb": round(total_slip, 2),
+            "delist_closes": delist_closes,
             "final_nav_rmb": round(float(nav_arr[-1]), 2),
         },
     }
@@ -575,6 +589,8 @@ def run_supercore_5phase(
             stamp_duty=base_cfg.stamp_duty,
             cash_yield_annual=base_cfg.cash_yield_annual,
             rebal_deadband=base_cfg.rebal_deadband,
+            delist_haircut=base_cfg.delist_haircut,
+            max_consec_halted_days=base_cfg.max_consec_halted_days,
             phase_offset=p,
         )
         r_p = run_supercore_multi_pillar_lot_sim(

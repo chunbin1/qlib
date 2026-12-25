@@ -39,6 +39,72 @@ FORCE_INCLUDE_FOOD = {
 }
 
 
+EXCLUDED_NAME_TOKENS = ["(旧)", "(新)", "(二千)", "(一百)", "股权", "B2", "B3", "B4", "-R"]
+
+
+def is_clean_hk_main_board_equity(code: str, name: str = "") -> bool:
+    """Return True if `code` is a clean HKEX Main Board ordinary equity code (excluding GEM/rights/HDRs)."""
+    c = str(code or "").strip().zfill(5)
+    if not c.isdigit():
+        return False
+    c_int = int(c)
+    if c_int <= 0 or c_int >= 10000 or (8000 <= c_int < 9000) or (2900 <= c_int < 3000):
+        return False
+    if name and any(tok in str(name) for tok in EXCLUDED_NAME_TOKENS):
+        return False
+    return True
+
+
+def parse_ds_list_csv(raw_csv: str) -> tuple[list[str], dict[str, str]]:
+    """Parse an official HKEX `ds_listYYYYMMDD.csv` text into Main Board HKD EQTY codes and short names."""
+    codes: set[str] = set()
+    names: dict[str, str] = {}
+    for row in csv.reader(io.StringIO(raw_csv)):
+        if len(row) >= 5 and row[1].strip().isdigit():
+            if row[3].strip() == "HKD" and row[4].strip() == "EQTY":
+                c5 = row[1].strip().zfill(5)
+                nm = row[2].strip() if len(row) > 2 else ""
+                if is_clean_hk_main_board_equity(c5, nm):
+                    codes.add(c5)
+                    if nm:
+                        names[c5] = nm
+    return sorted(codes), names
+
+
+def scan_downloaded_ds_lists(
+    data_dir: str = DATA_DIR,
+    as_of: str | None = None,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Scan local `ds_listYYYYMMDD.csv` snapshots in `data_dir` (and `data_dir/ds_lists`) up to `as_of`."""
+    as_of_compact = as_of.replace("-", "") if as_of else "99991231"
+    date_to_codes: dict[str, list[str]] = {}
+    code_to_name: dict[str, str] = {}
+    search_dirs = [data_dir, os.path.join(data_dir, "ds_lists")]
+    seen_files: list[tuple[str, str]] = []
+    for sdir in search_dirs:
+        if not sdir or not os.path.isdir(sdir):
+            continue
+        for fn in sorted(os.listdir(sdir)):
+            m = re.match(r"^ds_list(\d{8})\.csv$", fn)
+            if not m:
+                continue
+            d = m.group(1)
+            if "20180101" <= d <= as_of_compact:
+                seen_files.append((d, os.path.join(sdir, fn)))
+
+    for d, fp in sorted(seen_files, key=lambda x: x[0]):
+        try:
+            with open(fp, encoding="utf-8-sig", errors="ignore") as f:
+                raw = f.read()
+            codes, names = parse_ds_list_csv(raw)
+            if codes:
+                date_to_codes[d] = codes
+                code_to_name.update(names)
+        except Exception:
+            continue
+    return date_to_codes, code_to_name
+
+
 def fetch_url(url, timeout=15):
     if "hkex.com.hk" in url:
         out = subprocess.check_output(
@@ -82,12 +148,7 @@ def fetch_em_ipos(as_of: str):
         name = str(r.get("SECURITY_NAME_ABBR", "")).strip()
         ind = r.get("BELONG_INDUSTRY")
         ldt = str(r.get("LISTING_DATE", ""))[:10]
-        if not code.isdigit():
-            continue
-        c_int = int(code)
-        if c_int >= 10000 or (8000 <= c_int < 9000) or (2900 <= c_int < 3000):
-            continue
-        if any(x in name for x in ["(旧)", "(新)", "(二千)", "(一百)", "股权", "B2", "B3", "B4", "-R"]):
+        if not is_clean_hk_main_board_equity(code, name):
             continue
         if not ind or code in seen:
             continue
@@ -99,10 +160,165 @@ def fetch_em_ipos(as_of: str):
             "listing_date": ldt,
             "is_consumer": int(any(k in str(ind) for k in CONSUMER_KEYWORDS) or code in FORCE_INCLUDE_FOOD),
             "is_food18": int(code in FORCE_INCLUDE_FOOD),
+            "is_delisted_recovered": 0,
         })
     df = pd.DataFrame(cleaned).sort_values("listing_date").reset_index(drop=True)
     print(f"    Found {len(df)} clean HKEX Main Board IPOs (Consumer={df['is_consumer'].sum()}, Food18={df['is_food18'].sum()})")
     return df
+
+
+def fetch_em_active_main_board_codes() -> set[str]:
+    """Fetch all currently active HKEX Main Board security codes on Eastmoney (including pre-2018 listings)."""
+    active: set[str] = set()
+    page = 1
+    page_size = 500
+    while True:
+        url = (
+            "https://datacenter.eastmoney.com/securities/api/data/v1/get?"
+            "reportName=RPT_HKF10_INFO_ORGPROFILE"
+            "&columns=SECURITY_CODE,BELONG_MARKET"
+            "&filter=(BELONG_MARKET%3D%22%E9%A6%99%E6%B8%AF%E4%B8%BB%E6%9D%BF%22)"
+            f"&pageNumber={page}&pageSize={page_size}"
+        )
+        j = json.loads(fetch_url(url, timeout=20))
+        res = j.get("result") or {}
+        data = res.get("data") or []
+        if not data:
+            break
+        for r in data:
+            c = str(r.get("SECURITY_CODE", "")).strip().zfill(5)
+            if c.isdigit():
+                active.add(c)
+        if page >= res.get("pages", 1):
+            break
+        page += 1
+    return active
+
+
+def fetch_em_archive_profiles(codes: list[str]) -> dict[str, dict]:
+    """Look up delisted/privatized codes on Eastmoney WITHOUT active `BELONG_MARKET` filtering."""
+    profiles: dict[str, dict] = {}
+    clean_codes = sorted({str(c).strip().zfill(5) for c in codes if str(c).strip().isdigit()})
+    for i in range(0, len(clean_codes), 40):
+        batch = clean_codes[i : i + 40]
+        in_clause = ",".join(f"%22{c}%22" for c in batch)
+        url = (
+            "https://datacenter.eastmoney.com/securities/api/data/v1/get?"
+            "reportName=RPT_HKF10_INFO_ORGPROFILE"
+            "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,BELONG_INDUSTRY,LISTING_DATE,BELONG_MARKET"
+            f"&filter=(SECURITY_CODE%20in%20({in_clause}))&pageNumber=1&pageSize=200"
+        )
+        try:
+            j = json.loads(fetch_url(url, timeout=15))
+            for r in ((j.get("result") or {}).get("data") or []):
+                c5 = str(r.get("SECURITY_CODE", "")).strip().zfill(5)
+                profiles[c5] = {
+                    "name": str(r.get("SECURITY_NAME_ABBR") or "").strip(),
+                    "industry": str(r.get("BELONG_INDUSTRY") or "").strip(),
+                    "listing_date": str(r.get("LISTING_DATE") or "")[:10],
+                }
+        except Exception:
+            continue
+    return profiles
+
+
+def reconcile_universe_with_historical_ds_lists(
+    ipo_df: pd.DataFrame,
+    hkex_map: dict[str, list[str]] | None = None,
+    *,
+    ds_dir: str | None = DATA_DIR,
+    as_of: str | None = None,
+    code_names: dict[str, str] | None = None,
+    active_em_codes: set[str] | None = None,
+    archive_profiles: dict[str, dict] | None = None,
+) -> tuple[pd.DataFrame, dict[str, list[str]]]:
+    """
+    Reconcile Eastmoney's current IPO list against historical HKEX `ds_listYYYYMMDD.csv` short-selling lists.
+    Identifies historical shortable Main Board equities that disappeared from Eastmoney's active list
+    (delisted / privatized buyout targets) and retains them in the candidate universe instead of silently dropping them.
+    """
+    as_of_compact = as_of.replace("-", "") if as_of else "99991231"
+    merged_map: dict[str, list[str]] = {}
+    if hkex_map:
+        for d, codes in hkex_map.items():
+            if "20180101" <= str(d) <= as_of_compact:
+                merged_map[str(d)] = sorted(
+                    {str(c).strip().zfill(5) for c in codes if is_clean_hk_main_board_equity(str(c))}
+                )
+
+    merged_names: dict[str, str] = dict(code_names or {})
+    if ds_dir:
+        local_map, local_names = scan_downloaded_ds_lists(ds_dir, as_of=as_of)
+        for d, codes in local_map.items():
+            existing = set(merged_map.get(d, []))
+            merged_map[d] = sorted(existing | set(codes))
+        merged_names.update(local_names)
+
+    first_short: dict[str, str] = {}
+    last_short: dict[str, str] = {}
+    for d in sorted(merged_map.keys()):
+        d_iso = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+        for c in merged_map[d]:
+            if c not in first_short:
+                first_short[c] = d_iso
+            last_short[c] = d_iso
+
+    base_cols = ["code", "name", "industry", "listing_date", "is_consumer", "is_food18", "is_delisted_recovered"]
+    if ipo_df is None or len(ipo_df) == 0:
+        df = pd.DataFrame(columns=base_cols)
+    else:
+        df = ipo_df.copy()
+        df["code"] = df["code"].astype(str).str.strip().str.zfill(5)
+        if "is_delisted_recovered" not in df.columns:
+            df["is_delisted_recovered"] = 0
+
+    known_codes = set(df["code"].tolist())
+    active_set = {str(c).strip().zfill(5) for c in active_em_codes} if active_em_codes is not None else None
+    arch_map = archive_profiles or {}
+
+    recovered_rows: list[dict] = []
+    for c5 in sorted(first_short.keys()):
+        if c5 in known_codes:
+            continue
+        # If Eastmoney's full active Main Board set is known and contains c5, c5 is an active pre-2018 listing (not delisted)
+        if active_set is not None and c5 in active_set:
+            continue
+
+        prof = arch_map.get(c5, {})
+        nm = str(prof.get("name") or merged_names.get(c5) or f"HK{c5}").strip()
+        if not is_clean_hk_main_board_equity(c5, nm):
+            continue
+
+        ldt = str(prof.get("listing_date") or "")[:10]
+        if len(ldt) == 10 and ldt[4:5] == "-" and ldt[7:8] == "-":
+            if ldt < "2018-01-01" or (as_of and ldt > as_of):
+                continue
+        else:
+            # Conservative causal fallback when Eastmoney purged the delisted security profile completely
+            ldt = first_short[c5]
+
+        ind = str(prof.get("industry") or "").strip() or "未知(退市/私有化)"
+        recovered_rows.append(
+            {
+                "code": c5,
+                "name": nm,
+                "industry": ind,
+                "listing_date": ldt,
+                "is_consumer": int(any(k in ind for k in CONSUMER_KEYWORDS) or c5 in FORCE_INCLUDE_FOOD),
+                "is_food18": int(c5 in FORCE_INCLUDE_FOOD),
+                "is_delisted_recovered": 1,
+            }
+        )
+
+    if recovered_rows:
+        df = pd.concat([df, pd.DataFrame(recovered_rows)], ignore_index=True)
+
+    ever_short = set(first_short.keys())
+    df["ever_shortable"] = df["code"].isin(ever_short).astype(int)
+    df["first_short_date"] = df["code"].map(first_short)
+    df["last_short_date"] = df["code"].map(last_short)
+    df = df.sort_values(["listing_date", "code"]).reset_index(drop=True)
+    return df, merged_map
 
 
 def fetch_hkex_short_lists(as_of: str):
@@ -115,6 +331,12 @@ def fetch_hkex_short_lists(as_of: str):
         with open(cache_path) as f:
             date_to_codes = json.load(f)
         print(f"    Loaded {len(date_to_codes)} cached snapshots (latest={max(date_to_codes.keys()) if date_to_codes else None})")
+
+    ds_cache_dir = os.path.join(DATA_DIR, "ds_lists")
+    os.makedirs(ds_cache_dir, exist_ok=True)
+    local_map, code_names = scan_downloaded_ds_lists(DATA_DIR, as_of=as_of)
+    for d_loc, c_loc in local_map.items():
+        date_to_codes.setdefault(d_loc, c_loc)
 
     page_url = "https://www.hkex.com.hk/Services/Trading/Securities/Securities-Lists/Designated-Securities-Eligible-for-Short-Selling?sc_lang=en"
     html = fetch_url(page_url, timeout=25)
@@ -131,22 +353,24 @@ def fetch_hkex_short_lists(as_of: str):
             try:
                 time.sleep(0.12)
                 raw = fetch_url(u, timeout=15)
-                codes = set()
-                for row in csv.reader(io.StringIO(raw)):
-                    if len(row) >= 5 and row[1].strip().isdigit():
-                        if row[3].strip() == "HKD" and row[4].strip() == "EQTY":
-                            codes.add(row[1].strip().zfill(5))
+                codes, names = parse_ds_list_csv(raw)
                 if len(codes) > 100:
-                    return d, codes
+                    try:
+                        with open(os.path.join(ds_cache_dir, f"ds_list{d}.csv"), "w", encoding="utf-8") as f_csv:
+                            f_csv.write(raw)
+                    except Exception:
+                        pass
+                    return d, codes, names
             except Exception:
                 time.sleep(0.8 * (attempt + 1))
-        return d, None
+        return d, None, {}
 
     if missing:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            for d, codes in ex.map(_one, missing):
+            for d, codes, names in ex.map(_one, missing):
                 if codes is not None:
                     date_to_codes[d] = sorted(codes)
+                    code_names.update(names)
                 else:
                     failed_dates.append(d)
 
@@ -261,23 +485,28 @@ def main():
     ipo_df = fetch_em_ipos(as_of)
     hkex_map = fetch_hkex_short_lists(as_of)
 
-    # IMPORTANT (No look-ahead): Research universe includes ALL Main Board IPOs (2018-as_of)
-    # strictly based on IPO-time information! Never filter universe by future ever_shortable!
-    # We still annotate diagnostic columns for offline reporting only.
-    ever_short = set()
-    first_short = {}
-    for d in sorted(hkex_map.keys()):
-        for c in hkex_map[d]:
-            ever_short.add(c)
-            if c not in first_short:
-                first_short[c] = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+    active_em_codes = fetch_em_active_main_board_codes()
+    ever_short_raw = {c for codes in hkex_map.values() for c in codes}
+    disappeared_candidates = sorted(ever_short_raw - set(ipo_df["code"]) - active_em_codes)
+    archive_profiles = fetch_em_archive_profiles(disappeared_candidates) if disappeared_candidates else {}
 
-    ipo_df["ever_shortable"] = ipo_df["code"].isin(ever_short).astype(int)
-    ipo_df["first_short_date"] = ipo_df["code"].map(first_short)
+    # Reconcile against historical HKEX ds_list snapshots so delisted / privatized stocks that vanished
+    # from Eastmoney's current active list are explicitly retained in `universe_ipos.csv` (zero silent drops!).
+    ipo_df, hkex_map = reconcile_universe_with_historical_ds_lists(
+        ipo_df,
+        hkex_map,
+        ds_dir=DATA_DIR,
+        as_of=as_of,
+        active_em_codes=active_em_codes,
+        archive_profiles=archive_profiles,
+    )
+    n_rec = int(ipo_df["is_delisted_recovered"].sum()) if "is_delisted_recovered" in ipo_df.columns else 0
 
-    print(f"\n==> Final Research Universe (ALL Main Board IPOs, zero future-shortable filter): "
-          f"{len(ipo_df)} stocks (ever_shortable={ipo_df['ever_shortable'].sum()}, "
-          f"consumer={ipo_df['is_consumer'].sum()}, food18={ipo_df['is_food18'].sum()})")
+    print(
+        f"\n==> Final Research Universe (ALL Main Board IPOs + recovered delisted shortables): "
+        f"{len(ipo_df)} stocks (recovered_delisted={n_rec}, ever_shortable={ipo_df['ever_shortable'].sum()}, "
+        f"consumer={ipo_df['is_consumer'].sum()}, food18={ipo_df['is_food18'].sum()})"
+    )
 
     ipo_df.to_csv(os.path.join(DATA_DIR, "universe_ipos.csv"), index=False)
     with open(os.path.join(DATA_DIR, "hkex_short_lists.json"), "w") as f:

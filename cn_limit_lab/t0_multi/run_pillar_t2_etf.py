@@ -786,8 +786,7 @@ def main() -> None:
             st_amt = panels_v2.amount_yuan.to_numpy(dtype=np.float64, copy=False)
             st_lu = panels_v2.limit_up_open.to_numpy(dtype=bool, copy=False)
             st_ld = panels_v2.limit_down_open.to_numpy(dtype=bool, copy=False)
-            lvi = panels_v2.get_last_valid_idx()
-            is_del = (lvi >= 0) & (lvi < len(cal_v) - 5)
+            consec_halted = np.zeros(n_st, dtype=np.int32)
 
             has_etf = etf_w_df is not None
             e_codes = list(etf_w_df.columns) if has_etf else []
@@ -816,6 +815,8 @@ def main() -> None:
                 last_st_ac[ok1] = st_ac[tp, ok1]
                 ok2 = np.isfinite(st_rc[tp]) & (st_rc[tp] > 0)
                 last_st_rc[ok2] = st_rc[tp, ok2]
+                act_p = np.isfinite(st_amt[tp]) & (st_amt[tp] > 0) & ok1
+                consec_halted = np.where(act_p, 0, consec_halted + 1)
                 if has_etf:
                     ok3 = np.isfinite(e_ac[tp]) & (e_ac[tp] > 0)
                     last_e_ac[ok3] = e_ac[tp, ok3]
@@ -832,7 +833,7 @@ def main() -> None:
             for k_i, t in enumerate(range(si, ei + 1)):
                 vo_st = np.isfinite(st_ao[t]) & (st_ao[t] > 0) & np.isfinite(st_ro[t]) & (st_ro[t] > 0)
                 tr_st = vo_st & np.isfinite(st_amt[t]) & (st_amt[t] > 0)
-                cb_st = tr_st & (~st_lu[t]) & ((~is_del) | (t < lvi))
+                cb_st = tr_st & (~st_lu[t])
                 cs_st = tr_st & (~st_ld[t])
                 om_st = np.where(vo_st, st_ao[t], np.where(np.isfinite(last_st_ac) & (last_st_ac > 0), last_st_ac, 0.0))
 
@@ -850,7 +851,7 @@ def main() -> None:
                 e_bt = np.zeros(n_e, dtype=bool)
 
                 for j in np.where(st_sh > 1e-12)[0]:
-                    if is_del[j] and t >= lvi[j]:
+                    if consec_halted[j] >= 45 and (not tr_st[j]):
                         fg = st_sh[j] * om_st[j] * (1.0 - sc_slip)
                         cm = max(5.0, fg * 0.00011) if fg > 0 else 0.0
                         sp = fg * 0.0005 if fg > 0 else 0.0
@@ -1037,6 +1038,8 @@ def main() -> None:
                     eq_e = float(np.sum(e_sh * cm_e))
                     e_hd = np.where(e_sh > 1e-12, np.where(e_bt, 1, e_hd + 1), 0)
                 st_hd = np.where(st_sh > 1e-12, np.where(st_bt, 1, st_hd + 1), 0)
+                act_st = np.isfinite(st_amt[t]) & (st_amt[t] > 0) & ok1
+                consec_halted = np.where(act_st, 0, consec_halted + 1)
                 nv = cash_v + eq_st + eq_e
                 nav_out[k_i] = nv
                 turn_out[k_i] = 0.5 * (day_b + day_s) / pre_nav if pre_nav > 1e-6 else 0.0

@@ -410,7 +410,9 @@ def run_phase1_is_baseline_audit() -> dict[str, Any]:
         run_5phase_eval(
             store, micro["m2_score"], micro["m2_elig"], micro["hold_safe"], pspec_m_ind1, cfg_25_1x,
             exposure_s=micro["exp_c4"], etf_target_weights_np=micro["etf_s2"],
-            circuit_breaker_1430_np=micro["fuse_1430"], m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455,
+            circuit_breaker_1430_np=micro["fuse_1430"],
+            m5_c_1430_np=bundle.m5_c_1430,
+            m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455,
         )
     )
 

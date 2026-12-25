@@ -308,13 +308,7 @@ def load_fast_market_store(
             adj_close_df=eac,
         )
 
-    adj_c_np = np.ascontiguousarray(adj_close_df.to_numpy(dtype=np.float32))
-    amt_np = np.ascontiguousarray(amount_yuan_df.to_numpy(dtype=np.float32))
-    valid_bar = np.isfinite(adj_c_np) & (adj_c_np > 0.0) & np.isfinite(amt_np) & (amt_np > 0.0)
-    n_days = valid_bar.shape[0]
-    any_valid = valid_bar.any(axis=0)
-    rev_first = np.argmax(valid_bar[::-1, :], axis=0)
-    lvi = np.where(any_valid, n_days - 1 - rev_first, -1).astype(np.int32)
+    lvi = np.full(len(codes), -1, dtype=np.int32)
 
     is_star = np.array([c.startswith("SH68") for c in codes], dtype=bool)
     is_mc = np.array([c.startswith(("SH60", "SZ00", "SZ30")) for c in codes], dtype=bool)
@@ -714,7 +708,8 @@ class AccountSimConfig:
     cash_yield_annual: float = 0.02
     exposure_deadband: float = 0.05
     delist_haircut: float = 0.0
-    delist_tail_guard: int = 5
+    delist_tail_guard: int = 5  # deprecated; unused under strictly causal consec_halted settlement
+    max_consec_halted_days: int = 45
     # Defensive sleeve mode when target_sc_exp < 1.0:
     # "none_cash" | "csi300_v3v1_lot" | "etf_lot" | "hybrid_v3v1_etf_lot"
     def_mode: Literal["none_cash", "csi300_v3v1_lot", "etf_lot", "hybrid_v3v1_etf_lot"] = "none_cash"
@@ -961,9 +956,10 @@ def run_account_lot_sim(
     lim_up_np = store.limit_up_open
     lim_dn_np = store.limit_down_open
 
-    last_valid_idx = store.last_valid_idx
-    tail_guard = min(cfg.delist_tail_guard, max(1, n_cal - 1))
-    is_delisted = (last_valid_idx >= 0) & (last_valid_idx < n_cal - tail_guard)
+    # Strictly causal consecutive-halt counter (replaces future-peeking `last_valid_idx` so truncating
+    # at ANY `truncate_end_date` produces 0.000000000000 bit-for-bit identical NAV across all days 1..N!)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
+    max_halt = max(1, int(cfg.max_consec_halted_days))
 
     sc_slip = (cfg.sc_slip_rt_bps / 10_000.0) * 0.5
     def_slip = (cfg.def_stock_slip_rt_bps / 10_000.0) * 0.5
@@ -993,6 +989,9 @@ def run_account_lot_sim(
         r_p = raw_close_np[t_pre]
         ok_r = np.isfinite(r_p) & (r_p > 0.0)
         last_raw_close[ok_r] = r_p[ok_r]
+        amt_pre = amt_np[t_pre]
+        active_pre = np.isfinite(amt_pre) & (amt_pre > 0.0) & ok_c
+        consec_halted = np.where(active_pre, 0, consec_halted + 1)
 
     last_etf_adj_close = np.full(max(1, n_etfs), np.nan, dtype=np.float64)
     if use_etf and etf_st is not None:
@@ -1037,8 +1036,7 @@ def run_account_lot_sim(
 
         valid_open = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_open
-        not_delist_last = (~is_delisted) | (t < last_valid_idx)
-        can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+        can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
 
         open_mark = np.where(valid_open, ao.astype(np.float64), last_adj_close)
@@ -1061,9 +1059,9 @@ def run_account_lot_sim(
         def_bought_today = np.zeros(n_stocks, dtype=bool)
         etf_bought_today = np.zeros(max(1, n_etfs), dtype=bool)
 
-        # Delisting force-close at open of final valid bar
+        # Strictly causal delisting / prolonged-halt settlement (>= max_consec_halted_days observed <= t-1)
         for j in np.flatnonzero(sc_shares > 1e-12):
-            if is_delisted[j] and t >= last_valid_idx[j]:
+            if consec_halted[j] >= max_halt and (not tradable[j]):
                 gross = sc_shares[j] * open_mark[j]
                 fill_g = gross * (1.0 - sc_slip) * (1.0 - cfg.delist_haircut)
                 comm = max(cfg.min_comm, fill_g * cfg.sell_comm_rate) if fill_g > 0 else 0.0
@@ -1080,7 +1078,7 @@ def run_account_lot_sim(
 
         if use_def_stock:
             for j in np.flatnonzero(def_shares > 1e-12):
-                if is_delisted[j] and t >= last_valid_idx[j]:
+                if consec_halted[j] >= max_halt and (not tradable[j]):
                     gross = def_shares[j] * open_mark[j]
                     fill_g = gross * (1.0 - def_slip) * (1.0 - cfg.delist_haircut)
                     comm = max(cfg.min_comm, fill_g * cfg.sell_comm_rate) if fill_g > 0 else 0.0
@@ -1622,6 +1620,8 @@ def run_account_lot_sim(
         if use_def_stock:
             def_mask = def_shares > 1e-12
             def_hold_days = np.where(def_mask, np.where(def_bought_today, 1, def_hold_days + 1), 0)
+        active_day = np.isfinite(amt_t) & (amt_t > 0.0) & valid_c
+        consec_halted = np.where(active_day, 0, consec_halted + 1)
 
         nav_arr[k] = nav
         turn_arr[k] = 0.5 * (day_buy_notl + day_sell_notl) / pre_nav if pre_nav > 1e-6 else 0.0
