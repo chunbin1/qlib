@@ -521,6 +521,26 @@ def run_overnight_refresh(
                 sync_hub=False,
             )
 
+        # Automatically sync supercore_stage5_signals.parquet when installed (fault-isolated from Stage 4 base)
+        stage5_refresh_summary: dict[str, Any] | None = None
+        s5_ckpt_dir = models_dir / "stage5_checkpoints"
+        if (s5_ckpt_dir / "s5_g4_s5_mg20_5s" / "master_gate_5s.pt").is_file() and (
+            cache_dir / "supercore_stage5_signals.parquet"
+        ).is_file():
+            try:
+                from us_supercore._refresh_stage5 import run_stage5_incremental_refresh
+
+                stage5_refresh_summary = run_stage5_incremental_refresh(
+                    as_of=as_of,
+                    target_dir=cache_dir,
+                    supercore_cache_dir=cache_dir,
+                    apex_cache_dir=apex_cache_dir,
+                    checkpoints_dir=s5_ckpt_dir,
+                    skip_download=skip_download,
+                )
+            except Exception as s5_exc:
+                stage5_refresh_summary = {"ok": False, "error": f"{type(s5_exc).__name__}: {s5_exc}"}
+
         sources_freshness = {
             "us_apex_panel": latest_apex_d,
             "market_opt_iv_d1": latest_iv_d,
@@ -541,6 +561,7 @@ def run_overnight_refresh(
                 "appended_rows": appended_rows,
                 "macro_rows": int(len(macro_new)),
                 "fundamental_refresh": fund_refresh_summary,
+                "stage5_refresh": stage5_refresh_summary,
                 "elapsed_sec": round(time.time() - t0, 2),
             },
             error=None,

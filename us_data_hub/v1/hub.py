@@ -100,6 +100,9 @@ SUPERCORE_FILE_MAP: dict[str, str] = {
     "supercore_v25_short_signals.parquet": "gold/us_supercore/supercore_v25_short_signals.parquet",
     "supercore_model_meta.json": "gold/us_supercore/supercore_model_meta.json",
     "supercore_refresh_status.json": "gold/us_supercore/supercore_refresh_status.json",
+    "supercore_stage5_signals.parquet": "gold/us_supercore/supercore_stage5_signals.parquet",
+    "supercore_stage5_regime_d1.parquet": "gold/us_supercore/supercore_stage5_regime_d1.parquet",
+    "supercore_stage5_meta.json": "gold/us_supercore/supercore_stage5_meta.json",
 }
 
 SCAN_LAYERS: tuple[str, ...] = ("silver", "gold")

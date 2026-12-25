@@ -712,7 +712,7 @@ def install_stage5_to_production(
     hub_synced = False
     if sync_hub and hub_root is not None:
         h_root = Path(hub_root).expanduser()
-        build_us_hub(hub_root=h_root, legacy_supercore_cache=dst_cache)
+        build_us_hub(hub_root=h_root, supercore_cache=dst_cache)
         verify_us_manifest(hub_root=h_root)
         hub_synced = True
 
@@ -725,6 +725,100 @@ def install_stage5_to_production(
     }
 
 
+def refresh_stage5_alphapilot_panels_incremental(
+    *,
+    stage5_root: Path = DEFAULT_STAGE5_ROOT,
+    apex_cache_dir: Path = LEGACY_APEX_CACHE,
+    timeout_sec: int = 180,
+) -> dict[str, Any]:
+    """Incrementally download latest AlphaPilot 1h/financials/macro shards (`curl -z`) & rebuild Stage 5 feature panels."""
+    import datetime as dt
+    import subprocess
+    import tempfile
+
+    from us_data_hub.v1.alphapilot_stage5 import (
+        CORE_MACRO_ETFS,
+        build_symbol_alias_map,
+        run_stage5_alphapilot_pipeline,
+    )
+    from us_data_hub.v1.alphapilot_us import ALPHAPILOT_BASE_URL
+    from us_supercore._refresh_common import _ET_TZ
+
+    s5_alpha_dir = Path(stage5_root).expanduser() / "alphapilot"
+    raw_dir = s5_alpha_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    et_today = dt.datetime.now(_ET_TZ).date()
+    refresh_yrs = [et_today.year - 1, et_today.year] if (et_today.month == 1 and et_today.day <= 14) else [et_today.year]
+    cur_ym = f"{et_today.year:04d}-{et_today.month:02d}"
+    prev_dt = et_today.replace(day=1) - dt.timedelta(days=1)
+    prev_ym = f"{prev_dt.year:04d}-{prev_dt.month:02d}"
+    refresh_yms = [prev_ym, cur_ym] if et_today.day <= 10 else [cur_ym]
+
+    apex_p = Path(apex_cache_dir).expanduser() / "us_apex_panel.parquet"
+    core_syms = sorted(pd.read_parquet(apex_p, columns=["symbol"])["symbol"].astype(str).unique().tolist())
+    raw_keep = set(build_symbol_alias_map(core_syms).keys()) | set(CORE_MACRO_ETFS)
+
+    def _curl_cond(url: str, dst: Path, *, allow_404: bool = False) -> bool:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+        cmd = ["curl", "-fsSL", "--retry", "3", "--max-time", str(timeout_sec)]
+        if dst.is_file() and not dst.is_symlink():
+            cmd.extend(["-z", str(dst)])
+        cmd.extend(["-o", str(tmp), url])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            if allow_404 and "404" in (proc.stderr or ""):
+                return False
+            raise SuperCoreRefreshError(f"Failed downloading {url}: {proc.stderr.strip()}")
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            pq.read_metadata(tmp)
+            os.replace(tmp, dst)
+            return True
+        tmp.unlink(missing_ok=True)
+        return False
+
+    # 1. Single-file PIT reference tables
+    for single in ("ciks/us", "dividends/us", "share_classes/us", "shares/us", "splits/us"):
+        _curl_cond(f"{ALPHAPILOT_BASE_URL}/{single}.parquet", raw_dir / f"{single.replace('/', '_')}.parquet")
+
+    # 2. Yearly partitioned tables
+    for part in ("financials/us", "kline/1d/us", "treasury/1d/us", "macro/1d/us", "kline/1d/crypto"):
+        sub_d = raw_dir / part.replace("/", "_")
+        for yr in refresh_yrs:
+            _curl_cond(
+                f"{ALPHAPILOT_BASE_URL}/{part}/{yr}.parquet",
+                sub_d / f"{yr}.parquet",
+                allow_404=(yr == et_today.year and et_today.month == 1),
+            )
+
+    # 3. Monthly filtered tables (`kline/1h/us` -> `kline_1h_us_core` & `funding/1h/crypto` -> `funding_1h_crypto_btc`)
+    h1_dir = raw_dir / "kline_1h_us_core"
+    h1_dir.mkdir(parents=True, exist_ok=True)
+    fd_dir = raw_dir / "funding_1h_crypto_btc"
+    fd_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td_raw:
+        td_p = Path(td_raw)
+        for ym in refresh_yms:
+            tmp_h1 = td_p / f"h1_{ym}.parquet"
+            if _curl_cond(f"{ALPHAPILOT_BASE_URL}/kline/1h/us/{ym}.parquet", tmp_h1, allow_404=True):
+                df_h1 = pd.read_parquet(tmp_h1)
+                df_h1 = df_h1[df_h1["coin"].isin(raw_keep)].reset_index(drop=True)
+                _atomic_to_parquet(df_h1, h1_dir / f"{ym}.parquet")
+            tmp_fd = td_p / f"fd_{ym}.parquet"
+            if _curl_cond(f"{ALPHAPILOT_BASE_URL}/funding/1h/crypto/{ym}.parquet", tmp_fd, allow_404=True):
+                df_fd = pd.read_parquet(tmp_fd)
+                df_fd = df_fd[df_fd["coin"] == "BTC"].reset_index(drop=True)
+                _atomic_to_parquet(df_fd, fd_dir / f"{ym}.parquet")
+
+    return run_stage5_alphapilot_pipeline(
+        stage5_dir=s5_alpha_dir,
+        apex_cache_dir=apex_cache_dir,
+        run_audit=False,
+    )
+
+
 def run_stage5_incremental_refresh(
     *,
     as_of: str | None = None,
@@ -734,6 +828,7 @@ def run_stage5_incremental_refresh(
     apex_cache_dir: Path = LEGACY_APEX_CACHE,
     checkpoints_dir: Path | None = None,
     allow_insample: bool = False,
+    skip_download: bool = False,
 ) -> dict[str, Any]:
     """Fault-isolated incremental daily refresh appending strictly OOS new date(s) to existing Stage 5 bundle."""
     dst = Path(target_dir).expanduser()
@@ -770,6 +865,18 @@ def run_stage5_incremental_refresh(
             "latest_signal_date": last_d,
             "new_dates": [],
         }
+
+    # Ensure Stage 5 AlphaPilot panels cover max(new_dates) before OOS inference
+    p_s5_orth = Path(stage5_root).expanduser() / "alphapilot" / "stage5_stock_orth_panel.parquet"
+    need_panel_refresh = not p_s5_orth.is_file()
+    if not need_panel_refresh:
+        s5_max_d = str(pd.to_datetime(pd.read_parquet(p_s5_orth, columns=["date"])["date"]).max())[:10]
+        need_panel_refresh = s5_max_d < max(new_dates)
+    if need_panel_refresh and not skip_download:
+        refresh_stage5_alphapilot_panels_incremental(
+            stage5_root=stage5_root,
+            apex_cache_dir=apex_cache_dir,
+        )
 
     ckpt_dir = checkpoints_dir if checkpoints_dir is not None else (stage5_root / "overnight" / "checkpoints")
     tail_preds = infer_stage5_oos_dates(

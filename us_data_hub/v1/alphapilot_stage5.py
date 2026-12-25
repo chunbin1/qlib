@@ -2017,6 +2017,8 @@ def run_stage5_alphapilot_pipeline(
     stage5_dir: Path | str | None = None,
     apex_cache_dir: Path | str | None = None,
     stage4_dir: Path | str | None = None,
+    *,
+    run_audit: bool = True,
 ) -> dict[str, Any]:
     """Run complete Stage 5 AlphaPilot feature build, PIT verification & IS-only IC/FWL audit."""
     out_dir = Path(stage5_dir).expanduser() if stage5_dir else DEFAULT_STAGE5_DIR
@@ -2162,6 +2164,19 @@ def run_stage5_alphapilot_pipeline(
     stage5_panel.to_parquet(pan_tmp, index=False)
     os.replace(pan_tmp, panel_path)
     print(f"[Stage5] Saved {panel_path} shape={stage5_panel.shape}", flush=True)
+
+    if not run_audit:
+        return {
+            "ok": True,
+            "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "artifacts": {
+                "stage5_stock_orth_panel": str(panel_path),
+                "stage5_regime_macro_d1": str(regime_path),
+            },
+            "latest_stock_date": str(pd.to_datetime(stage5_panel["date"]).max().date()),
+            "latest_regime_date": str(pd.to_datetime(regime_d1.index).max().date()),
+            "price_consistency_gate": price_consistency_audit,
+        }
 
     # 8. Dual-Cutoff Truncation Invariance Audit (`2021-06-30` & `2024-06-28`)
     test_syms = [

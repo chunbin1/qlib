@@ -529,6 +529,15 @@ def test_us_hub_registers_supercore_gold_and_view_symlinks(tmp_path: Path) -> No
     _atomic_to_parquet(pd.DataFrame({"d": ["20261218"], "symbol": ["DRI"], "side": ["SHORT"]}), sc / "supercore_v25_short_signals.parquet")
     (sc / "supercore_model_meta.json").write_text(json.dumps({"n_folds": 18}), encoding="utf-8")
     (sc / "supercore_refresh_status.json").write_text(json.dumps({"status": "ok"}), encoding="utf-8")
+    _atomic_to_parquet(
+        pd.DataFrame({"date": ["2026-12-21"], "symbol": ["NVDA"], "score_stage5": [2.8]}),
+        sc / "supercore_stage5_signals.parquet",
+    )
+    _atomic_to_parquet(
+        pd.DataFrame({"date": ["2026-12-21"], "d_ust2y_60d": [0.15]}),
+        sc / "supercore_stage5_regime_d1.parquet",
+    )
+    (sc / "supercore_stage5_meta.json").write_text(json.dumps({"schema_version": "v1"}), encoding="utf-8")
 
     res = build_us_hub(hub, apex_cache=apex, centurion_cache=cent, supercore_cache=sc, use_lock=False)
     assert res["ok"] is True
