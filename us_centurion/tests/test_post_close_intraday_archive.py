@@ -437,3 +437,79 @@ def test_m3_historical_replay_equivalence_max_abs_diff_le_1e6(tmp_path: Path, mo
             else:
                 assert list(lhs[col]) == list(rhs[col]), f"{label}.{col} mismatch"
 
+
+def test_post_close_archive_reconciles_pool_mkt_b1_and_handles_luld_0945_and_unfilled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[H-7] & [M-5] regression on `daily_refresh.archive_post_close_intraday_signals`:
+    - Reconciles `mkt_b1` & `rel_b1` to equal-weight active-pool `09:35` `b1_ret` mean when >= 20 pool symbols exist.
+    - Archives `09:40`-halted LULD events that resume at `09:45` using `09:45` open, and archives extended LULD halts as 0.0.
+    """
+    paths = _setup_post_close_sandbox(tmp_path, complete_5m=True)
+    rmod = _load_mod("daily_refresh_h7_m5", US_CENTURION_DIR / "daily_refresh.py")
+    monkeypatch.setattr(rmod, "CACHE_DIR", paths["hub_view"])
+    monkeypatch.setattr(rmod, "MODELS_DIR", paths["models_dir"])
+    monkeypatch.setattr(rmod, "APEX_CACHE", paths["apex_dir"])
+    monkeypatch.setenv("CBQ_IB_DIR", str(paths["ib_dir"]))
+    monkeypatch.setenv("CBQ_ALPACA_DIR", str(paths["alp_dir"]))
+
+    # Overwrite live_0935_bars_20261222.json with:
+    # - NVDA: LULD halt at 09:40, resumes 09:45 open=210.0 -> 15:55 close=199.5 (+5.0% short)
+    # - SMCI: extended LULD halt (09:35 only, no 09:40/09:45) -> unfilled (0.0 ret_exec)
+    # - 20 background pool rows P00..P19 with b1_ret = +0.012 so total pool count = 22 >= 20 (while raw mkt_b1 in JSON was -0.009)
+    base_ev = {
+        "d": "20261222", "bar_date": "20261222", "prev_feature_date": "20261221",
+        "open_1d": 200.0, "prev_c": 186.0, "gap": 0.075, "vol20": 0.02, "dv20": 2e8, "beta60": 1.2,
+        "rvol5": 2.8, "cloc5": 0.15, "b1_ret": -0.005, "gap_z": 3.5, "b1_z": -0.25,
+        "mkt_b1": -0.009, "rel_b1": 0.0058, "mom_5d": 0.04, "mom_20d": 0.08, "mom_60d": 0.15,
+        "pos_20d": 0.90, "tug_5d": 0.2, "fb_sent_20d": 0.1, "earn_pead_score": 0.0,
+        "m5_late_early_diff_20d_fill": 0.0, "m5_amihud_20d_fill": 0.0,
+        "pre_cnt": 0.0, "pre_qm": 0.0, "pre_qmin": 0.0, "pre_qmax": 0.0, "pre_fbm": 0.0,
+        "pre_earn": 0.0, "pre_anal": 0.0, "spy_mom_20d": 0.02, "spy_vol_20d": 0.01,
+        "qqq_spy_rel_20d": 0.01, "spx_breadth_50": 0.65, "spx_cs_disp_20d": 0.02,
+        "spy_above_sma200": 0.05, "news_ok": True,
+    }
+    rows_json = [
+        {**base_ev, "sym": "NVDA", "is_event_0940": True},
+        {**base_ev, "sym": "SMCI", "is_event_0940": True},
+    ]
+    for i in range(20):
+        rows_json.append({
+            **base_ev, "sym": f"P{i:02d}", "gap": 0.001, "gap_z": 0.05, "rvol5": 0.9,
+            "b1_ret": 0.012, "is_event_0940": False,
+        })
+    (paths["hub_view"] / "live_0935_bars_20261222.json").write_text(json.dumps(rows_json), encoding="utf-8")
+
+    # Write LULD 5m CSVs for NVDA (missing 09:40, resumes 09:45) and SMCI (only 09:35, halted rest of day)
+    pd.DataFrame([
+        {"date": "20261222 09:35", "open": 200.0, "high": 201.0, "low": 198.5, "close": 199.0, "volume": 50000.0},
+        {"date": "20261222 09:45", "open": 210.0, "high": 211.0, "low": 202.0, "close": 203.0, "volume": 40000.0},
+        {"date": "20261222 15:50", "open": 203.0, "high": 203.5, "low": 199.0, "close": 200.0, "volume": 40000.0},
+        {"date": "20261222 15:55", "open": 200.0, "high": 200.5, "low": 199.0, "close": 199.5, "volume": 40000.0},
+    ]).to_csv(paths["ib_dir"] / "NVDA_5m_raw.csv", index=False)
+    pd.DataFrame([
+        {"date": "20261222 09:35", "open": 200.0, "high": 201.0, "low": 198.5, "close": 199.0, "volume": 50000.0},
+    ]).to_csv(paths["ib_dir"] / "SMCI_5m_raw.csv", index=False)
+
+    # Verify _reconcile_pool_mkt_b1 replaces -0.009 with equal-weight pool mean (~ +0.01045)
+    rec_df = rmod._reconcile_pool_mkt_b1(pd.DataFrame(rows_json))
+    exp_b1 = float(np.mean([-0.005, -0.005, *([0.012] * 20)]))
+    assert pytest.approx(float(rec_df["mkt_b1"].iloc[0]), abs=1e-6) == exp_b1
+
+    arch = rmod.archive_post_close_intraday_signals(
+        "2026-12-22",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert arch["status"] == "ok"
+    vg_out = pd.read_parquet(paths["hub_gold"] / "vanguard_intraday_signals.parquet")
+    vg_day = vg_out[vg_out["d"] == "20261222"].set_index("sym")
+    assert set(vg_day.index) == {"NVDA", "SMCI"}
+    assert pytest.approx(float(vg_day.loc["NVDA", "open_0940"]), abs=1e-6) == 210.0
+    assert pytest.approx(float(vg_day.loc["NVDA", "ret_exec"]), abs=1e-5) == (1.0 - 199.5 / 210.0)
+    assert float(vg_day.loc["SMCI", "ret_exec"]) == 0.0
+
+

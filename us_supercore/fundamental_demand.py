@@ -38,7 +38,9 @@ import pyarrow.parquet as pq
 from us_data_hub.v1.hub import LEGACY_SUPERCORE_CACHE
 from us_supercore.supply_chain_graph import (
     ECOSYSTEM_DEFS,
+    collect_supply_chain_regime_boundaries,
     load_supply_chain_map,
+    resolve_ecosystem_edges_as_of,
     resolve_symbol_ecosystem,
 )
 
@@ -1320,7 +1322,26 @@ def compute_supply_chain_resonance(
     si = df["symbol"].map(s_idx).to_numpy(dtype=np.int64)
 
     active = np.zeros((T, N), dtype=bool)
-    active[ti, si] = True
+    row_valid_mask = np.ones(len(df), dtype=bool)
+    for ucol in ("in_univ", "univ_mask", "active_mask"):
+        if ucol in df.columns:
+            u_vals = pd.to_numeric(df[ucol], errors="coerce").fillna(1.0).to_numpy(dtype=np.float64)
+            row_valid_mask &= u_vals > 0.0
+    if "close" in df.columns:
+        c_s = pd.to_numeric(df["close"], errors="coerce")
+        c_vals = c_s.to_numpy(dtype=np.float64)
+        day_has_close = c_s.notna().groupby(df["date"], sort=False).transform("any").to_numpy(dtype=bool)
+        row_valid_mask &= np.where(day_has_close, np.isfinite(c_vals) & (c_vals > 0.0), ~(np.isfinite(c_vals) & (c_vals <= 0.0)))
+    core_obs_cols = [
+        c for c in ("idio_mom_120d", "mom_252_21", "high_252_ratio", "log_dv_20d", "anal_fb_60d", *PIT_DEMAND_RAW_COLS)
+        if c in df.columns
+    ]
+    if core_obs_cols:
+        any_obs = np.zeros(len(df), dtype=bool)
+        for oc in core_obs_cols:
+            any_obs |= np.isfinite(pd.to_numeric(df[oc], errors="coerce").to_numpy(dtype=np.float64))
+        row_valid_mask &= any_obs
+    active[ti, si] = row_valid_mask
 
     def _to_mat(col: str) -> np.ndarray:
         m = np.full((T, N), np.nan, dtype=np.float64)
@@ -1369,91 +1390,107 @@ def compute_supply_chain_resonance(
         )
     )
 
-    # Resolve each symbol to its fine-grained ecosystem
-    sym_eco_key: list[str] = []
-    sym_eco_label: list[str] = []
+    # Partition trading dates into contiguous PIT supply-chain regimes so post-2023 AI cross-sector
+    # bindings (`ai_regime_valid_from = "2023-06-01"`, post-IPO `edge_valid_from`, and MSTR/HVAC transitions)
+    # NEVER leak backward into 2018-2022 historical dates!
     cname_map = company_name_by_symbol or {}
     etf_map = is_etf_by_symbol or {}
-    for sym in syms:
-        ek, emeta = resolve_symbol_ecosystem(
-            sym,
-            company_name=cname_map.get(sym, ""),
-            is_etf=bool(etf_map.get(sym, False)),
-            sc_map=sc_map,
-        )
-        sym_eco_key.append(ek)
-        sym_eco_label.append(str(emeta.get("label", ek)))
-
-    # Pre-index ecosystem -> symbol indices in `syms`
-    eco_members: dict[str, list[int]] = defaultdict(list)
-    for j, ek in enumerate(sym_eco_key):
-        eco_members[ek].append(j)
+    date_isos = np.array([d.strftime("%Y-%m-%d") for d in dates], dtype="U10")
+    boundaries = collect_supply_chain_regime_boundaries(sc_map)
+    split_pts = sorted(
+        {0, T}
+        | {int(np.searchsorted(date_isos, b, side="left")) for b in boundaries if 0 < int(np.searchsorted(date_isos, b, side="left")) < T}
+    )
 
     raw_cust_pull = np.full((T, N), np.nan, dtype=np.float64)
     raw_up_conf = np.full((T, N), np.nan, dtype=np.float64)
     peer_breadth = np.full((T, N), np.nan, dtype=np.float64)
+    eco_key_mat = np.empty((T, N), dtype=object)
+    eco_label_mat = np.empty((T, N), dtype=object)
 
-    for ek, member_js in eco_members.items():
-        ecfg = ecosystems.get(ek, ECOSYSTEM_DEFS.get(ek, {}))
-        dn_js = [s_idx[s] for s in ecfg.get("downstream", []) if s in s_idx]
-        up_js = [s_idx[s] for s in ecfg.get("upstream", []) if s in s_idx]
-        # Combine curated peers + any resolved active members in this ecosystem
-        peer_js_set = {s_idx[s] for s in ecfg.get("peers", []) if s in s_idx} | set(member_js)
-        peer_js = sorted(peer_js_set)
+    for t0, t1 in zip(split_pts[:-1], split_pts[1:]):
+        if t0 >= t1:
+            continue
+        rep_iso = str(date_isos[t0])
+        sym_eco_key_slice: list[str] = []
+        sym_eco_label_slice: list[str] = []
+        eco_members: dict[str, list[int]] = defaultdict(list)
 
-        # Precompute group sums & counts for O(1) exact leave-one-out!
-        if dn_js:
-            dn_sub = dn_sig[:, dn_js]
-            dn_valid = active[:, dn_js] & np.isfinite(dn_sub)
-            dn_sum = np.where(dn_valid, dn_sub, 0.0).sum(axis=1)
-            dn_cnt = dn_valid.sum(axis=1)
-            dn_pos_map = {j: k for k, j in enumerate(dn_js)}
-            for j in member_js:
-                if j in dn_pos_map:
-                    k = dn_pos_map[j]
-                    v_j = dn_valid[:, k]
-                    s_loo = dn_sum - np.where(v_j, dn_sub[:, k], 0.0)
-                    c_loo = dn_cnt - v_j.astype(np.int64)
-                else:
-                    s_loo = dn_sum
-                    c_loo = dn_cnt
-                with np.errstate(all="ignore"):
-                    raw_cust_pull[:, j] = np.where(c_loo > 0, s_loo / c_loo, np.nan)
+        for j, sym in enumerate(syms):
+            ek, emeta = resolve_symbol_ecosystem(
+                sym,
+                company_name=cname_map.get(sym, ""),
+                is_etf=bool(etf_map.get(sym, False)),
+                sc_map=sc_map,
+                as_of_date=rep_iso,
+            )
+            lbl = str(emeta.get("label", ek))
+            sym_eco_key_slice.append(ek)
+            sym_eco_label_slice.append(lbl)
+            eco_members[ek].append(j)
+            eco_key_mat[t0:t1, j] = ek
+            eco_label_mat[t0:t1, j] = lbl
 
-        if up_js:
-            up_sub = up_sig[:, up_js]
-            up_valid = active[:, up_js] & np.isfinite(up_sub)
-            up_sum = np.where(up_valid, up_sub, 0.0).sum(axis=1)
-            up_cnt = up_valid.sum(axis=1)
-            up_pos_map = {j: k for k, j in enumerate(up_js)}
-            for j in member_js:
-                if j in up_pos_map:
-                    k = up_pos_map[j]
-                    v_j = up_valid[:, k]
-                    s_loo = up_sum - np.where(v_j, up_sub[:, k], 0.0)
-                    c_loo = up_cnt - v_j.astype(np.int64)
-                else:
-                    s_loo = up_sum
-                    c_loo = up_cnt
-                with np.errstate(all="ignore"):
-                    raw_up_conf[:, j] = np.where(c_loo > 0, s_loo / c_loo, np.nan)
+        for ek, member_js in eco_members.items():
+            ecfg = resolve_ecosystem_edges_as_of(ek, as_of_date=rep_iso, sc_map=sc_map)
+            dn_js = [s_idx[s] for s in ecfg.get("downstream", []) if s in s_idx]
+            up_js = [s_idx[s] for s in ecfg.get("upstream", []) if s in s_idx]
+            peer_js_set = {s_idx[s] for s in ecfg.get("peers", []) if s in s_idx} | set(member_js)
+            peer_js = sorted(peer_js_set)
 
-        if peer_js:
-            p_act = active[:, peer_js]
-            p_hlt = peer_healthy[:, peer_js]
-            p_act_cnt = p_act.sum(axis=1)
-            p_hlt_cnt = p_hlt.sum(axis=1)
-            p_pos_map = {j: k for k, j in enumerate(peer_js)}
-            for j in member_js:
-                if j in p_pos_map:
-                    k = p_pos_map[j]
-                    a_loo = p_act_cnt - p_act[:, k].astype(np.int64)
-                    h_loo = p_hlt_cnt - p_hlt[:, k].astype(np.int64)
-                else:
-                    a_loo = p_act_cnt
-                    h_loo = p_hlt_cnt
-                with np.errstate(all="ignore"):
-                    peer_breadth[:, j] = np.where(a_loo > 0, h_loo / a_loo, np.nan)
+            # Precompute slice group sums & counts over strictly active/listed nodes on each date t in [t0, t1)
+            if dn_js:
+                dn_sub = dn_sig[t0:t1, dn_js]
+                dn_valid = active[t0:t1, dn_js] & np.isfinite(dn_sub)
+                dn_sum = np.where(dn_valid, dn_sub, 0.0).sum(axis=1)
+                dn_cnt = dn_valid.sum(axis=1)
+                dn_pos_map = {j: k for k, j in enumerate(dn_js)}
+                for j in member_js:
+                    if j in dn_pos_map:
+                        k = dn_pos_map[j]
+                        v_j = dn_valid[:, k]
+                        s_loo = dn_sum - np.where(v_j, dn_sub[:, k], 0.0)
+                        c_loo = dn_cnt - v_j.astype(np.int64)
+                    else:
+                        s_loo = dn_sum
+                        c_loo = dn_cnt
+                    with np.errstate(all="ignore"):
+                        raw_cust_pull[t0:t1, j] = np.where(c_loo > 0, s_loo / c_loo, np.nan)
+
+            if up_js:
+                up_sub = up_sig[t0:t1, up_js]
+                up_valid = active[t0:t1, up_js] & np.isfinite(up_sub)
+                up_sum = np.where(up_valid, up_sub, 0.0).sum(axis=1)
+                up_cnt = up_valid.sum(axis=1)
+                up_pos_map = {j: k for k, j in enumerate(up_js)}
+                for j in member_js:
+                    if j in up_pos_map:
+                        k = up_pos_map[j]
+                        v_j = up_valid[:, k]
+                        s_loo = up_sum - np.where(v_j, up_sub[:, k], 0.0)
+                        c_loo = up_cnt - v_j.astype(np.int64)
+                    else:
+                        s_loo = up_sum
+                        c_loo = up_cnt
+                    with np.errstate(all="ignore"):
+                        raw_up_conf[t0:t1, j] = np.where(c_loo > 0, s_loo / c_loo, np.nan)
+
+            if peer_js:
+                p_act = active[t0:t1, peer_js]
+                p_hlt = peer_healthy[t0:t1, peer_js]
+                p_act_cnt = p_act.sum(axis=1)
+                p_hlt_cnt = p_hlt.sum(axis=1)
+                p_pos_map = {j: k for k, j in enumerate(peer_js)}
+                for j in member_js:
+                    if j in p_pos_map:
+                        k = p_pos_map[j]
+                        a_loo = p_act_cnt - p_act[:, k].astype(np.int64)
+                        h_loo = p_hlt_cnt - p_hlt[:, k].astype(np.int64)
+                    else:
+                        a_loo = p_act_cnt
+                        h_loo = p_hlt_cnt
+                    with np.errstate(all="ignore"):
+                        peer_breadth[t0:t1, j] = np.where(a_loo > 0, h_loo / a_loo, np.nan)
 
     # Cross-sectionally standardize customer pull & upstream confirm per date (mean=0, std=1)
     z_cust_pull = _cs_z_matrix(raw_cust_pull, active, clip_val=3.5)
@@ -1485,8 +1522,8 @@ def compute_supply_chain_resonance(
     z_demand_mat = np.where(np.isfinite(z_demand_mat), z_demand_mat, 0.0)
 
     # Extract back to long dataframe
-    df["sc_ecosystem"] = [sym_eco_key[j] for j in si]
-    df["sc_ecosystem_label"] = [sym_eco_label[j] for j in si]
+    df["sc_ecosystem"] = eco_key_mat[ti, si].astype(str)
+    df["sc_ecosystem_label"] = eco_label_mat[ti, si].astype(str)
     df["sc_customer_capex_pull"] = z_cust_pull[ti, si].astype(np.float32)
     df["sc_upstream_confirm"] = z_up_conf[ti, si].astype(np.float32)
     df["sc_peer_breadth"] = peer_breadth[ti, si].astype(np.float32)

@@ -215,6 +215,42 @@ FORBIDDEN_POST_0935_EXACT: frozenset[str] = frozenset({
 # ---------------------------------------------------------------------------
 
 
+def split_purged_inner_train_val(
+    all_tr_t: Sequence[int],
+    emb_td: int,
+    *,
+    val_frac: float = 0.15,
+    min_val_default: int = 30,
+    min_val_floor: int = 20,
+    min_train_td: int = 60,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Split inner training trading-day indices into `(tr_t, va_t)` with mandatory `> emb_td` purge gap.
+
+    Hard anti-leakage contract (`[H-2]`):
+      - NEVER falls back to 0-day inner purge (`all_tr_t[:-n_val]`).
+      - Adaptively shrinks `n_val = max(min_val_floor, min(n_val, len(all_tr_t) - emb_td - min_train_td))`.
+      - If total days `< emb_td + min_train_td + min_val_floor` (default `emb_td + 80`), returns `None`
+        so the caller skips the under-sized fold instead of leaking overlapping multi-horizon labels.
+      - Always asserts `va_t[0] - tr_t[-1] > emb_td`.
+    """
+    if int(emb_td) < 1:
+        raise ValueError(f"emb_td must be >= 1, got {emb_td}")
+    n_total = len(all_tr_t)
+    if n_total < int(emb_td) + int(min_train_td) + int(min_val_floor):
+        return None
+    n_val = max(int(min_val_default), int(n_total * float(val_frac)))
+    n_val = max(int(min_val_floor), min(n_val, n_total - int(emb_td) - int(min_train_td)))
+    tr_t = np.asarray(all_tr_t[: -(n_val + int(emb_td))], dtype=np.int64)
+    va_t = np.asarray(all_tr_t[-n_val:], dtype=np.int64)
+    assert len(tr_t) >= int(min_train_td) and len(va_t) >= int(min_val_floor), (
+        f"Inner split size underflow: len(tr_t)={len(tr_t)}, len(va_t)={len(va_t)}"
+    )
+    assert int(va_t[0]) - int(tr_t[-1]) > int(emb_td), (
+        f"Inner Purge violated: va_t[0]={va_t[0]} - tr_t[-1]={tr_t[-1]} <= emb_td={emb_td}"
+    )
+    return tr_t, va_t
+
+
 def build_expanding_folds(
     dates: pd.DatetimeIndex,
     *,
@@ -870,16 +906,20 @@ def run_remote_stage5_training(
             train_end_t = int(fold["train_end_t"])
             test_t = fold["test_t"]
             all_tr_t = [t for t in range(train_end_t + 1) if int(Valid_l[t].sum()) >= 50]
-            if len(all_tr_t) < 120:
+            split_tv = split_purged_inner_train_val(
+                all_tr_t,
+                emb_td,
+                min_val_default=30,
+                min_val_floor=20,
+                min_train_td=60,
+            )
+            if split_tv is None:
                 continue
+            tr_t, va_t = split_tv
+            assert int(va_t[0]) - int(tr_t[-1]) > int(emb_td), (
+                f"Inner Purge violated in {gname}: va_t[0]={va_t[0]}, tr_t[-1]={tr_t[-1]}, emb_td={emb_td}"
+            )
             n_done += 1
-            n_val = max(30, int(len(all_tr_t) * 0.15))
-            # Enforce embargo gap between internal train and val windows too!
-            if len(all_tr_t) - n_val - emb_td >= 60:
-                tr_t = np.array(all_tr_t[: -(n_val + emb_td)], dtype=np.int64)
-            else:
-                tr_t = np.array(all_tr_t[:-n_val], dtype=np.int64)
-            va_t = np.array(all_tr_t[-n_val:], dtype=np.int64)
             va_idx = torch.tensor(va_t, device=device)
             te_idx = torch.tensor(test_t, device=device)
 
@@ -1092,9 +1132,19 @@ def run_remote_stage5_training(
             M_ft = torch.from_numpy(M_in_z).to(device)
 
             all_tr_days = [t for t in range(tr_end_t + 1) if V_pad[t].any()]
-            n_val_d = max(20, int(len(all_tr_days) * 0.15))
-            tr_days = np.array(all_tr_days[: -(n_val_d + EMBARGO_INTRA_TD)] if len(all_tr_days) > n_val_d + EMBARGO_INTRA_TD + 30 else all_tr_days[:-n_val_d], dtype=np.int64)
-            va_days = np.array(all_tr_days[-n_val_d:], dtype=np.int64)
+            split_in_tv = split_purged_inner_train_val(
+                all_tr_days,
+                EMBARGO_INTRA_TD,
+                min_val_default=20,
+                min_val_floor=20,
+                min_train_td=60,
+            )
+            if split_in_tv is None:
+                continue
+            tr_days, va_days = split_in_tv
+            assert int(va_days[0]) - int(tr_days[-1]) > int(EMBARGO_INTRA_TD), (
+                f"Intraday inner Purge violated: va_days[0]={va_days[0]}, tr_days[-1]={tr_days[-1]}, emb={EMBARGO_INTRA_TD}"
+            )
             va_idx = torch.tensor(va_days, device=device)
             te_idx = torch.tensor(test_t, device=device)
 
