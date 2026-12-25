@@ -34,7 +34,7 @@ for _p in (
     _QLIB_ROOT / "cn_limit_lab" / "t0_multi",
 ):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_data_hub.v2.micro_5m import MICRO_5M_CORE8_COLS
 from cn_data_hub.v2.query import HubStore

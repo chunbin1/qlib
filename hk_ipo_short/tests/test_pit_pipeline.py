@@ -637,6 +637,46 @@ def test_m6_halted_short_resumption_buyout_squeeze_and_multi_month_borrow_fee() 
     assert np.isfinite(te_clean).all()
     assert np.array_equal(te_clean, te_poison)
 
+    # Verify `05_train_transformer` fold & live bootstrap masks also purge cross-boundary resumptions
+    m05_tf = _load_mod("hk_m05_purge", "05_train_transformer.py")
+    tf_df = pd.DataFrame(
+        [
+            # 0: clean train row (exits before val_start 2021-06-15) -> kept in tr_mask
+            {"date": pd.Timestamp("2021-04-15"), "exit_date_20d": "2021-05-20", "liquid": True, "is_shortable": 1, "target_clip": -0.05},
+            # 1: suspended train row resuming inside val window (>= 2021-06-15) -> MUST be purged from tr_mask!
+            {"date": pd.Timestamp("2021-04-28"), "exit_date_20d": "2021-08-10", "liquid": True, "is_shortable": 1, "target_clip": 0.35},
+            # 2: clean val row (exits before test_start 2022-01-01) -> kept in va_mask
+            {"date": pd.Timestamp("2021-10-15"), "exit_date_20d": "2021-11-18", "liquid": True, "is_shortable": 1, "target_clip": -0.02},
+            # 3: suspended val row resuming inside test year (>= 2022-01-01) -> MUST be purged from va_mask!
+            {"date": pd.Timestamp("2021-11-10"), "exit_date_20d": "2022-02-20", "liquid": True, "is_shortable": 1, "target_clip": 0.35},
+            # 4: test row -> kept in te_mask
+            {"date": pd.Timestamp("2022-01-10"), "exit_date_20d": "2022-02-10", "liquid": True, "is_shortable": 1, "target_clip": np.nan},
+        ]
+    )
+    tr_m, va_m, te_m = m05_tf.build_transformer_fold_masks(
+        tf_df,
+        np.ones(len(tf_df), dtype=bool),
+        train_end=pd.Timestamp("2021-05-01"),
+        val_start=pd.Timestamp("2021-06-15"),
+        val_end=pd.Timestamp("2021-11-15"),
+        test_start=pd.Timestamp("2022-01-01"),
+        test_end=pd.Timestamp("2022-12-31"),
+    )
+    assert list(tr_m) == [True, False, False, False, False]
+    assert list(va_m) == [False, False, True, False, False]
+    assert list(te_m) == [False, False, False, False, True]
+
+    # Live bootstrap masks as of 2022-01-05 (`val_end=2021-11-21`, `val_start=2021-07-09`, `train_end=2021-05-25`)
+    tr_live_m, va_live_m = m05_tf.build_transformer_live_masks(
+        tf_df,
+        np.ones(len(tf_df), dtype=bool),
+        latest_dt=pd.Timestamp("2022-01-05"),
+    )
+    # Row 1 exits 2021-08-10 >= val_start (2021-07-09) -> purged from tr_live_m;
+    # Row 3 exits 2022-02-20 > latest_dt (2022-01-05) -> purged from va_live_m!
+    assert list(tr_live_m) == [True, False, False, False, False]
+    assert list(va_live_m) == [False, False, True, False, False]
+
 
 if __name__ == "__main__":
     test_non_dec31_annual_report_lag_is_95_days()

@@ -15,9 +15,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+try:
+    import qlib as _compiled_qlib  # noqa: F401 — resolve compiled editable qlib before appending worktree root
+except Exception:
+    pass
+
 _QLIB_ROOT = Path(__file__).resolve().parents[3]
 if str(_QLIB_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_ROOT))
+    sys.path.append(str(_QLIB_ROOT))
 
 from cn_limit_lab.micro_limit.micro_limit_engine import FastMarketStore, calc_buy_lot_qty, calc_sell_lot_qty
 from cn_limit_lab.stage6.engine import (

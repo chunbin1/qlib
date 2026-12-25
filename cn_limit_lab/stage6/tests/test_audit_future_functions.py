@@ -22,6 +22,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+try:
+    import qlib as _compiled_qlib  # noqa: F401 — resolve compiled editable qlib before appending worktree root
+except Exception:
+    pass
+
 _QLIB_ROOT = Path(__file__).resolve().parents[3]
 for _p in (
     _QLIB_ROOT,
@@ -30,12 +35,13 @@ for _p in (
     _QLIB_ROOT / "cn_limit_lab" / "t0_multi",
 ):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_limit_lab.catalyst.catalyst_engine import (
     AccountSimConfig as CatAccountSimConfig,
     CatalystStore,
     PortfolioConfig as CatPortfolioConfig,
+    load_m5_c_0935_panel,
     run_catalyst_lot_backtest,
 )
 from cn_limit_lab.catalyst.evaluate_catalyst_final import evaluate_hithink_5y_ths_industry
@@ -674,3 +680,65 @@ def test_m2_track_h2_morning_auction_rejects_0925_open_and_executes_at_0935_m5()
     )
     # SZ300002 bought @ 10.0 -> closes @ 11.0 (+10% = 110,000 RMB)
     assert float(res_miss["daily"]["nav_rmb"].loc[cal[1]]) == pytest.approx(110_000.0, abs=1.0)
+
+    # 4) [CR P1] Held stock MUST NOT be rotation-sold backward in time at 09:25 `raw_open` due to a
+    #    challenger's 09:25 `auc_boost`!
+    #    Day 0 -> Day 1 open: buys SZ300001 @ 10.0 (`score=0.80 > 0.75`).
+    #    Day 1 close: SZ300001 still ranks #1 on pure T-1 close (`0.80 > 0.75`), so 09:25 open cannot know
+    #    to sell SZ300001 before 09:25 finishes. On Day 2, SZ300001 gaps to 15.0 at 09:25 open and crashes
+    #    to 8.0 at close, while SZ300002 receives `auc_boost = +0.20` (`0.75 + 0.20 = 0.95 > 0.80`) at 09:25.
+    #    SZ300001 MUST NOT escape at Day 2's 09:25 open (15.0)!
+    store_rot = _build_synthetic_catalyst_store(cal, codes)
+    store_rot.raw_open.loc[cal[2], "SZ300001"] = 15.0
+    store_rot.adj_open.loc[cal[2], "SZ300001"] = 15.0
+    store_rot.raw_close.loc[cal[2], "SZ300001"] = 8.0
+    store_rot.adj_close.loc[cal[2], "SZ300001"] = 8.0
+    m5_rot = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
+    m5_rot.loc[cal[2], "SZ300001"] = 14.0
+    auc_rot = pd.DataFrame(0.0, index=cal, columns=codes, dtype="float32")
+    auc_rot.loc[cal[2], "SZ300002"] = 0.20
+    res_rot = run_catalyst_lot_backtest(
+        store_rot,
+        scores,
+        elig,
+        elig,
+        CatPortfolioConfig(top_k=1, n_drop=1, hold_thresh=1, rebal_freq=1, max_per_ind=0),
+        CatAccountSimConfig(
+            capital=100_000.0,
+            start_date=str(cal[0].date()),
+            end_date=str(cal[2].date()),
+            slip_rt_bps=0.0,
+            buy_comm_rate=0.0,
+            sell_comm_rate=0.0,
+            min_comm=0.0,
+            stamp_duty=0.0,
+            cash_yield_annual=0.0,
+        ),
+        morning_auction_boost_t=auc_rot,
+        morning_exec_raw_px_t=m5_rot,
+    )
+    assert res_rot["stats"]["sell_trades"] == 0
+    assert float(res_rot["daily"]["nav_rmb"].loc[cal[2]]) == pytest.approx(80_000.0, abs=1.0)
+
+
+def test_load_m5_c_0935_panel_handles_unsorted_codes(tmp_path: Path) -> None:
+    """[CR P2] `load_m5_c_0935_panel` must map columns accurately even when `codes` is not lexicographically sorted."""
+    cal = pd.bdate_range("2025-02-03", periods=3)
+    unsorted_codes = ["SZ300999", "SH600001", "SZ000002"]
+    silver_dir = tmp_path / "silver" / "micro_5m_daily"
+    silver_dir.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {"date": cal[1], "code": "SZ300999", "m5_c_0935": 33.5},
+            {"date": cal[1], "code": "SH600001", "m5_c_0935": 11.2},
+            {"date": cal[1], "code": "SZ000002", "m5_c_0935": 22.8},
+        ]
+    ).to_parquet(silver_dir / "year=2025.parquet", index=False)
+
+    panel = load_m5_c_0935_panel(cal, unsorted_codes, hub_root=tmp_path)
+    assert panel is not None
+    assert list(panel.columns) == unsorted_codes
+    assert float(panel.loc[cal[1], "SZ300999"]) == pytest.approx(33.5, rel=1e-5)
+    assert float(panel.loc[cal[1], "SH600001"]) == pytest.approx(11.2, rel=1e-5)
+    assert float(panel.loc[cal[1], "SZ000002"]) == pytest.approx(22.8, rel=1e-5)
+

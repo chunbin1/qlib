@@ -1428,20 +1428,11 @@ def load_m5_c_0935_panel(
             all_5m = pd.concat(parts, ignore_index=True)
             n_cal, n_st = len(cal), len(codes)
             out = np.full((n_cal, n_st), np.nan, dtype=np.float32)
-            cal_ns = cal.values.astype("datetime64[ns]").astype(np.int64)
-            codes_np = np.asarray(codes, dtype=str)
-            d_ns = all_5m["date"].values.astype("datetime64[ns]").astype(np.int64)
-            c_raw = all_5m["code"].astype(str).to_numpy(dtype=str)
-            d_idx = np.searchsorted(cal_ns, d_ns)
-            c_idx = np.searchsorted(codes_np, c_raw)
-            valid = (
-                (d_idx >= 0)
-                & (d_idx < n_cal)
-                & (cal_ns[np.clip(d_idx, 0, max(n_cal - 1, 0))] == d_ns)
-                & (c_idx >= 0)
-                & (c_idx < n_st)
-                & (codes_np[np.clip(c_idx, 0, max(n_st - 1, 0))] == c_raw)
-            )
+            cal_idx = pd.DatetimeIndex(cal).tz_localize(None)
+            codes_idx = pd.Index(codes, dtype="object")
+            d_idx = cal_idx.get_indexer(pd.to_datetime(all_5m["date"]).dt.tz_localize(None))
+            c_idx = codes_idx.get_indexer(all_5m["code"].astype(str))
+            valid = (d_idx >= 0) & (c_idx >= 0)
             if valid.any():
                 vals = pd.to_numeric(all_5m["m5_c_0935"], errors="coerce").to_numpy(dtype=np.float32, copy=False)
                 out[d_idx[valid], c_idx[valid]] = vals[valid]
@@ -1786,20 +1777,26 @@ def run_catalyst_lot_backtest(
             buy_trades += 1
             return True
 
-        # Strictly causal decision from day t - 1 close!
+        # Strictly causal decision:
+        #   - Sells at 09:25 Open (Steps A/B/B2/C) use PURE `t - 1` close signals (`sig_sell_prev` / `elig_sell_prev`),
+        #     NEVER peeking day `t` 09:25 `auc_boost_np[t]` or 09:35 `has_0935_t`!
+        #   - Buys at 09:35 `m5_c_0935` (Steps D/E when `use_morning_auction=True`, or 09:25 Open when False)
+        #     use `sig_buy` / `elig_buy`.
         if t > 0 and pre_nav > 1e-6:
-            sig_prev = score_np[t - 1].copy()
+            sig_sell_prev = score_np[t - 1]
+            elig_sell_prev = buy_elig_np[t - 1]
+            sig_buy = sig_sell_prev.copy()
             if auc_boost_np is not None:
                 # Stocks missing 09:35 intraday price cannot enjoy 09:25 auction boost or execute at 09:25 open
-                sig_prev = sig_prev + np.where(has_0935_t, auc_boost_np[t], 0.0)
-            elig_prev = buy_elig_np[t - 1]
-            if use_morning_auction:
-                elig_prev = elig_prev & has_0935_t
+                sig_buy = sig_buy + np.where(has_0935_t, auc_boost_np[t], 0.0)
+            elig_buy = (elig_sell_prev & has_0935_t) if use_morning_auction else elig_sell_prev
             hold_elig_prev = hold_elig_np[t - 1]
             ind_prev_day = ind_np[t - 1]
             target_exp = float(exp_np[t - 1])
             target_etf = str(etf_choice_arr[t - 1])
-            has_signal = bool(np.any(elig_prev & np.isfinite(sig_prev)))
+            has_sell_signal = bool(np.any(elig_sell_prev & np.isfinite(sig_sell_prev)))
+            has_buy_signal = bool(np.any(elig_buy & np.isfinite(sig_buy)))
+            has_signal = has_sell_signal or has_buy_signal
 
             target_eq_budget = pre_nav * target_exp
             target_def_budget = pre_nav * max(0.0, 1.0 - target_exp) if target_etf in etf_adj_shares else 0.0
@@ -1826,21 +1823,24 @@ def run_catalyst_lot_backtest(
                     _exec_sell(j, adj_shares[j])
             elif has_signal or held_idxs:
                 # Always execute hard hold-ineligible (e.g. ST / trailing-stop breach) daily;
-                # execute rotation drops on rebal_mask_all[t-1] (or when slots are empty)
-                do_rotate = has_signal and (bool(rebal_mask_all[t - 1]) or len(held_idxs) == 0)
+                # execute 09:25 rotation drops strictly on pure t-1 close signals (`do_rotate_sell`),
+                # and execute 09:35 (or 09:25 standard) slot fills on `do_rotate_buy`!
+                rebal_due = bool(rebal_mask_all[t - 1]) or len(held_idxs) == 0
+                do_rotate_sell = has_sell_signal and rebal_due
+                do_rotate_buy = has_buy_signal and rebal_due
 
-                # Causal pre-sell affordability filter at t-1 close
+                # Causal pre-sell affordability filter strictly at t-1 close (zero day-t 09:25/09:35 info!)
                 top_k_cap = p_cfg.top_k
                 slot_budget_est = target_eq_budget / max(top_k_cap, 1)
-                buy_elig_eff = elig_prev.copy()
+                buy_elig_sell_eff = elig_sell_prev.copy()
                 held_set_tmp = set(held_idxs)
                 prev_rc = raw_close_np[t - 1]
                 causal_rc = np.where(np.isfinite(prev_rc) & (prev_rc > 0.0), prev_rc, last_raw_close)
-                cand_idxs = np.where(elig_prev & np.isfinite(sig_prev))[0]
-                if len(cand_idxs) > 0:
-                    sc_c = sig_prev[cand_idxs]
-                    top_check_n = min(len(cand_idxs), top_k_cap + p_cfg.n_drop + 25)
-                    top_order = cand_idxs[np.lexsort((cand_idxs, -sc_c))[:top_check_n]]
+                cand_sell_idxs = np.where(elig_sell_prev & np.isfinite(sig_sell_prev))[0]
+                if len(cand_sell_idxs) > 0:
+                    sc_c = sig_sell_prev[cand_sell_idxs]
+                    top_check_n = min(len(cand_sell_idxs), top_k_cap + p_cfg.n_drop + 25)
+                    top_order = cand_sell_idxs[np.lexsort((cand_sell_idxs, -sc_c))[:top_check_n]]
                     for j_c in top_order:
                         j_ci = int(j_c)
                         if j_ci in held_set_tmp:
@@ -1852,28 +1852,27 @@ def run_catalyst_lot_backtest(
                         min_notl = min_sh * px_est * (1.0 + slip_buy)
                         min_req = min_notl + max(cfg.min_comm, min_notl * cfg.buy_comm_rate)
                         if min_req > slot_budget_est + 1e-9:
-                            buy_elig_eff[j_ci] = False
+                            buy_elig_sell_eff[j_ci] = False
 
                 # Step A: Forced exit of holdings that breached trailing stop / ST / financial risk at t-1 close
                 forced_sells = [j for j in held_idxs if (hold_days[j] >= 1) and (not hold_elig_prev[j])]
                 surviving = [j for j in held_idxs if j not in set(forced_sells)]
 
-                # Step B: Buffer or Cascade rotation drops of unlocked worst-ranked holdings
-                # CRITICAL: Rank across ALL `hold_elig_prev` stocks (NOT `buy_elig_eff`) so transient industry-gate
-                # boundary shifts on `buy_elig` never force premature liquidation of high-scoring held positions!
+                # Step B: Buffer or Cascade rotation drops of unlocked worst-ranked holdings at 09:25 Open
+                # Strictly uses `sig_sell_prev` and `buy_elig_sell_eff` (`<= t-1` close only!)
                 rot_sells: list[int] = []
-                if do_rotate and p_cfg.hold_buffer > 0:
-                    hold_valid = np.where(hold_elig_prev & np.isfinite(sig_prev))[0]
-                    ranked_all = _rank_desc_indices([int(j) for j in hold_valid], sig_prev, codes)
+                if do_rotate_sell and p_cfg.hold_buffer > 0:
+                    hold_valid = np.where(hold_elig_prev & np.isfinite(sig_sell_prev))[0]
+                    ranked_all = _rank_desc_indices([int(j) for j in hold_valid], sig_sell_prev, codes)
                     rk_map = {j_idx: r_i + 1 for r_i, j_idx in enumerate(ranked_all)}
                     for j_s in surviving:
                         if hold_days[j_s] >= p_cfg.hold_thresh and rk_map.get(j_s, 10**9) > p_cfg.hold_buffer:
                             rot_sells.append(j_s)
-                elif do_rotate and p_cfg.n_drop > 0:
-                    unheld_eff = [int(j) for j in np.where(buy_elig_eff & np.isfinite(sig_prev))[0] if int(j) not in held_set_tmp]
-                    unheld_eff_ranked = _rank_desc_indices(unheld_eff, sig_prev, codes)
+                elif do_rotate_sell and p_cfg.n_drop > 0:
+                    unheld_eff = [int(j) for j in np.where(buy_elig_sell_eff & np.isfinite(sig_sell_prev))[0] if int(j) not in held_set_tmp]
+                    unheld_eff_ranked = _rank_desc_indices(unheld_eff, sig_sell_prev, codes)
                     unlocked = [j for j in surviving if hold_days[j] >= p_cfg.hold_thresh]
-                    worst_unlocked = _rank_worst_unlocked(unlocked, sig_prev, hold_days, codes)
+                    worst_unlocked = _rank_worst_unlocked(unlocked, sig_sell_prev, hold_days, codes)
                     open_slots_after_force = max(0, top_k_cap - len(surviving))
                     best_avail_idx = open_slots_after_force
                     for j_w in worst_unlocked:
@@ -1881,7 +1880,7 @@ def run_catalyst_lot_backtest(
                             break
                         if best_avail_idx < len(unheld_eff_ranked):
                             cand_j = unheld_eff_ranked[best_avail_idx]
-                            if (not np.isfinite(sig_prev[j_w])) or (float(sig_prev[cand_j]) > float(sig_prev[j_w])):
+                            if (not np.isfinite(sig_sell_prev[j_w])) or (float(sig_sell_prev[cand_j]) > float(sig_sell_prev[j_w])):
                                 rot_sells.append(j_w)
                                 best_avail_idx += 1
 
@@ -1894,7 +1893,7 @@ def run_catalyst_lot_backtest(
                     _exec_sell(j, adj_shares[j])
 
                 # Step B2: Optional Weekly Equal-Weight Rebalancing Harvest (trim spike winners > (1+band)*slot_tgt!)
-                if do_rotate and p_cfg.ew_harvest_band > 0.0:
+                if do_rotate_sell and p_cfg.ew_harvest_band > 0.0:
                     rem_h0 = [int(j) for j in np.where(adj_shares > 1e-12)[0]]
                     if rem_h0 and target_eq_budget > 1e-6:
                         slot_tgt = target_eq_budget / max(top_k_cap, len(rem_h0))
@@ -1927,11 +1926,12 @@ def run_catalyst_lot_backtest(
                     cur_rem_eq = float(np.sum(adj_shares[rem_held] * exec_mark_px[rem_held])) if rem_held else 0.0
 
                 # Step D: Fill open slots up to top_k_cap (enforcing industry cap `max_per_ind` from t-1 PIT industry!)
+                cand_buy_idxs = np.where(elig_buy & np.isfinite(sig_buy))[0]
                 buy_slots = max(0, top_k_cap - len(rem_held))
-                if do_rotate and buy_slots > 0 and len(cand_idxs) > 0 and cash > 1e-6:
+                if (do_rotate_buy or (has_buy_signal and len(rem_held) == 0)) and buy_slots > 0 and len(cand_buy_idxs) > 0 and cash > 1e-6:
                     rem_set = set(rem_held)
-                    unheld_all = [int(j) for j in cand_idxs if int(j) not in rem_set]
-                    unheld_ranked = _rank_desc_indices(unheld_all, sig_prev, codes)
+                    unheld_all = [int(j) for j in cand_buy_idxs if int(j) not in rem_set]
+                    unheld_ranked = _rank_desc_indices(unheld_all, sig_buy, codes)
 
                     ind_counts: dict[int, int] = {}
                     for j_h in rem_held:
@@ -1963,19 +1963,19 @@ def run_catalyst_lot_backtest(
                                 ind_counts[ih] = ind_counts.get(ih, 0) + 1
 
                 # Step E: Top up held positions if exposure increased OR on ew_harvest rebalance
-                if (exposure_s is not None or (do_rotate and p_cfg.ew_harvest_band > 0.0)) and cash > 1e-6:
+                if (exposure_s is not None or (do_rotate_buy and p_cfg.ew_harvest_band > 0.0)) and cash > 1e-6:
                     rem_held = [int(j) for j in np.where(adj_shares > 1e-12)[0]]
                     cur_rem_eq = float(np.sum(adj_shares[rem_held] * buy_mark_px[rem_held])) if rem_held else 0.0
                     if (
                         (target_eq_budget - cur_rem_eq > pre_nav * cfg.exposure_deadband)
-                        or (do_rotate and p_cfg.ew_harvest_band > 0.0)
+                        or (do_rotate_buy and p_cfg.ew_harvest_band > 0.0)
                     ) and rem_held:
                         tgt_per = target_eq_budget / len(rem_held)
                         for j in rem_held:
                             if not can_buy[j]:
                                 continue
                             cur_vj = adj_shares[j] * buy_mark_px[j]
-                            thresh_add = tgt_per * p_cfg.ew_harvest_band if (do_rotate and p_cfg.ew_harvest_band > 0.0) else 1000.0
+                            thresh_add = tgt_per * p_cfg.ew_harvest_band if (do_rotate_buy and p_cfg.ew_harvest_band > 0.0) else 1000.0
                             need_v = tgt_per - cur_vj
                             if need_v > max(1500.0, thresh_add):
                                 _exec_buy(j, min(need_v, cash))

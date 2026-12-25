@@ -36,7 +36,7 @@ _CAT_DIR = _QLIB_ROOT / "cn_limit_lab" / "catalyst"
 _T0_DIR = _QLIB_ROOT / "cn_limit_lab" / "t0_multi"
 for _p in (_QLIB_ROOT, _MICRO_DIR, _CAT_DIR, _T0_DIR):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.micro_limit.hub_v2_loader import (

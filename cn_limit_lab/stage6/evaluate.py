@@ -47,7 +47,7 @@ for _p in (
     _QLIB_ROOT / "cn_limit_lab" / "t0_multi",
 ):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_limit_lab.micro_limit.micro_limit_engine import cs_rank_pct_np, cs_zscore_np, precompute_daily_orders
 from cn_limit_lab.micro_limit.run_axis_c_asymmetry import (
