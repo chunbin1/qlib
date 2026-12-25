@@ -117,3 +117,40 @@ class TushareProvider(BaseProvider):
         cal = pro.trade_cal(exchange="SSE", start_date=self._ymd(start), end_date=self._ymd(end), is_open="1")
         days = [f"{str(d)[:4]}-{str(d)[4:6]}-{str(d)[6:]}" for d in cal["cal_date"]]
         return sorted(days)
+
+    def fetch_namechange(
+        self,
+        ts_code: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> pd.DataFrame:
+        """Fetch full-market (SH60/SH68/SZ00/SZ30/BJ) PIT stock namechange intervals via ``pro.namechange``."""
+        pro = self._client()
+        params: dict[str, Any] = {}
+        if ts_code:
+            params["ts_code"] = ts_code if "." in str(ts_code) else _to_ts(str(ts_code))
+        if start_date:
+            params["start_date"] = self._ymd(str(start_date))
+        if end_date:
+            params["end_date"] = self._ymd(str(end_date))
+        df = pro.namechange(**params)
+        cols = ["code", "ts_code", "name", "start_date", "end_date", "change_reason"]
+        if df is None or df.empty:
+            return pd.DataFrame(columns=cols)
+        out = df.copy()
+        if "ts_code" in out.columns:
+            out["code"] = [
+                normalize_code(str(v)) if pd.notna(v) and str(v).strip() else None
+                for v in out["ts_code"]
+            ]
+        elif "code" in out.columns:
+            out["code"] = [
+                normalize_code(str(v)) if pd.notna(v) and str(v).strip() else None
+                for v in out["code"]
+            ]
+            out["ts_code"] = [_to_ts(c) if c else None for c in out["code"]]
+        for col in ("name", "start_date", "end_date", "change_reason"):
+            if col not in out.columns:
+                out[col] = None
+        out = out.dropna(subset=["code", "start_date"]).reset_index(drop=True)
+        return out[cols]

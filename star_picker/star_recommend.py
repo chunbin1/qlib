@@ -43,6 +43,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cn_data_hub.calendar import cn_now  # noqa: E402
+from cn_data_hub.universe import is_st_name  # noqa: E402
+from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges  # noqa: E402
 import train_star_lgb_experiments as lgb_exp  # noqa: E402
 from update_star_data import update_star_data  # noqa: E402
 
@@ -424,6 +427,96 @@ def extend_star_rolling_preds(
     return sorted(all_ext_dates)
 
 
+def resolve_star_is_st(
+    codes: pd.Index | list[str],
+    target_ts: pd.Timestamp,
+    names: dict[str, str],
+    *,
+    data_dir: Path | None = None,
+    namechange_sources: Any = None,
+    is_st_panel: pd.DataFrame | None = None,
+    now_ts: pd.Timestamp | None = None,
+) -> pd.Series:
+    """Resolve strictly PIT ``is_st`` flags for STAR Market stocks on ``target_ts``.
+
+    Priority:
+      1. Explicit ``is_st_panel`` when supplied.
+      2. Full-market / SSE namechange tables (``namechange.parquet``, ``sh_change_name.parquet``)
+         via ``build_pit_st_panel_from_namechanges`` (zero look-ahead on historical dates).
+      3. Current exchange stock names (``is_st_name``) ONLY when ``target_ts >= now_ts`` (live date),
+         never projecting future live ``*ST`` names backward onto historical replay dates!
+    """
+    code_idx = pd.Index([str(c) for c in codes])
+    out = pd.Series(False, index=code_idx, dtype=bool)
+    covered: set[str] = set()
+    norm_target = pd.Timestamp(target_ts).tz_localize(None).normalize()
+    eff_now = (
+        pd.Timestamp(now_ts).tz_localize(None).normalize()
+        if now_ts is not None
+        else pd.Timestamp(cn_now().date())
+    )
+
+    if is_st_panel is not None and not is_st_panel.empty:
+        p = is_st_panel.copy()
+        p.index = pd.to_datetime(p.index).tz_localize(None)
+        if norm_target in p.index:
+            common = code_idx.intersection(p.columns)
+            if len(common) > 0:
+                out.loc[common] = p.loc[norm_target, common].fillna(False).astype(bool)
+                covered.update(str(c) for c in common)
+
+    sources: list[Any] = []
+    if namechange_sources is not None:
+        sources = [namechange_sources] if isinstance(namechange_sources, (str, Path, pd.DataFrame)) else list(namechange_sources)
+    elif data_dir is not None:
+        st_dir = Path(data_dir).expanduser() / "small_cap_cache" / "st_snapshots"
+        sources = [p for p in (st_dir / "namechange.parquet", st_dir / "sh_change_name.parquet") if p.is_file()]
+
+    if sources:
+        st_df, nc_cov = build_pit_st_panel_from_namechanges(
+            pd.DatetimeIndex([norm_target]),
+            list(code_idx),
+            sources,
+            enable_price_fallback=False,
+            return_covered_codes=True,
+        )
+        for c in nc_cov:
+            if c not in covered and c in out.index:
+                out.loc[c] = bool(st_df.at[norm_target, c])
+                covered.add(c)
+
+    # Overlay live exchange names ONLY on live date (target_ts >= now_ts); zero backward leak on historical dates!
+    if norm_target >= eff_now:
+        for c in code_idx:
+            if c not in covered:
+                out.loc[c] = is_st_name(names.get(c, ""))
+    return out
+
+
+def apply_star_hard_filters(out_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Enforce hard ``~is_st`` filter across STAR Liq30, Liq50, and STAR-Plus rankings."""
+    df = out_df.copy()
+    is_st_mask = df["is_st"].fillna(False).astype(bool) if "is_st" in df.columns else pd.Series(False, index=df.index)
+    df["is_st"] = is_st_mask
+    non_st = ~is_st_mask
+
+    df["in_liq30"] = df["in_liq30"].fillna(False).astype(bool) & non_st
+    df["in_liq50"] = df["in_liq50"].fillna(False).astype(bool) & non_st
+
+    safe_liq30 = df[df["in_liq30"] & df["is_mine_safe"] & non_st].sort_values("mom60_sharpe", ascending=False)
+    rank_liq30 = {code: idx + 1 for idx, code in enumerate(safe_liq30["code"])}
+    df["rank_liq30"] = df["code"].map(rank_liq30)
+
+    safe_liq50 = df[df["in_liq50"] & df["is_mine_safe"] & non_st].sort_values("mom60_sharpe", ascending=False)
+    rank_liq50 = {code: idx + 1 for idx, code in enumerate(safe_liq50["code"])}
+    df["rank_liq50"] = df["code"].map(rank_liq50)
+
+    eligible_plus = df["star_plus_score"].where(non_st)
+    df["rank_star_plus"] = eligible_plus.rank(ascending=False, method="first")
+    df = df.sort_values(["rank_liq30", "mom60_sharpe"], ascending=[True, False], na_position="last")
+    return df, safe_liq30, safe_liq50
+
+
 def generate_picks(
     out_dir: Path,
     target_date: str | None = None,
@@ -575,16 +668,18 @@ def generate_picks(
     mom60_day = mom60_raw.loc[target_ts].reindex(day_feats.index)
     roc60_pct = ((c_ff / c_ff.shift(60) - 1.0) * 100.0).loc[target_ts].reindex(day_feats.index)
 
+    is_st_s = resolve_star_is_st(day_feats.index, target_ts, names, data_dir=data_dir)
     out_df = pd.DataFrame(
         {
             "code": day_feats.index,
             "name": [names.get(c, "") for c in day_feats.index],
+            "is_st": is_st_s.values,
             "close": raw_px.round(2).values,
             "change_pct": chg_1d.round(2).values,
             "amount_20d_wan": amt20_wan.round(1).values,
             "liq_pct": liq_pct.round(4).values,
-            "in_liq30": ((liq_pct >= 0.70) & (~is_suspended)).values,
-            "in_liq50": ((liq_pct >= 0.50) & (~is_suspended)).values,
+            "in_liq30": ((liq_pct >= 0.70) & (~is_suspended) & (~is_st_s)).values,
+            "in_liq50": ((liq_pct >= 0.50) & (~is_suspended) & (~is_st_s)).values,
             "lgb_score": lgb_pure_scores.round(5).values,
             "tr_score": tr_aligned.round(5).values,
             "star_plus_score": lgb_plus_scores.round(5).values,
@@ -604,17 +699,8 @@ def generate_picks(
         ),
     )
 
-    # Compute primary strategy rank (Liq30 + MineSafe -> sorted by mom60_sharpe)
-    safe_liq30 = out_df[out_df["in_liq30"] & out_df["is_mine_safe"]].sort_values("mom60_sharpe", ascending=False)
-    rank_liq30 = {code: idx + 1 for idx, code in enumerate(safe_liq30["code"])}
-    out_df["rank_liq30"] = out_df["code"].map(rank_liq30)
-
-    safe_liq50 = out_df[out_df["in_liq50"] & out_df["is_mine_safe"]].sort_values("mom60_sharpe", ascending=False)
-    rank_liq50 = {code: idx + 1 for idx, code in enumerate(safe_liq50["code"])}
-    out_df["rank_liq50"] = out_df["code"].map(rank_liq50)
-
-    out_df["rank_star_plus"] = out_df["star_plus_score"].rank(ascending=False, method="first").astype(int)
-    out_df = out_df.sort_values(["rank_liq30", "mom60_sharpe"], ascending=[True, False], na_position="last")
+    # Hard ~is_st filter & primary strategy ranks (Liq30/Liq50 + MineSafe + ~is_st -> sorted by mom60_sharpe)
+    out_df, safe_liq30, safe_liq50 = apply_star_hard_filters(out_df)
 
     star50_info = fetch_star50_latest(skip_fetch=skip_fetch)
 
@@ -639,6 +725,7 @@ def generate_picks(
         "breadth20_pct": round(breadth20 * 100.0, 1),
         "star50": star50_info,
         "total_stocks": int(len(out_df)),
+        "st_filtered_count": int(out_df["is_st"].sum()),
         "liq30_count": int(out_df["in_liq30"].sum()),
         "liq30_safe_count": int(len(safe_liq30)),
         "liq50_safe_count": int(len(safe_liq50)),

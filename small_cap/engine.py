@@ -7,7 +7,8 @@ Strictly causal execution:
   - Hard tradability locks:
       * Cannot BUY suspended (amount <= 0 or NaN) or limit-up stocks on T+1.
       * Cannot SELL suspended or limit-down stocks on T+1 (locked until tradable).
-      * Delisting force-close at final available trading bar close (optional haircut).
+      * Strictly causal delisting settlement after `max_consec_halted_days` (default 45)
+        consecutive halted trading days (zero look-ahead on final valid bar).
   - Supports daily risk-overlay target_exposure (e.g. 95%/50%/0%) and optional
     defensive rotation into CSI300 ETF proxy (SH000300) when micro-cap exposure < 1.0.
 """
@@ -165,6 +166,7 @@ def run_backtest(
     defensive_weights: pd.Series | None = None,
     defensive_ret: pd.Series | None = None,
     defensive_cost: float = 0.0005,
+    max_consec_halted_days: int = 45,
 ) -> dict[str, Any]:
     """Simulate causal T-close -> T+1-close portfolio with limit-up/down & suspension locks.
 
@@ -173,13 +175,15 @@ def run_backtest(
             computed strictly from information available at close of day T.
             Note: target_weights on day T are executed at close of day T+1!
         slip_rt_bps: round-trip slippage in bps (split half buy / half sell).
-        delist_haircut: optional extra loss (e.g. 0.20) when a held stock hits its final bar.
+        delist_haircut: optional extra loss (e.g. 0.20) when a held stock is settled after
+            being consecutively halted for `max_consec_halted_days` trading days.
         defensive_weights: optional Series of weight in defensive ETF (e.g. CSI300) computed on day T.
         defensive_ret: optional daily return Series of defensive ETF.
+        max_consec_halted_days: strictly causal consecutive halted trading days before settling
+            a held position as delisted (default 45; zero look-ahead scanning of future bars).
     """
     cal = panels.cal
     codes = panels.codes
-    code_to_idx = {c: i for i, c in enumerate(codes)}
 
     # Signal shift: target computed at close of T executes at close of T+1
     exec_target = target_weights.shift(1).reindex(index=cal, columns=codes).fillna(0.0)
@@ -203,13 +207,7 @@ def run_backtest(
     def_tgt_np = exec_def.values
     def_ret_np = defensive_ret.reindex(cal).fillna(0.0).values if defensive_ret is not None else np.zeros(len(cal))
 
-    # Last valid bar index per stock (to detect delisting)
-    valid_bar = np.isfinite(adj_close_np) & (amt_np > 0)
-    last_valid_idx = np.full(len(codes), -1, dtype=np.int32)
-    for j in range(len(codes)):
-        nz = np.where(valid_bar[:, j])[0]
-        if len(nz) > 0:
-            last_valid_idx[j] = int(nz[-1])
+    halted_thresh = max(1, int(max_consec_halted_days))
 
     slip_oneway = (slip_rt_bps / 10000.0) * 0.5
     buy_fee = 0.00011 + slip_oneway
@@ -219,6 +217,14 @@ def run_backtest(
     w_hold = np.zeros(n_stocks, dtype=np.float64)
     w_def = 0.0
     nav = 1.0
+
+    # Strictly causal consecutive-halted counter (warmed up strictly before start_i)
+    has_seen_valid = np.zeros(n_stocks, dtype=bool)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
+    for t_pre in range(start_i):
+        trad_pre = np.isfinite(adj_close_np[t_pre]) & (adj_close_np[t_pre] > 0) & np.isfinite(amt_np[t_pre]) & (amt_np[t_pre] > 0)
+        has_seen_valid |= trad_pre
+        consec_halted = np.where(trad_pre, 0, np.where(has_seen_valid, consec_halted + 1, 0))
 
     nav_arr = np.ones(end_i - start_i + 1, dtype=np.float64)
     turn_arr = np.zeros(end_i - start_i + 1, dtype=np.float64)
@@ -239,18 +245,21 @@ def run_backtest(
                 w_hold = w_hold * (1.0 + r_stock) / gross
                 w_def = w_def * (1.0 + float(def_ret_np[t])) / gross
 
-        # 2. Force-close any held stock hitting its final trading bar (delisting)
+        tradable = np.isfinite(amt_np[t]) & (amt_np[t] > 0) & np.isfinite(adj_close_np[t]) & (adj_close_np[t] > 0)
+        has_seen_valid |= tradable
+        consec_halted = np.where(tradable, 0, np.where(has_seen_valid, consec_halted + 1, 0))
+
+        # 2. Strictly causal delisting settlement after >= max_consec_halted_days consecutive halted days
         delist_cost = 0.0
         held_idx = np.where(w_hold > 1e-8)[0]
         for j in held_idx:
-            if t >= last_valid_idx[j]:
+            if consec_halted[j] >= halted_thresh:
                 delist_cost += w_hold[j] * (sell_fee + delist_haircut)
                 w_hold[j] = 0.0
 
-        # 3. Execute target rebalance at close of day t with A-share tradability locks
+        # 3. Execute target rebalance at close of day t with A-share tradability locks (no future last_valid_idx peek!)
         w_tgt = tgt_np[t]
-        tradable = np.isfinite(amt_np[t]) & (amt_np[t] > 0)
-        can_buy = tradable & (~lim_up_np[t]) & (t < last_valid_idx)
+        can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
 
         # Compute locked positions (cannot sell today)

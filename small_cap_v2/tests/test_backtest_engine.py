@@ -675,10 +675,19 @@ def test_cash_lot_corporate_action_split_invariance() -> None:
 
 
 def test_delisting_force_close_with_haircut_and_no_end_of_calendar_false_trigger() -> None:
-    """Delisted stock incurs delist_haircut on final valid bar; healthy stocks at calendar end do NOT."""
+    """[H-3] Strictly causal delisting settlement after ``max_consec_halted_days`` consecutive halted days.
+
+    Verifies:
+      1. On the final valid trading day (Day 6), the engine does NOT peek at future delisting:
+         no premature force-close on Day 6, limit-down/T+1 locks still hold, and buys are NOT banned.
+      2. After exactly ``max_consec_halted_days`` consecutive halted days (Days 7..11 when threshold=5),
+         the held position is settled with ``delist_haircut``.
+      3. Healthy stocks (or stocks halted < threshold) at calendar end incur 0 delist closes.
+      4. Truncating the calendar prior to delisting yields bit-for-bit identical NAVs up to truncation date.
+    """
     codes = ["SH600001", "SH600002"]
-    panels = make_synthetic_panels(n_days=15, codes=codes, flat_prices=True, base_price=10.0)
-    # SH600001 delists after Day 6 (Days 7..14 are NaN / 0 volume); SH600002 stays listed through Day 14
+    panels = make_synthetic_panels(n_days=20, codes=codes, flat_prices=True, base_price=10.0)
+    # SH600001 trades through Day 6, then halts/delists from Day 7 onward (Days 7..19 are NaN / 0 volume)
     panels.amount_yuan.iloc[7:, 0] = 0.0
     panels.raw_open.iloc[7:, 0] = np.nan
     panels.raw_close.iloc[7:, 0] = np.nan
@@ -686,9 +695,9 @@ def test_delisting_force_close_with_haircut_and_no_end_of_calendar_false_trigger
     panels.adj_close.iloc[7:, 0] = np.nan
     panels._last_valid_idx = None
 
-    # Test 1: Hold SH600001 (delists at Day 6) with 20% haircut
+    # Test 1: Hold SH600001 with 20% haircut and max_consec_halted_days=5 -> settles on Day 11 (5th halted day: 7,8,9,10,11)
     w_del = pd.DataFrame(0.0, index=panels.cal, columns=codes)
-    w_del.iloc[1:10, 0] = 1.0
+    w_del.iloc[1:15, 0] = 1.0
     res_del = run_weight_backtest(
         panels,
         w_del,
@@ -701,14 +710,54 @@ def test_delisting_force_close_with_haircut_and_no_end_of_calendar_false_trigger
             sell_comm_rate=0.0,
             stamp_duty=0.0,
             delist_haircut=0.20,
-            delist_tail_guard=3,
+            max_consec_halted_days=5,
         ),
     )
     assert res_del["stats"]["delist_force_closes"] == 1
-    assert res_del["nav"].iloc[6] == pytest.approx(0.80, abs=1e-9)
-    assert res_del["stock_exposure"].iloc[6] == pytest.approx(0.0, abs=1e-9)
+    # On final valid bar (Day 6) and halted days 1..4 (Days 7..10), still held at last valid mark (no look-ahead!)
+    assert res_del["nav"].iloc[6] == pytest.approx(1.0, abs=1e-9)
+    assert res_del["stock_exposure"].iloc[6] == pytest.approx(1.0, abs=1e-9)
+    assert res_del["nav"].iloc[10] == pytest.approx(1.0, abs=1e-9)
+    # On 5th consecutive halted day (Day 11): settled with 20% haircut
+    assert res_del["nav"].iloc[11] == pytest.approx(0.80, abs=1e-9)
+    assert res_del["stock_exposure"].iloc[11] == pytest.approx(0.0, abs=1e-9)
 
-    # Test 2: Hold healthy SH600002 through the very last day of calendar with 20% haircut -> 0 delist closes!
+    # Test 2: Truncation invariance — truncating calendar at Day 8 produces identical NAV on Days 0..8
+    res_trunc = run_weight_backtest(
+        panels,
+        w_del,
+        WeightSimConfig(
+            exec_mode="NextOpen",
+            start_date=str(panels.cal[0].date()),
+            end_date=str(panels.cal[8].date()),
+            slip_rt_bps=0.0,
+            buy_comm_rate=0.0,
+            sell_comm_rate=0.0,
+            stamp_duty=0.0,
+            delist_haircut=0.20,
+            max_consec_halted_days=5,
+        ),
+    )
+    np.testing.assert_allclose(res_trunc["nav"].to_numpy(), res_del["nav"].iloc[:9].to_numpy(), atol=0.0, rtol=0.0)
+
+    # Test 3: Default threshold=45 -> short 13-day halt does NOT prematurely trigger delisting settlement
+    res_default45 = run_weight_backtest(
+        panels,
+        w_del,
+        WeightSimConfig(
+            exec_mode="NextOpen",
+            start_date=str(panels.cal[0].date()),
+            end_date=str(panels.cal[-1].date()),
+            slip_rt_bps=0.0,
+            buy_comm_rate=0.0,
+            sell_comm_rate=0.0,
+            stamp_duty=0.0,
+            delist_haircut=0.20,
+        ),
+    )
+    assert res_default45["stats"]["delist_force_closes"] == 0
+
+    # Test 4: Hold healthy SH600002 through the very last day of calendar with 20% haircut -> 0 delist closes!
     w_ok = pd.DataFrame(0.0, index=panels.cal, columns=codes)
     w_ok.iloc[:, 1] = 1.0
     res_ok = run_weight_backtest(
@@ -723,11 +772,150 @@ def test_delisting_force_close_with_haircut_and_no_end_of_calendar_false_trigger
             sell_comm_rate=0.0,
             stamp_duty=0.0,
             delist_haircut=0.20,
-            delist_tail_guard=3,
+            max_consec_halted_days=5,
         ),
     )
     assert res_ok["stats"]["delist_force_closes"] == 0
     assert res_ok["nav"].iloc[-1] == pytest.approx(1.0, abs=1e-9)
+
+
+def test_h3_no_last_valid_idx_peek_across_v1_v2_and_cash_lot_engines() -> None:
+    """[H-3] Buying on final valid bar is NOT banned, limit-down/T+1 locks are NOT bypassed on final valid bar,
+    and causal 45-day halt settlement works across small_cap/engine.py, NextClose, NextOpen, and cash_lot."""
+    from small_cap.engine import PanelStore, run_backtest as run_v1_backtest
+
+    codes = ["SH600001", "SH600002"]
+    n_days = 55
+    panels = make_synthetic_panels(n_days=n_days, codes=codes, flat_prices=True, base_price=10.0)
+    # SH600001 trades through Day 5 (limit-down on Day 5!), then halts from Day 6..54 (49 halted days -> settles on Day 50)
+    panels.limit_down_open.iloc[5, 0] = True
+    panels.limit_down_close.iloc[5, 0] = True
+    panels.amount_yuan.iloc[6:, 0] = 0.0
+    panels.raw_open.iloc[6:, 0] = np.nan
+    panels.raw_close.iloc[6:, 0] = np.nan
+    panels.adj_open.iloc[6:, 0] = np.nan
+    panels.adj_close.iloc[6:, 0] = np.nan
+    panels._last_valid_idx = None
+
+    # 1) Buy on Day 5 (final valid bar!) MUST succeed (zero future ban) and settle on Day 50 (45th halted day: 6..50)
+    w_buy_last = pd.DataFrame(0.0, index=panels.cal, columns=codes)
+    w_buy_last.iloc[4:, 0] = 1.0  # Signal on Day 4 -> executes on Day 5!
+    for mode in ("NextOpen", "NextClose"):
+        res_m = run_weight_backtest(
+            panels,
+            w_buy_last,
+            WeightSimConfig(
+                exec_mode=mode,
+                start_date=str(panels.cal[0].date()),
+                end_date=str(panels.cal[-1].date()),
+                slip_rt_bps=0.0,
+                buy_comm_rate=0.0,
+                sell_comm_rate=0.0,
+                stamp_duty=0.0,
+                delist_haircut=0.30,
+                max_consec_halted_days=45,
+            ),
+        )
+        # Bought on Day 5! Held through Days 5..49, settled on Day 50 (45th consecutive halted day)
+        assert res_m["stock_exposure"].iloc[5] == pytest.approx(1.0, abs=1e-9), f"{mode} banned buy on final bar!"
+        assert res_m["stock_exposure"].iloc[49] == pytest.approx(1.0, abs=1e-9)
+        assert res_m["stats"]["delist_force_closes"] == 1
+        assert res_m["stock_exposure"].iloc[50] == pytest.approx(0.0, abs=1e-9)
+        assert res_m["nav"].iloc[50] == pytest.approx(0.70, abs=1e-9)
+
+    # 2) Held stock hitting limit-down on Day 5 (final valid bar) with sell signal MUST stay locked on Day 5!
+    w_sell_ld = pd.DataFrame(0.0, index=panels.cal, columns=codes)
+    w_sell_ld.iloc[1:4, 0] = 1.0  # Bought on Day 2, target drops to 0 on Day 4 -> tries to sell on Day 5 (limit-down!)
+    res_ld = run_weight_backtest(
+        panels,
+        w_sell_ld,
+        WeightSimConfig(
+            exec_mode="NextOpen",
+            start_date=str(panels.cal[0].date()),
+            end_date=str(panels.cal[-1].date()),
+            slip_rt_bps=0.0,
+            buy_comm_rate=0.0,
+            sell_comm_rate=0.0,
+            stamp_duty=0.0,
+            delist_haircut=0.25,
+            max_consec_halted_days=45,
+        ),
+    )
+    assert res_ld["stock_exposure"].iloc[5] == pytest.approx(1.0, abs=1e-9)
+    assert res_ld["stats"]["limit_down_locks"] >= 1
+    assert res_ld["stats"]["delist_force_closes"] == 1
+    assert res_ld["nav"].iloc[50] == pytest.approx(0.75, abs=1e-9)
+
+    # 3) Legacy small_cap/engine.py matches exact same 45-day causal halt settlement
+    v1_store = PanelStore(
+        cal=panels.cal,
+        codes=codes,
+        raw_open=panels.raw_open,
+        raw_close=panels.raw_close,
+        raw_high=panels.raw_high,
+        raw_low=panels.raw_low,
+        adj_close=panels.adj_close,
+        adj_ret=panels.adj_ret,
+        vol_shares=panels.vol_shares,
+        turn_pct=panels.turn_pct,
+        amount_yuan=panels.amount_yuan,
+        float_shares=panels.circ_mv / panels.raw_close.replace(0.0, np.nan),
+        circ_mv=panels.circ_mv,
+        is_st=panels.is_st,
+        limit_up=panels.limit_up_close,
+        limit_down=panels.limit_down_close,
+        listed_days=panels.listed_days,
+        pit_bps=panels.raw_close,
+        pit_roe=panels.raw_close,
+        pit_ann_rev=panels.raw_close,
+        pit_ann_np=panels.raw_close,
+        pit_fin_risk=panels.pit_fin_risk,
+        pit_has_fin=pd.DataFrame(True, index=panels.cal, columns=codes),
+        benchmarks=panels.benchmarks,
+    )
+    res_v1 = run_v1_backtest(
+        v1_store,
+        w_buy_last,
+        start_date=str(panels.cal[0].date()),
+        end_date=str(panels.cal[-1].date()),
+        slip_rt_bps=0.0,
+        delist_haircut=0.30,
+        max_consec_halted_days=45,
+    )
+    assert res_v1["exposure"].iloc[5] == pytest.approx(1.0, abs=1e-9)
+    assert res_v1["exposure"].iloc[49] == pytest.approx(1.0, abs=1e-9)
+    assert res_v1["exposure"].iloc[50] == pytest.approx(0.0, abs=1e-9)
+    assert res_v1["nav"].iloc[50] < 0.71
+
+    # 4) Cash-lot simulator: holds SH600001 through final bar (limit-down on Day 5), settles on Day 50 with haircut
+    scores = pd.DataFrame(0.0, index=panels.cal, columns=codes, dtype="float64")
+    scores.iloc[:4, 0] = 10.0
+    scores.iloc[4:, 0] = -10.0  # Wants to sell on Day 5 (locked by limit-down!)
+    elig = pd.DataFrame(False, index=panels.cal, columns=codes, dtype=bool)
+    elig.iloc[:4, 0] = True
+    res_lot = run_cash_lot_backtest(
+        panels,
+        scores,
+        elig,
+        CascadeConfig(top_k=1, n_drop=1, hold_thresh=1, force_exit_ineligible=True),
+        CashLotSimConfig(
+            capital=100_000.0,
+            exec_mode="NextOpen",
+            start_date=str(panels.cal[0].date()),
+            end_date=str(panels.cal[-1].date()),
+            slip_rt_bps=0.0,
+            buy_comm_rate=0.0,
+            sell_comm_rate=0.0,
+            stamp_duty=0.0,
+            delist_haircut=0.25,
+            max_consec_halted_days=45,
+        ),
+    )
+    assert res_lot["daily"]["n_pos"].iloc[5] == 1  # Limit-down lock NOT bypassed on final bar!
+    assert res_lot["daily"]["n_pos"].iloc[49] == 1
+    assert res_lot["daily"]["n_pos"].iloc[50] == 0  # Settled on 45th consecutive halted day!
+    assert res_lot["stats"]["delist_force_closes"] == 1
+    assert res_lot["nav"].iloc[50] == pytest.approx(0.75, abs=1e-3)
 
 
 # ---------------------------------------------------------------------------

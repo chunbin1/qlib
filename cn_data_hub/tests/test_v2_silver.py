@@ -1055,3 +1055,348 @@ def test_daily_etf_append_smooth_adj_chaining_catchup_and_hithink_enrichment(tmp
     # Idempotent re-run via standalone append_daily_etfs returns up_to_date
     etf_idem = append_daily_etfs(chain_d12, silver_dir=silver_dir, target_date="2026-03-12", hot_year=2026)
     assert etf_idem["status"] == "up_to_date" and etf_idem["appended_rows"] == 0
+
+
+def test_full_market_pit_st_state_machine_and_main_board_one_word_5pct(tmp_path: Path) -> None:
+    """[H-4] Full-market (SH60/SH68/SZ00/SZ30/BJ) PIT ST state machine + one-word ±5% immediate activation."""
+    from cn_data_hub.providers.tushare import TushareProvider
+    from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
+    cal = pd.bdate_range("2024-04-25", "2024-05-15")
+    codes = ["SH600001", "SH600002", "SH688001", "SZ000001", "SZ300001", "BJ430047"]
+
+    # 1) Tushare namechange format (covers SH688001 *ST, SH600001 cap+uncap, BJ430047 delist '退')
+    ts_nc = pd.DataFrame(
+        [
+            {"ts_code": "688001.SH", "name": "华兴源创", "start_date": "20190722", "end_date": "20240429"},
+            {"ts_code": "688001.SH", "name": "*ST源创", "start_date": "20240430", "end_date": "20240509"},
+            {"ts_code": "688001.SH", "name": "华兴源创", "start_date": "20240510", "end_date": None},
+            {"ts_code": "600001.SH", "name": "*ST沪主", "start_date": "20240429", "end_date": None},
+            {"ts_code": "430047.BJ", "name": "退市北交", "start_date": "20240506", "end_date": "20240510"},
+            # Future event after calendar end must NEVER leak into cal
+            {"ts_code": "300001.SZ", "name": "*ST未来", "start_date": "20240601", "end_date": None},
+        ]
+    )
+    ts_path = tmp_path / "namechange.parquet"
+    ts_nc.to_parquet(ts_path, index=False)
+
+    # 2) SZ exchange event format (变更日期/变更后简称)
+    sz_nc = pd.DataFrame(
+        [
+            {"证券代码": "000001", "变更日期": "2024-04-01", "变更后简称": "ST深主"},
+            {"证券代码": "000001", "变更日期": "2024-05-07", "变更后简称": "深主恢复"},
+        ]
+    )
+    sz_path = tmp_path / "sz_change_name.parquet"
+    sz_nc.to_parquet(sz_path, index=False)
+
+    # 3) SH600002 has NO namechange record -> pure-price fallback!
+    # Day 4 (2024-05-01): exact one-word -5.0% limit-down (open=high=low=close=9.50 vs prev 10.00) -> immediate ST!
+    # Day 8 (2024-05-07): normal intraday -5.0% drop (open=9.90, high=9.95, low=9.50, close=9.50) -> NOT one-word!
+    ro = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float64")
+    rh = pd.DataFrame(10.2, index=cal, columns=codes, dtype="float64")
+    rl = pd.DataFrame(9.8, index=cal, columns=codes, dtype="float64")
+    rc = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float64")
+    # Single-day exact one-word -5% on SH600002 at 2024-05-01
+    d_one = pd.Timestamp("2024-05-01")
+    ro.loc[d_one, "SH600002"] = 9.50
+    rh.loc[d_one, "SH600002"] = 9.50
+    rl.loc[d_one, "SH600002"] = 9.50
+    rc.loc[d_one, "SH600002"] = 9.50
+    # Next day reverts to 9.50 normal trading (no 2nd 5% limit touch yet)
+    rc.loc[cal[cal > d_one], "SH600002"] = 9.50
+    ro.loc[cal[cal > d_one], "SH600002"] = 9.45
+    rh.loc[cal[cal > d_one], "SH600002"] = 9.60
+    rl.loc[cal[cal > d_one], "SH600002"] = 9.40
+
+    st_panel, covered = build_pit_st_panel_from_namechanges(
+        cal,
+        codes,
+        [ts_path, sz_path],
+        raw_open=ro,
+        raw_high=rh,
+        raw_low=rl,
+        raw_close=rc,
+        enable_price_fallback=True,
+        return_covered_codes=True,
+    )
+
+    assert "SH688001" in covered and "SH600002" not in covered
+    # STAR SH688001 *ST exact timeline
+    assert bool(st_panel.loc[pd.Timestamp("2024-04-29"), "SH688001"]) is False
+    assert bool(st_panel.loc[pd.Timestamp("2024-04-30"), "SH688001"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-09"), "SH688001"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-10"), "SH688001"]) is False
+    # SH600001 Main Board ST
+    assert bool(st_panel.loc[pd.Timestamp("2024-04-26"), "SH600001"]) is False
+    assert bool(st_panel.loc[pd.Timestamp("2024-04-29"), "SH600001"]) is True
+    # SZ000001 pre-window ST -> uncap on 2024-05-07
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-06"), "SZ000001"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-07"), "SZ000001"]) is False
+    # BJ430047 delisting consolidation '退'
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-03"), "BJ430047"]) is False
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-06"), "BJ430047"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-13"), "BJ430047"]) is False
+    # SZ300001 future ST event after cal[-1] must NOT leak
+    assert bool(st_panel["SZ300001"].any()) is False
+    # SH600002 uncovered Main Board stock: immediate activation on single-day exact one-word -5%
+    assert bool(st_panel.loc[pd.Timestamp("2024-04-30"), "SH600002"]) is False
+    assert bool(st_panel.loc[d_one, "SH600002"]) is True
+
+    # Verify TushareProvider.fetch_namechange wrapper
+    class _MockPro:
+        def namechange(self, **kwargs):
+            return ts_nc.copy()
+
+    tp = TushareProvider(pro=_MockPro())
+    got_nc = tp.fetch_namechange()
+    assert list(got_nc.columns) == ["code", "ts_code", "name", "start_date", "end_date", "change_reason"]
+    assert "SH688001" in set(got_nc["code"])
+
+
+def test_append_daily_equities_multiday_backfill_no_future_st_overwrite(tmp_path: Path) -> None:
+    """[H-4]/[L-1] Multi-day backfill (last_date, end_dt] must NOT overwrite historical days with latest name_map."""
+    from cn_data_hub.schema import InstrumentInfo
+    from cn_data_hub.v2.silver import bootstrap_equities_silver
+
+    # Case A: Without namechange table, multi-day backfill uses latest uni_info (*ST on 2026-03-16)
+    # Historical days 2026-03-12 and 2026-03-13 MUST remain is_st=False (not overwritten by 2026-03-16 name!)
+    src_a = _build_synthetic_sources(tmp_path / "src_a")
+    sdir_a = tmp_path / "silver_a"
+    bootstrap_equities_silver(
+        silver_dir=sdir_a,
+        small_cap_cache_dir=src_a["sc_dir"],
+        v2_cache_dir=src_a["v2_dir"],
+        hot_year=2026,
+    )
+    bars_multi = {
+        "SH600000": make_raw_bars(
+            ["2026-03-11", "2026-03-12", "2026-03-13", "2026-03-16"],
+            [12.5, 12.6, 12.7, 12.065],
+            prev_close=12.0,
+        ),
+        "SH688001": make_raw_bars(
+            ["2026-03-11", "2026-03-12", "2026-03-13", "2026-03-16"],
+            [61.0, 62.0, 63.0, 60.0],
+            prev_close=60.0,
+        ),
+    }
+    # Latest live universe says BOTH SH600000 and SH688001 are now *ST on 2026-03-16
+    uni_latest = {
+        "SH600000": InstrumentInfo("SH600000", "*ST浦发", None, True, "main_sh"),
+        "SH688001": InstrumentInfo("SH688001", "*ST源创", None, True, "star"),
+    }
+    chain_a = ProviderChain(
+        [FakeProvider("fake_multi", bars=bars_multi, universe=uni_latest)],
+        cross_check_sample=0,
+        now_fn=lambda: datetime(2026, 3, 16, 18, 0, tzinfo=CN_TZ),
+    )
+    res_a = append_daily_equities(
+        chain_a,
+        silver_dir=sdir_a,
+        target_date="2026-03-16",
+        codes=["SH600000", "SH688001"],
+        hot_year=2026,
+        append_benchmarks=False,
+        append_etfs=False,
+    )
+    assert res_a["appended_dates"] == ["2026-03-12", "2026-03-13", "2026-03-16"]
+    df_a = pq.read_table(sdir_a / "bars_1d" / "equities" / "year=2026_ytd.parquet").to_pandas()
+    df_a = df_a.set_index(["date", "code"])
+    # Historical backfill days MUST NOT be retroactively stamped True by 2026-03-16 live name!
+    assert bool(df_a.loc[(pd.Timestamp("2026-03-12"), "SH600000"), "is_st"]) is False
+    assert bool(df_a.loc[(pd.Timestamp("2026-03-13"), "SH600000"), "is_st"]) is False
+    assert bool(df_a.loc[(pd.Timestamp("2026-03-12"), "SH688001"), "is_st"]) is False
+    assert bool(df_a.loc[(pd.Timestamp("2026-03-13"), "SH688001"), "is_st"]) is False
+    # Current live day (2026-03-16 == today) accurately reflects *ST
+    assert bool(df_a.loc[(pd.Timestamp("2026-03-16"), "SH600000"), "is_st"]) is True
+    assert bool(df_a.loc[(pd.Timestamp("2026-03-16"), "SH688001"), "is_st"]) is True
+
+    # Case B: With PIT namechange table, multi-day backfill splits exact transition dates day-by-day!
+    src_b = _build_synthetic_sources(tmp_path / "src_b")
+    sdir_b = tmp_path / "silver_b"
+    bootstrap_equities_silver(
+        silver_dir=sdir_b,
+        small_cap_cache_dir=src_b["sc_dir"],
+        v2_cache_dir=src_b["v2_dir"],
+        hot_year=2026,
+    )
+    nc_df = pd.DataFrame(
+        [
+            {"ts_code": "688001.SH", "name": "华兴源创", "start_date": "20190722", "end_date": "20260312"},
+            {"ts_code": "688001.SH", "name": "*ST源创", "start_date": "20260313", "end_date": None},
+        ]
+    )
+    chain_b = ProviderChain(
+        [FakeProvider("fake_multi_b", bars=bars_multi, universe=uni_latest)],
+        cross_check_sample=0,
+        now_fn=lambda: datetime(2026, 3, 16, 18, 0, tzinfo=CN_TZ),
+    )
+    res_b = append_daily_equities(
+        chain_b,
+        silver_dir=sdir_b,
+        target_date="2026-03-16",
+        codes=["SH688001"],
+        hot_year=2026,
+        append_benchmarks=False,
+        append_etfs=False,
+        namechange_sources=nc_df,
+    )
+    assert res_b["appended_dates"] == ["2026-03-12", "2026-03-13", "2026-03-16"]
+    df_b = pq.read_table(sdir_b / "bars_1d" / "equities" / "year=2026_ytd.parquet").to_pandas()
+    df_b = df_b.set_index(["date", "code"])
+    assert bool(df_b.loc[(pd.Timestamp("2026-03-12"), "SH688001"), "is_st"]) is False
+    assert bool(df_b.loc[(pd.Timestamp("2026-03-13"), "SH688001"), "is_st"]) is True
+    assert bool(df_b.loc[(pd.Timestamp("2026-03-16"), "SH688001"), "is_st"]) is True
+
+    # Case C: Pure historical backfill (now=2026-03-20, target_date=2026-03-16) without namechange table:
+    # Even the last backfilled day (2026-03-16 < today) MUST NOT be polluted by 2026-03-20 live uni_info!
+    src_c = _build_synthetic_sources(tmp_path / "src_c")
+    sdir_c = tmp_path / "silver_c"
+    bootstrap_equities_silver(
+        silver_dir=sdir_c,
+        small_cap_cache_dir=src_c["sc_dir"],
+        v2_cache_dir=src_c["v2_dir"],
+        hot_year=2026,
+    )
+    chain_c = ProviderChain(
+        [FakeProvider("fake_hist_c", bars=bars_multi, universe=uni_latest)],
+        cross_check_sample=0,
+        now_fn=lambda: datetime(2026, 3, 20, 18, 0, tzinfo=CN_TZ),
+    )
+    res_c = append_daily_equities(
+        chain_c,
+        silver_dir=sdir_c,
+        target_date="2026-03-16",
+        codes=["SH688001"],
+        hot_year=2026,
+        append_benchmarks=False,
+        append_etfs=False,
+    )
+    assert res_c["appended_dates"] == ["2026-03-12", "2026-03-13", "2026-03-16"]
+    df_c = pq.read_table(sdir_c / "bars_1d" / "equities" / "year=2026_ytd.parquet").to_pandas()
+    df_c = df_c.set_index(["date", "code"])
+    assert bool(df_c.loc[(pd.Timestamp("2026-03-12"), "SH688001"), "is_st"]) is False
+    assert bool(df_c.loc[(pd.Timestamp("2026-03-13"), "SH688001"), "is_st"]) is False
+    assert bool(df_c.loc[(pd.Timestamp("2026-03-16"), "SH688001"), "is_st"]) is False
+
+
+def test_bootstrap_equities_silver_reconciles_sh68_star_and_main_one_word_5pct(tmp_path: Path) -> None:
+    """[CR P1-1] bootstrap_equities_silver reconciles full-market namechange ST + Main Board one-word -5%
+    and recomputes close/open limit masks even when legacy panels/is_st.parquet and aux limit files are all False."""
+    from cn_data_hub.v2.silver import bootstrap_equities_silver
+
+    src = _build_synthetic_sources(tmp_path / "src_boot")
+    sc_dir = src["sc_dir"]
+    pdir = sc_dir / "panels"
+    st_dir = sc_dir / "st_snapshots"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    # Modify SH600000 on 2026-03-11 to be an exact one-word -5.0% limit-down (12.0 -> 11.40) while
+    # legacy panels/is_st.parquet, panels/limit_down.parquet, and aux limit_down_open.parquet remain ALL False!
+    rc = pd.read_parquet(pdir / "raw_close.parquet")
+    ro = pd.read_parquet(pdir / "raw_open.parquet")
+    rh = pd.read_parquet(pdir / "raw_high.parquet")
+    rl = pd.read_parquet(pdir / "raw_low.parquet")
+    ac = pd.read_parquet(pdir / "adj_close.parquet")
+    ao = pd.read_parquet(src["v2_dir"] / "exec_aux_panels" / "adj_open.parquet")
+    dt_cap = pd.Timestamp("2026-03-11")
+    for df_px in (ro, rh, rl, rc):
+        df_px.loc[dt_cap, "SH600000"] = np.float32(11.40)  # 12.00 * 0.95 exact one-word -5%
+    ac.loc[dt_cap, "SH600000"] = np.float32(22.80)
+    ao.loc[dt_cap, "SH600000"] = np.float32(22.80)
+    ro.to_parquet(pdir / "raw_open.parquet")
+    rh.to_parquet(pdir / "raw_high.parquet")
+    rl.to_parquet(pdir / "raw_low.parquet")
+    rc.to_parquet(pdir / "raw_close.parquet")
+    ac.to_parquet(pdir / "adj_close.parquet")
+    ao.to_parquet(src["v2_dir"] / "exec_aux_panels" / "adj_open.parquet")
+
+    # Place sh_change_name.parquet marking STAR stock SH688001 as *ST on 2026-03-10..2026-03-11
+    pd.DataFrame(
+        [
+            {"ts_code": "688001.SH", "name": "华兴源创", "start_date": "20190722", "end_date": "20260309"},
+            {"ts_code": "688001.SH", "name": "*ST源创", "start_date": "20260310", "end_date": None},
+        ]
+    ).to_parquet(st_dir / "sh_change_name.parquet", index=False)
+
+    sdir = tmp_path / "silver_boot"
+    bootstrap_equities_silver(
+        silver_dir=sdir,
+        small_cap_cache_dir=sc_dir,
+        v2_cache_dir=src["v2_dir"],
+        hot_year=2026,
+    )
+
+    df_2026 = pq.read_table(sdir / "bars_1d" / "equities" / "year=2026_ytd.parquet").to_pandas()
+    df_2026 = df_2026.set_index(["date", "code"])
+    # STAR SH688001 historical *ST reconciled accurately into Silver shard
+    assert bool(df_2026.loc[(pd.Timestamp("2026-03-10"), "SH688001"), "is_st"]) is True
+    assert bool(df_2026.loc[(pd.Timestamp("2026-03-11"), "SH688001"), "is_st"]) is True
+    # Main Board SH600000 single-day exact one-word -5% activates is_st AND refreshes close+open limit_down!
+    assert bool(df_2026.loc[(pd.Timestamp("2026-03-10"), "SH600000"), "is_st"]) is False
+    assert bool(df_2026.loc[(dt_cap, "SH600000"), "is_st"]) is True
+    assert bool(df_2026.loc[(dt_cap, "SH600000"), "limit_down_close"]) is True
+    assert bool(df_2026.loc[(dt_cap, "SH600000"), "limit_down_open"]) is True
+
+
+def test_pit_st_future_events_not_covered_and_interval_beats_legacy_event() -> None:
+    """[CR P1-2] Future-only events must NOT mark a code covered (preserving Main Board price fallback),
+    event-only pre-gap preserves price fallback, and interval records beat legacy event NaT overflow."""
+    from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
+    cal = pd.bdate_range("2024-05-01", "2024-05-15")
+    codes = ["SH600001", "SH600002", "SZ000001"]
+
+    # 1) SH600001: ONLY has a future event after cal[-1] (2024-06-01) -> MUST NOT be in covered_codes!
+    # 2) SH600002: event-only table with first event on 2024-05-10 -> pre-gap [0..2024-05-09] allows price fallback!
+    # 3) SZ000001: BOTH Tushare interval table (uncapped on 2024-05-08!) AND stale legacy sz_change_name event
+    #    table (still ST with end_date=NaT!) -> interval table MUST win so 2024-05-08..15 is False!
+    ts_interval = pd.DataFrame(
+        [
+            {"ts_code": "000001.SZ", "name": "*ST深主", "start_date": "20240401", "end_date": "20240507"},
+            {"ts_code": "000001.SZ", "name": "深主摘帽", "start_date": "20240508", "end_date": None},
+        ]
+    )
+    legacy_event = pd.DataFrame(
+        [
+            {"证券代码": "600001", "变更日期": "2024-06-01", "变更后简称": "*ST未来"},
+            {"证券代码": "600002", "变更日期": "2024-05-10", "变更后简称": "正常沪二"},
+            # Stale legacy SZ table missing the 2024-05-08 uncap!
+            {"证券代码": "000001", "变更日期": "2024-04-01", "变更后简称": "*ST深主"},
+        ]
+    )
+
+    ro = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float64")
+    rh = pd.DataFrame(10.2, index=cal, columns=codes, dtype="float64")
+    rl = pd.DataFrame(9.8, index=cal, columns=codes, dtype="float64")
+    rc = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float64")
+    # Inject exact one-word -5% on 2024-05-06 for BOTH SH600001 (future-only) and SH600002 (pre-first-event gap)
+    d_hit = pd.Timestamp("2024-05-06")
+    for c in ("SH600001", "SH600002"):
+        ro.loc[d_hit, c] = 9.50
+        rh.loc[d_hit, c] = 9.50
+        rl.loc[d_hit, c] = 9.50
+        rc.loc[d_hit, c] = 9.50
+
+    st_panel, covered = build_pit_st_panel_from_namechanges(
+        cal,
+        codes,
+        [ts_interval, legacy_event],
+        raw_open=ro,
+        raw_high=rh,
+        raw_low=rl,
+        raw_close=rc,
+        enable_price_fallback=True,
+        return_covered_codes=True,
+    )
+    # SH600001 had ONLY a future event (> cal[-1]) -> must NOT be marked covered, price fallback triggers on 05-06!
+    assert "SH600001" not in covered
+    assert bool(st_panel.loc[d_hit, "SH600001"]) is True
+    # SH600002 pre-first-event gap (05-06 < 05-10) activates via one-word -5%; post-05-10 follows event (False)
+    assert bool(st_panel.loc[d_hit, "SH600002"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-10"), "SH600002"]) is False
+    # SZ000001 interval beats stale legacy event NaT: True on 05-07, False on 05-08..05-15!
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-07"), "SZ000001"]) is True
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-08"), "SZ000001"]) is False
+    assert bool(st_panel.loc[pd.Timestamp("2024-05-15"), "SZ000001"]) is False

@@ -342,6 +342,77 @@ class TestCsi300HubMigration(unittest.TestCase):
             self.assertNotIn("BaoStock", md)
             self.assertIn("hithink", md)
 
+    def test_l2_skip_fetch_vwap_hfq_switch_recovers_real_price_and_amount(self) -> None:
+        """[L-2] When $vwap flips from raw to post-adjusted on 2026-12-08, --skip-fetch compute_market_stats
+        must recover unadjusted real price and turnover (亿元) for both factor=1.0 and explicit factor!=1.0."""
+        with tempfile.TemporaryDirectory() as td:
+            csv_dir = Path(td)
+            # Case A: cn_data_csi300 style (factor == 1.0, OHLC hfq=10x raw, vwap was raw through 12-07 then flipped to hfq on 12-08!)
+            rows_a = [
+                {"date": "2026-12-03", "open": 15000.0, "high": 15200.0, "low": 14900.0, "close": 15000.0, "volume": 1e6, "vwap": 1500.0, "factor": 1.0},
+                {"date": "2026-12-04", "open": 15000.0, "high": 15300.0, "low": 14950.0, "close": 15100.0, "volume": 1e6, "vwap": 1510.0, "factor": 1.0},
+                {"date": "2026-12-07", "open": 15100.0, "high": 15400.0, "low": 15050.0, "close": 15200.0, "volume": 1e6, "vwap": 1520.0, "factor": 1.0},
+                # 2026-12-08: vwap flipped to post-adjusted 15350.0 (inside [low*0.9, high*1.1])!
+                {"date": "2026-12-08", "open": 15200.0, "high": 15500.0, "low": 15150.0, "close": 15400.0, "volume": 2e6, "vwap": 15350.0, "factor": 1.0},
+            ]
+            _write_csv(csv_dir / "SH600519.csv", rows_a)
+
+            # Case B: Explicit factor == 5.0 with hfq vwap on 2026-12-08
+            rows_b = [
+                {"date": "2026-12-07", "open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 1e6, "vwap": 20.0, "factor": 5.0},
+                {"date": "2026-12-08", "open": 100.0, "high": 105.0, "low": 99.0, "close": 102.5, "volume": 2e6, "vwap": 102.0, "factor": 5.0},
+            ]
+            _write_csv(csv_dir / "SZ000858.csv", rows_b)
+
+            # --skip-fetch passes latest_quotes={}
+            stats = rec.compute_market_stats(csv_dir, ["SH600519", "SZ000858"], "2026-12-08", latest_quotes={})
+            # SH600519: implied_factor=10.0 -> real close=1540.0, real vwap=1535.0, amount_yi = 2e6 * 1535 / 1e8 = 30.7
+            self.assertAlmostEqual(stats["SH600519"]["price"], 1540.0, places=2)
+            self.assertAlmostEqual(stats["SH600519"]["amount_yi"], 30.7, places=2)
+            # SZ000858: factor=5.0 -> real close=20.5, real vwap=20.4, amount_yi = 2e6 * 20.4 / 1e8 = 0.408
+            self.assertAlmostEqual(stats["SZ000858"]["price"], 20.5, places=2)
+            self.assertAlmostEqual(stats["SZ000858"]["amount_yi"], 0.408, places=3)
+
+    def test_l2_align_vwap0_dataframe_eliminates_scale_jump_causally(self) -> None:
+        """[L-2] align_vwap0_dataframe eliminates the 2026-12-08 VWAP0 ($vwap/$close) scale jump causally
+        while preserving intraday vwap/close variation and leaving normal stocks untouched."""
+        dates = pd.bdate_range("2026-12-01", periods=7)
+        insts = ["SH600519", "SH601318"]
+        idx = pd.MultiIndex.from_product([dates, insts], names=["datetime", "instrument"])
+        cols = pd.MultiIndex.from_tuples([("feature", "VWAP0"), ("feature", "KLEN")])
+
+        # SH600519: historical raw/hfq VWAP0 ~ 0.10, then flips to hfq/hfq ~ 0.995 & 1.005 on last 2 days!
+        # SH601318: always consistent (~ 0.998..1.004), must remain untouched!
+        vwap0_vals = [
+            0.100, 0.998,
+            0.101, 1.001,
+            0.099, 0.999,
+            0.100, 1.002,
+            0.100, 0.997,
+            0.995, 1.003,  # scale jump on SH600519!
+            1.005, 0.996,  # sustained scale jump on day +1!
+        ]
+        df = pd.DataFrame(
+            {("feature", "VWAP0"): vwap0_vals, ("feature", "KLEN"): [0.02] * len(idx)},
+            index=idx,
+            columns=cols,
+            dtype="float32",
+        )
+        aligned = rec.align_vwap0_dataframe(df)
+        # SH600519 last 2 days aligned back to ~0.10 scale while preserving 0.995 vs 1.005 intraday tilt!
+        v_d5 = float(aligned.loc[(dates[5], "SH600519"), ("feature", "VWAP0")])
+        v_d6 = float(aligned.loc[(dates[6], "SH600519"), ("feature", "VWAP0")])
+        self.assertAlmostEqual(v_d5, 0.0995, places=4)
+        self.assertAlmostEqual(v_d6, 0.1005, places=4)
+        self.assertLess(v_d5, v_d6)
+        # SH601318 untouched bit-for-bit
+        for d in dates:
+            self.assertAlmostEqual(
+                float(aligned.loc[(d, "SH601318"), ("feature", "VWAP0")]),
+                float(df.loc[(d, "SH601318"), ("feature", "VWAP0")]),
+                places=6,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

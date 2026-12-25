@@ -174,6 +174,35 @@ def ols_neutralize_and_soft(
     return out_neut, out_soft
 
 
+def compute_pit_sector_features(
+    ret_1d: pd.Series,
+    ret_5d: pd.Series,
+    ret_20d: pd.Series,
+    ret_60d: pd.Series,
+    industry_s: pd.Series,
+) -> pd.DataFrame:
+    """Compute strictly per-date PIT industry relative returns and momentum using day-T industry labels."""
+    dt_level = ret_1d.index.get_level_values("datetime")
+    ind_str = industry_s.reindex(ret_1d.index).fillna("UNKNOWN").astype(str)
+
+    ind_m1 = ret_1d.groupby([dt_level, ind_str]).transform("mean")
+    ind_m5 = ret_5d.groupby([dt_level, ind_str]).transform("mean")
+    ind_m20 = ret_20d.groupby([dt_level, ind_str]).transform("mean")
+    ind_m60 = ret_60d.groupby([dt_level, ind_str]).transform("mean")
+
+    return pd.DataFrame(
+        {
+            "ind_rel_ret_1d": (ret_1d - ind_m1).astype("float32"),
+            "ind_rel_ret_5d": (ret_5d - ind_m5).astype("float32"),
+            "ind_rel_ret_20d": (ret_20d - ind_m20).astype("float32"),
+            "ind_mom_5d": ind_m5.astype("float32"),
+            "ind_mom_20d": ind_m20.astype("float32"),
+            "ind_mom_60d": ind_m60.astype("float32"),
+        },
+        index=ret_1d.index,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main Pipeline
 # ---------------------------------------------------------------------------
@@ -361,25 +390,14 @@ def main() -> None:
     for col, pnl in panel_map.items():
         out[col] = _extract(pnl).astype("float32")
 
-    # Same-day same-industry relative returns & industry momentum (strictly per day-T CSI 300 cross-section!)
+    # Same-day same-industry relative returns & industry momentum (strictly per day-T PIT industry!)
     tmp_r1 = _extract(ret_1d).astype("float32")
     tmp_r5 = _extract(ret_5d).astype("float32")
     tmp_r20 = _extract(ret_20d).astype("float32")
     tmp_r60 = _extract(ret_60d).astype("float32")
-    dt_level = target_idx.get_level_values("datetime")
-    ind_s = v2_sub["industry"].astype(str)
-
-    ind_m1 = tmp_r1.groupby([dt_level, ind_s]).transform("mean")
-    ind_m5 = tmp_r5.groupby([dt_level, ind_s]).transform("mean")
-    ind_m20 = tmp_r20.groupby([dt_level, ind_s]).transform("mean")
-    ind_m60 = tmp_r60.groupby([dt_level, ind_s]).transform("mean")
-
-    out["ind_rel_ret_1d"] = (tmp_r1 - ind_m1).astype("float32")
-    out["ind_rel_ret_5d"] = (tmp_r5 - ind_m5).astype("float32")
-    out["ind_rel_ret_20d"] = (tmp_r20 - ind_m20).astype("float32")
-    out["ind_mom_5d"] = ind_m5.astype("float32")
-    out["ind_mom_20d"] = ind_m20.astype("float32")
-    out["ind_mom_60d"] = ind_m60.astype("float32")
+    sec_df = compute_pit_sector_features(tmp_r1, tmp_r5, tmp_r20, tmp_r60, v2_sub["industry"])
+    for sec_col in sec_df.columns:
+        out[sec_col] = sec_df[sec_col]
 
     # 4) Short-horizon raw, execution-aligned & soft-neutralized labels
     print("[labels] Computing y_3d, y_3d_open, y_3d_neut, y_1d_soft, y_3d_soft...")

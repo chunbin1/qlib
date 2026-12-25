@@ -1841,36 +1841,68 @@ def update_micro_panels(
                 panels["float_shares"] = pd.concat([panels["float_shares"], fs_new], axis=0).sort_index().astype("float32")
                 panels["circ_mv"] = pd.concat([panels["circ_mv"], circ_mv_new], axis=0).sort_index().astype("float32")
 
-                # 2. Causal is_st
+                # 2. Causal is_st (full-market SH60/SH68/SZ00/SZ30/BJ PIT namechange state machine
+                #    + Main Board pure-price fallback with single-day exact one-word ±5% activation)
+                from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
                 st_lb = min(len(hist_cal), 45)
                 st_tail_start = hist_cal[-st_lb] if st_lb > 0 else new_cal[0]
+                ro_st_tail = panels["raw_open"].loc[st_tail_start:]
                 rc_st_tail = panels["raw_close"].loc[st_tail_start:]
                 rh_st_tail = panels["raw_high"].loc[st_tail_start:]
                 rl_st_tail = panels["raw_low"].loc[st_tail_start:]
 
-                main_cols = [c for c in all_codes if c.startswith(("SH60", "SZ00"))]
+                st_dir = cdir / "st_snapshots"
+                st_sources = [
+                    p
+                    for p in (
+                        st_dir / "namechange.parquet",
+                        st_dir / "sh_change_name.parquet",
+                        st_dir / "sz_change_name.parquet",
+                    )
+                    if p.is_file()
+                ]
+                nc_st_new, nc_covered = build_pit_st_panel_from_namechanges(
+                    new_cal,
+                    all_codes,
+                    st_sources,
+                    enable_price_fallback=False,
+                    return_covered_codes=True,
+                )
+
+                main_cols = [c for c in all_codes if c.startswith(("SH60", "SZ00")) and c not in nc_covered]
                 raw_ret_st = rc_st_tail / rc_st_tail.ffill().shift(1) - 1.0
                 is_st_micro_tail = pd.DataFrame(False, index=rc_st_tail.index, columns=all_codes)
                 if main_cols:
                     r_main = raw_ret_st[main_cols]
-                    hit_5_up = (r_main >= 0.047) & (r_main <= 0.053) & (rh_st_tail[main_cols] == rc_st_tail[main_cols])
-                    hit_5_dn = (r_main >= -0.053) & (r_main <= -0.047) & (rl_st_tail[main_cols] == rc_st_tail[main_cols])
-                    is_st_micro_tail[main_cols] = (hit_5_up | hit_5_dn).rolling(40, min_periods=1).sum() >= 2
+                    rc_m = rc_st_tail[main_cols]
+                    ro_m = ro_st_tail[main_cols]
+                    rh_m = rh_st_tail[main_cols]
+                    rl_m = rl_st_tail[main_cols]
+                    hit_5_up = (r_main >= 0.047) & (r_main <= 0.053) & ((rh_m - rc_m).abs() <= 1e-4)
+                    hit_5_dn = (r_main >= -0.053) & (r_main <= -0.047) & ((rl_m - rc_m).abs() <= 1e-4)
+                    st_40d_2 = (hit_5_up | hit_5_dn).rolling(40, min_periods=1).sum() >= 2
+                    one_word = (
+                        rc_m.notna()
+                        & (rc_m > 0)
+                        & ro_m.notna()
+                        & rh_m.notna()
+                        & rl_m.notna()
+                        & ((rh_m - rl_m).abs() <= 1e-4)
+                        & ((ro_m - rc_m).abs() <= 1e-4)
+                    )
+                    hit_one_word_5 = one_word & (r_main.abs() >= 0.048) & (r_main.abs() <= 0.052)
+                    is_st_micro_tail[main_cols] = (st_40d_2 | hit_one_word_5).fillna(False)
                 is_st_micro_new = is_st_micro_tail.loc[new_cal]
 
                 base_st_row = panels["is_st"].loc[hist_cal[-1]].astype(bool)
-                sz_events = _extract_sz_st_events(
-                    cdir / "st_snapshots" / "sz_change_name.parquet",
-                    new_cal,
-                    all_codes,
-                    after_ts=hist_cal[-1],
-                )
                 is_st_new = pd.DataFrame(False, index=new_cal, columns=all_codes, dtype=bool)
                 prev_st = base_st_row.copy()
+                covered_list = [c for c in all_codes if c in nc_covered]
                 for dt_ts in new_cal:
                     cur_st = prev_st.copy()
-                    for ev_code, ev_is_st in sz_events.get(dt_ts, {}).items():
-                        cur_st[ev_code] = ev_is_st
+                    if covered_list:
+                        cur_st.loc[covered_list] = nc_st_new.loc[dt_ts, covered_list]
                     cur_st = cur_st | is_st_micro_new.loc[dt_ts]
                     is_st_new.loc[dt_ts] = cur_st
                     prev_st = cur_st

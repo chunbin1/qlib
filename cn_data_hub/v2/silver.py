@@ -134,6 +134,294 @@ def board_daily_limit_ratio(code: str, trade_ts: pd.Timestamp, is_st: bool) -> f
     return 0.05 if is_st else 0.10
 
 
+def _normalize_namechange_code(raw: Any, default_exchange: str | None = None) -> str | None:
+    """Normalize any A-share code (``688001.SH``, ``SH688001``, ``688001``, ``000001``, ``830799``) to ``SH/SZ/BJXXXXXX``."""
+    if raw is None or (isinstance(raw, float) and not math.isfinite(raw)):
+        return None
+    s = str(raw).strip().upper()
+    if not s or s in ("NAN", "NONE"):
+        return None
+    if "." in s or s.startswith(("SH", "SZ", "BJ")):
+        try:
+            return hub_codes.normalize_code(s)
+        except Exception:
+            return None
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if not digits:
+        return None
+    six = digits.zfill(6)
+    if len(six) != 6:
+        return None
+    if six.startswith(("60", "68", "90")):
+        return f"SH{six}"
+    if six.startswith(("00", "30", "20")):
+        return f"SZ{six}"
+    if six.startswith(("43", "83", "87", "92")):
+        return f"BJ{six}"
+    if default_exchange:
+        return f"{default_exchange.upper()}{six}"
+    return None
+
+
+def _parse_pit_date_series(ser: pd.Series) -> pd.Series:
+    """Parse ``YYYYMMDD`` / ``YYYY-MM-DD`` / ``Timestamp`` values into tz-naive ``datetime64[ns]``."""
+    if pd.api.types.is_datetime64_any_dtype(ser.dtype):
+        out = pd.to_datetime(ser, errors="coerce")
+        return out.dt.tz_localize(None) if getattr(out.dt, "tz", None) is not None else out
+    s = ser.astype(str).str.strip().replace({"": None, "nan": None, "NaN": None, "None": None, "NaT": None})
+    # Strip trailing ".0" from numeric YYYYMMDD floats stored as object/float
+    s = s.str.replace(r"\.0$", "", regex=True)
+    is_compact8 = s.str.fullmatch(r"\d{8}", na=False)
+    out = pd.Series(pd.NaT, index=ser.index, dtype="datetime64[ns]")
+    if bool(is_compact8.any()):
+        out.loc[is_compact8] = pd.to_datetime(s.loc[is_compact8], format="%Y%m%d", errors="coerce")
+    if bool((~is_compact8).any()):
+        parsed = pd.to_datetime(s.loc[~is_compact8], errors="coerce")
+        if getattr(parsed.dt, "tz", None) is not None:
+            parsed = parsed.dt.tz_localize(None)
+        out.loc[~is_compact8] = parsed
+    return out
+
+
+def normalize_namechange_df(
+    source: Path | str | pd.DataFrame,
+    *,
+    default_exchange: str | None = None,
+) -> pd.DataFrame:
+    """Normalize Tushare ``namechange(ts_code, name, start_date, end_date)`` or exchange
+    ``(证券代码, 变更日期, 变更后简称)`` records into a unified PIT namechange schema.
+
+    Output columns: ``["code", "name", "start_date", "end_date", "source_kind"]``
+    where ``source_kind`` is ``"interval"`` (explicit ``[start_date, end_date]``) or
+    ``"event"`` (effective from ``start_date`` until next change).
+    """
+    cols = ["code", "name", "start_date", "end_date", "source_kind"]
+    inferred_exch = default_exchange
+    if isinstance(source, (str, Path)):
+        p = Path(source).expanduser()
+        if not p.is_file():
+            return pd.DataFrame(columns=cols)
+        if inferred_exch is None:
+            lname = p.name.lower()
+            if lname.startswith("sh_") or "sse" in lname:
+                inferred_exch = "SH"
+            elif lname.startswith("sz_") or "szse" in lname:
+                inferred_exch = "SZ"
+            elif lname.startswith("bj_") or "bse" in lname:
+                inferred_exch = "BJ"
+        df = pd.read_parquet(p) if p.suffix.lower() == ".parquet" else pd.read_csv(p)
+    elif isinstance(source, pd.DataFrame):
+        df = source.copy()
+    else:
+        return pd.DataFrame(columns=cols)
+
+    if df is None or df.empty:
+        return pd.DataFrame(columns=cols)
+
+    code_col = next((c for c in ("code", "ts_code", "证券代码", "股票代码", "symbol") if c in df.columns), None)
+    name_col = next((c for c in ("name", "变更后简称", "ann_name", "new_name", "证券简称", "股票简称") if c in df.columns), None)
+    if code_col is None or name_col is None:
+        return pd.DataFrame(columns=cols)
+
+    if "start_date" in df.columns:
+        start_ser = _parse_pit_date_series(df["start_date"])
+        end_ser = (
+            _parse_pit_date_series(df["end_date"])
+            if "end_date" in df.columns
+            else pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+        )
+        source_kind = "interval"
+    else:
+        ev_date_col = next((c for c in ("变更日期", "change_date", "date", "ann_date") if c in df.columns), None)
+        if ev_date_col is None:
+            return pd.DataFrame(columns=cols)
+        start_ser = _parse_pit_date_series(df[ev_date_col])
+        end_ser = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+        source_kind = "event"
+
+    codes_norm = [_normalize_namechange_code(v, default_exchange=inferred_exch) for v in df[code_col]]
+    names_norm = df[name_col].fillna("").astype(str).str.strip()
+
+    out = pd.DataFrame(
+        {
+            "code": codes_norm,
+            "name": names_norm,
+            "start_date": start_ser,
+            "end_date": end_ser,
+            "source_kind": source_kind,
+        }
+    )
+    out = out.dropna(subset=["code", "start_date"]).reset_index(drop=True)
+    return out[cols]
+
+
+def _is_main_board_one_word_5pct_bar(
+    raw_open: float,
+    raw_high: float,
+    raw_low: float,
+    raw_close: float,
+    ref_close: float,
+) -> bool:
+    """Return True if a Main Board bar is a single-day exact one-word ±5% limit bar
+    (``open == high == low == close`` and ``|close / ref_close - 1| in [4.8%, 5.2%]``).
+
+    Activates ``is_st`` immediately on the very first ``-5%`` one-word limit-down day upon
+    ST capping, preventing backtest engines from mistaking the cap day for an unlocked bar.
+    """
+    if not (
+        math.isfinite(raw_open)
+        and math.isfinite(raw_high)
+        and math.isfinite(raw_low)
+        and math.isfinite(raw_close)
+        and math.isfinite(ref_close)
+        and raw_close > 0.0
+        and ref_close > 0.0
+    ):
+        return False
+    if abs(raw_high - raw_low) > 1e-4 or abs(raw_open - raw_close) > 1e-4:
+        return False
+    abs_ret = abs(raw_close / ref_close - 1.0)
+    return 0.048 <= abs_ret <= 0.052
+
+
+def build_pit_st_panel_from_namechanges(
+    cal: pd.DatetimeIndex,
+    codes: Sequence[str],
+    namechange_sources: Path | str | pd.DataFrame | Sequence[Path | str | pd.DataFrame] | None = None,
+    *,
+    raw_open: pd.DataFrame | None = None,
+    raw_high: pd.DataFrame | None = None,
+    raw_low: pd.DataFrame | None = None,
+    raw_close: pd.DataFrame | None = None,
+    enable_price_fallback: bool = True,
+    return_covered_codes: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, set[str]]:
+    """Construct full-market (SH60/SH68/SZ00/SZ30/BJ) strictly PIT ``is_st`` boolean panel.
+
+    Combines:
+      1. Exact PIT namechange state machine across all boards (including STAR ``SH68*`` ``*ST``
+         and delisting consolidation ``"退"``), supporting both Tushare
+         ``namechange(ts_code, name, start_date, end_date)`` and exchange
+         ``(证券代码, 变更日期, 变更后简称)`` formats.
+      2. Pure-price fallback ONLY for Main Board (``SH60``/``SZ00``) stocks lacking namechange
+         records: triggers immediately on a single-day exact one-word ±5% limit bar
+         (``open == high == low == close`` and ``|ret| in [4.8%, 5.2%]``) OR ``>= 2`` ±5%
+         limit touches in a rolling 40-day window.
+    """
+    cal_idx = pd.DatetimeIndex(pd.to_datetime(cal)).tz_localize(None)
+    code_list = [hub_codes.normalize_code(str(c)) if not str(c).startswith(("SH", "SZ", "BJ")) else str(c) for c in codes]
+    code_set = set(code_list)
+    n_days = len(cal_idx)
+
+    is_st = pd.DataFrame(False, index=cal_idx, columns=code_list, dtype=bool)
+    covered_codes: set[str] = set()
+    if n_days == 0 or not code_list:
+        return (is_st, covered_codes) if return_covered_codes else is_st
+
+    if namechange_sources is None:
+        src_list: list[Any] = []
+    elif isinstance(namechange_sources, (str, Path, pd.DataFrame)):
+        src_list = [namechange_sources]
+    else:
+        src_list = list(namechange_sources)
+
+    frames = [normalize_namechange_df(s) for s in src_list]
+    frames = [f for f in frames if not f.empty]
+
+    event_pre_gap_end: dict[str, int] = {}
+
+    if frames:
+        nc = pd.concat(frames, ignore_index=True)
+        nc = nc[nc["code"].isin(code_set)].copy()
+        if not nc.empty:
+            cal_start = cal_idx[0]
+            cal_end = cal_idx[-1]
+            # Strictly exclude future events (start_date > cal_end) BEFORE computing covered_codes!
+            nc = nc[nc["start_date"] <= cal_end].copy()
+
+        if not nc.empty:
+            # Sort chronologically per code; open-ended intervals come after closed ones on same start_date
+            nc["_end_is_na"] = nc["end_date"].isna().astype(np.int8)
+            nc = nc.sort_values(["code", "start_date", "_end_is_na", "end_date"], kind="mergesort")
+
+            for code_val, grp in nc.groupby("code", sort=False):
+                c_str = str(code_val)
+                # When both interval (e.g. Tushare namechange) and event (e.g. legacy sz_change_name)
+                # sources exist for the same code, prefer interval records so legacy event end_date=NaT
+                # cannot clobber closed uncap intervals!
+                has_interval = bool((grp["source_kind"] == "interval").any())
+                grp_use = grp[grp["source_kind"] == "interval"] if has_interval else grp
+                if grp_use.empty:
+                    continue
+
+                covered_codes.add(c_str)
+                col_st = np.zeros(n_days, dtype=bool)
+                if not has_interval:
+                    first_s_pos = int(cal_idx.searchsorted(grp_use["start_date"].min(), side="left"))
+                    if first_s_pos > 0:
+                        event_pre_gap_end[c_str] = first_s_pos
+
+                for row in grp_use.itertuples(index=False):
+                    s_dt = row.start_date
+                    e_dt = row.end_date
+                    if pd.isna(s_dt) or s_dt > cal_end:
+                        continue
+                    if pd.notna(e_dt) and e_dt < cal_start:
+                        continue
+                    s_pos = int(cal_idx.searchsorted(s_dt, side="left"))
+                    e_pos = int(cal_idx.searchsorted(e_dt, side="right")) if pd.notna(e_dt) else n_days
+                    if s_pos < e_pos:
+                        col_st[s_pos:e_pos] = is_st_name(str(row.name))
+                is_st[c_str] = col_st
+
+    # Pure-price fallback for Main Board (SH60/SZ00) stocks missing namechange records
+    # (and pre-first-event gap on event-only tables lacking IPO initial name records)
+    if enable_price_fallback and raw_close is not None and raw_high is not None and raw_low is not None:
+        fallback_main = [
+            c
+            for c in code_list
+            if c.startswith(("SH60", "SZ00")) and (c not in covered_codes or c in event_pre_gap_end)
+        ]
+        if fallback_main:
+            rc_m = raw_close.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
+            rh_m = raw_high.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
+            rl_m = raw_low.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
+            prev_rc = rc_m.ffill().shift(1)
+            r_m = rc_m / prev_rc.where(prev_rc > 0) - 1.0
+
+            hit_5_up = (r_m >= 0.047) & (r_m <= 0.053) & ((rh_m - rc_m).abs() <= 1e-4)
+            hit_5_dn = (r_m >= -0.053) & (r_m <= -0.047) & ((rl_m - rc_m).abs() <= 1e-4)
+            st_40d_2 = (hit_5_up | hit_5_dn).rolling(40, min_periods=1).sum() >= 2
+
+            if raw_open is not None:
+                ro_m = raw_open.reindex(index=cal_idx, columns=fallback_main).astype(np.float64)
+                one_word = (
+                    rc_m.notna()
+                    & (rc_m > 0.0)
+                    & ro_m.notna()
+                    & rh_m.notna()
+                    & rl_m.notna()
+                    & ((rh_m - rl_m).abs() <= 1e-4)
+                    & ((ro_m - rc_m).abs() <= 1e-4)
+                )
+                abs_ret = r_m.abs()
+                hit_one_word_5 = one_word & (abs_ret >= 0.048) & (abs_ret <= 0.052)
+            else:
+                hit_one_word_5 = pd.DataFrame(False, index=cal_idx, columns=fallback_main)
+
+            price_st = (st_40d_2 | hit_one_word_5).fillna(False).astype(bool)
+            for c in fallback_main:
+                if c not in covered_codes:
+                    is_st[c] = price_st[c]
+                else:
+                    gap_end = event_pre_gap_end[c]
+                    is_st.iloc[:gap_end, is_st.columns.get_loc(c)] = (
+                        is_st.iloc[:gap_end, is_st.columns.get_loc(c)] | price_st[c].iloc[:gap_end]
+                    )
+
+    return (is_st, covered_codes) if return_covered_codes else is_st
+
+
 def compute_board_limit_pct_panel(
     cal: pd.DatetimeIndex,
     codes: Sequence[str],
@@ -307,6 +595,7 @@ def bootstrap_equities_silver(
     v2_cache_dir: Path | str | None = DEFAULT_SMALL_CAP_V2_CACHE_DIR,
     hot_year: int = DEFAULT_HOT_YEAR,
     end_date: str | None = None,
+    namechange_sources: Path | str | pd.DataFrame | Sequence[Path | str | pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Materialize ``silver/bars_1d/equities/year=*.parquet`` + ``ashare_universe_intervals.parquet``
 
@@ -351,6 +640,49 @@ def bootstrap_equities_silver(
         if list(panels[name].columns) != sorted_codes or not panels[name].index.equals(cal):
             panels[name] = panels[name].reindex(index=cal, columns=sorted_codes)
 
+    # Reconcile full-market PIT ST state machine (SH60/SH68/SZ00/SZ30/BJ) + Main Board one-word ±5% fallback
+    # so re-bootstrapping Silver never inherits legacy SH68* *ST omissions or first-day -5% cap misses.
+    if namechange_sources is not None:
+        eff_nc_sources: list[Any] = (
+            [namechange_sources]
+            if isinstance(namechange_sources, (str, Path, pd.DataFrame))
+            else list(namechange_sources)
+        )
+    else:
+        eff_nc_sources = [
+            p
+            for p in (
+                cdir / "st_snapshots" / "namechange.parquet",
+                cdir / "st_snapshots" / "sh_change_name.parquet",
+                cdir / "st_snapshots" / "sz_change_name.parquet",
+                sdir / "pit_ledger" / "namechange.parquet",
+                sdir / "pit_ledger" / "sh_change_name.parquet",
+                sdir / "pit_ledger" / "sz_change_name.parquet",
+            )
+            if p.is_file()
+        ]
+
+    orig_is_st = panels["is_st"].fillna(False).astype(bool)
+    pit_st_df, nc_covered = build_pit_st_panel_from_namechanges(
+        cal,
+        sorted_codes,
+        eff_nc_sources,
+        raw_open=panels["raw_open"],
+        raw_high=panels["raw_high"],
+        raw_low=panels["raw_low"],
+        raw_close=panels["raw_close"],
+        enable_price_fallback=True,
+        return_covered_codes=True,
+    )
+    reconciled_is_st = orig_is_st.copy()
+    for c in sorted_codes:
+        if c in nc_covered:
+            reconciled_is_st[c] = pit_st_df[c]
+        elif c.startswith(("SH60", "SZ00")):
+            reconciled_is_st[c] = orig_is_st[c] | pit_st_df[c]
+    panels["is_st"] = reconciled_is_st
+    changed_st_cols = [c for c in sorted_codes if not reconciled_is_st[c].equals(orig_is_st[c])]
+
     # Load or derive exec_aux_panels (strictly read-only!)
     if aux_dir is not None and (aux_dir / "adj_open.parquet").is_file():
         adj_open_df = pd.read_parquet(aux_dir / "adj_open.parquet")
@@ -381,6 +713,41 @@ def bootstrap_equities_silver(
             panels["amount_yuan"],
             lim_pct,
         )
+
+    # Refresh close & open limit masks for any columns whose is_st changed after PIT reconciliation
+    if changed_st_cols:
+        lim_pct_chg = compute_board_limit_pct_panel(cal, changed_st_cols, panels["is_st"][changed_st_cols])
+        rc_chg = panels["raw_close"][changed_st_cols]
+        rh_chg = panels["raw_high"][changed_st_cols]
+        rl_chg = panels["raw_low"][changed_st_cols]
+        prev_rc_chg = rc_chg.ffill().shift(1)
+        panels["limit_up"] = panels["limit_up"].copy()
+        panels["limit_down"] = panels["limit_down"].copy()
+        panels["limit_up"][changed_st_cols] = (
+            prev_rc_chg.notna()
+            & (prev_rc_chg > 0)
+            & (rc_chg >= prev_rc_chg * (1.0 + lim_pct_chg - 0.002))
+            & (rh_chg <= rc_chg + 1e-4)
+        ).fillna(False).astype(bool)
+        panels["limit_down"][changed_st_cols] = (
+            prev_rc_chg.notna()
+            & (prev_rc_chg > 0)
+            & (rc_chg <= prev_rc_chg * (1.0 - lim_pct_chg + 0.002))
+            & (rl_chg >= rc_chg - 1e-4)
+        ).fillna(False).astype(bool)
+
+        lu_open_chg, ld_open_chg = compute_open_limit_panels(
+            panels["raw_open"][changed_st_cols],
+            rc_chg,
+            adj_open_df[changed_st_cols],
+            panels["adj_close"][changed_st_cols],
+            panels["amount_yuan"][changed_st_cols],
+            lim_pct_chg,
+        )
+        lu_open_df = lu_open_df.copy()
+        ld_open_df = ld_open_df.copy()
+        lu_open_df[changed_st_cols] = lu_open_chg
+        ld_open_df[changed_st_cols] = ld_open_chg
 
     if aux_dir is not None and (aux_dir / "industry_map.parquet").is_file():
         ind_df = pd.read_parquet(aux_dir / "industry_map.parquet")
@@ -991,6 +1358,7 @@ def append_daily_equities(
     quote_supplement: Mapping[str, Mapping[str, Any]] | None = None,
     append_benchmarks: bool = True,
     append_etfs: bool = True,
+    namechange_sources: Path | str | pd.DataFrame | Sequence[Path | str | pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Incrementally append bars strictly ``> last_date`` into ``silver/bars_1d/{equities,etfs,benchmarks}``.
 
@@ -1085,6 +1453,49 @@ def append_daily_equities(
                         "last_exact_pit_fin_risk": bool(last_row["exact_pit_fin_risk"]),
                     }
 
+                # Prepare optional PIT namechange sources for exact multi-day ST reconstruction
+                eff_nc_sources: list[Any] = []
+                if namechange_sources is not None:
+                    if isinstance(namechange_sources, (str, Path, pd.DataFrame)):
+                        eff_nc_sources = [namechange_sources]
+                    else:
+                        eff_nc_sources = list(namechange_sources)
+                else:
+                    for cand_nc in (
+                        sdir / "pit_ledger" / "namechange.parquet",
+                        sdir / "pit_intervals" / "namechange.parquet",
+                        sdir / "pit_ledger" / "sh_change_name.parquet",
+                        sdir / "pit_ledger" / "sz_change_name.parquet",
+                    ):
+                        if cand_nc.is_file():
+                            eff_nc_sources.append(cand_nc)
+
+                # Collect union of new dates across target codes for vectorized PIT namechange lookup
+                all_new_dates_set: set[pd.Timestamp] = set()
+                for c_dt in target_codes:
+                    df_tmp = bars_res.bars.get(c_dt)
+                    if df_tmp is not None and not df_tmp.empty:
+                        sub_dts = df_tmp.loc[
+                            (df_tmp["date"] > last_date_str) & (df_tmp["date"] <= end_dt), "date"
+                        ]
+                        for d_s in sub_dts:
+                            all_new_dates_set.add(pd.Timestamp(str(d_s)))
+                new_dates_cal = pd.DatetimeIndex(sorted(all_new_dates_set))
+                nc_st_panel: pd.DataFrame | None = None
+                nc_covered_codes: set[str] = set()
+                if eff_nc_sources and len(new_dates_cal) > 0:
+                    nc_st_panel, nc_covered_codes = build_pit_st_panel_from_namechanges(
+                        new_dates_cal,
+                        target_codes,
+                        eff_nc_sources,
+                        enable_price_fallback=False,
+                        return_covered_codes=True,
+                    )
+
+                today_str = hub_chain._now().date().isoformat()
+                is_multi_day_span = len(new_dates_cal) > 1
+                latest_new_date_str = new_dates_cal[-1].strftime("%Y-%m-%d") if len(new_dates_cal) > 0 else end_dt
+
                 for code in target_codes:
                     df_raw = bars_res.bars.get(code)
                     anc = anchors.get(code)
@@ -1144,14 +1555,18 @@ def append_daily_equities(
                     cur_ind = anc["last_industry_id"] if anc is not None else -1
                     cur_risk = anc["last_exact_pit_fin_risk"] if anc is not None else False
 
-                    st_flag = anc["last_is_st"] if anc is not None else False
-                    if code in uni_info and getattr(uni_info[code], "name", None):
-                        st_flag = is_st_name(str(uni_info[code].name))
+                    cur_st = anc["last_is_st"] if anc is not None else False
+                    live_uni_name = (
+                        str(uni_info[code].name)
+                        if (code in uni_info and getattr(uni_info[code], "name", None))
+                        else None
+                    )
                     q_supp = quote_supplement.get(code) if quote_supplement else None
-                    if q_supp and q_supp.get("name"):
-                        st_flag = is_st_name(str(q_supp["name"]))
+                    code_is_multi_day = is_multi_day_span or (len(sub_new) > 1)
+                    code_has_nc = (nc_st_panel is not None) and (code in nc_covered_codes)
 
                     b_str = hub_codes.board(code)
+                    is_main_board = code.startswith(("SH60", "SZ00"))
 
                     for row in sub_new.itertuples(index=False):
                         d_str = str(row.date)
@@ -1192,11 +1607,34 @@ def append_daily_equities(
                             first_new_ts = pd.Timestamp(str(sub_new.iloc[0]["date"]))
                             ld_val = int((d_ts - first_new_ts).days)
 
-                        lim_ratio = board_daily_limit_ratio(code, d_ts, st_flag)
                         pre_val = (
                             float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else float("nan")
                         )
                         ref_close = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
+
+                        # Strictly causal per-day ST resolution (zero multi-day look-ahead overwrite!)
+                        if code_has_nc and nc_st_panel is not None and d_ts in nc_st_panel.index:
+                            row_st_flag = bool(nc_st_panel.at[d_ts, code])
+                        else:
+                            row_st_flag = cur_st
+                            # Pure-price fallback on Main Board: exact one-word ±5% activates ST immediately
+                            if is_main_board and _is_main_board_one_word_5pct_bar(
+                                ro_val, rh_val, rl_val, rc_val, ref_close
+                            ):
+                                row_st_flag = True
+                            # Only overlay live exchange name when catching up to current day (never on historical backfill!)
+                            if not code_is_multi_day:
+                                if live_uni_name and end_dt >= today_str:
+                                    row_st_flag = is_st_name(live_uni_name)
+                            elif d_str == latest_new_date_str and d_str >= today_str and live_uni_name:
+                                row_st_flag = is_st_name(live_uni_name)
+                            if q_supp and q_supp.get("name"):
+                                q_dt = str(q_supp.get("date", "") or "")
+                                if (q_dt == d_str) or ((not q_dt) and (not code_is_multi_day)):
+                                    row_st_flag = is_st_name(str(q_supp["name"]))
+                        cur_st = row_st_flag
+
+                        lim_ratio = board_daily_limit_ratio(code, d_ts, row_st_flag)
 
                         # Close limit masks
                         if math.isfinite(ref_close) and ref_close > 0 and lim_ratio > 0:
@@ -1237,7 +1675,7 @@ def append_daily_equities(
                                 "float_shares": np.float32(cur_fs),
                                 "circ_mv": np.float32(cmv_val),
                                 "listed_days": np.int32(ld_val),
-                                "is_st": bool(st_flag),
+                                "is_st": bool(row_st_flag),
                                 "limit_up_open": bool(lu_open),
                                 "limit_down_open": bool(ld_open),
                                 "limit_up_close": bool(lu_close),
