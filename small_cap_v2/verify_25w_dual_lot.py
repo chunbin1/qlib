@@ -90,7 +90,8 @@ class DualLotConfig:
     cash_yield_annual: float = 0.02
     exposure_deadband: float = 0.05
     delist_haircut: float = 0.0
-    delist_tail_guard: int = 5
+    delist_tail_guard: int = 5  # Deprecated/unused: retained for backward-compatible signature
+    max_consec_halted_days: int = 45
 
 
 def _resolve_def_k(def_k_mode: int | str, def_budget: float) -> int:
@@ -142,9 +143,7 @@ def run_dual_lot_backtest(
     lim_up_np = panels.limit_up_open.to_numpy(dtype=bool, copy=False)
     lim_dn_np = panels.limit_down_open.to_numpy(dtype=bool, copy=False)
 
-    last_valid_idx = panels.get_last_valid_idx()
-    tail_guard = min(cfg.delist_tail_guard, max(1, n_cal - 1))
-    is_delisted = (last_valid_idx >= 0) & (last_valid_idx < n_cal - tail_guard)
+    halted_thresh = max(1, int(cfg.max_consec_halted_days))
 
     sc_slip = (cfg.sc_slip_rt_bps / 10_000.0) * 0.5
     def_slip = (cfg.def_slip_rt_bps / 10_000.0) * 0.5
@@ -161,6 +160,8 @@ def run_dual_lot_backtest(
 
     last_adj_close = np.full(n_stocks, np.nan, dtype=np.float64)
     last_raw_close = np.full(n_stocks, np.nan, dtype=np.float64)
+    has_seen_valid = np.zeros(n_stocks, dtype=bool)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
     for t_pre in range(start_i):
         c_p = adj_close_np[t_pre]
         ok_c = np.isfinite(c_p) & (c_p > 0.0)
@@ -168,6 +169,9 @@ def run_dual_lot_backtest(
         r_p = raw_close_np[t_pre]
         ok_r = np.isfinite(r_p) & (r_p > 0.0)
         last_raw_close[ok_r] = r_p[ok_r]
+        trad_pre = np.isfinite(amt_np[t_pre]) & (amt_np[t_pre] > 0.0) & ok_c
+        has_seen_valid |= trad_pre
+        consec_halted = np.where(trad_pre, 0, np.where(has_seen_valid, consec_halted + 1, 0))
 
     nav_arr = np.ones(n_sim, dtype=np.float64) * float(cfg.capital)
     turn_arr = np.zeros(n_sim, dtype=np.float64)
@@ -204,8 +208,9 @@ def run_dual_lot_backtest(
 
         valid_open = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_open
-        not_delist_last = (~is_delisted) | (t < last_valid_idx)
-        can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+        has_seen_valid |= tradable
+        consec_halted = np.where(tradable, 0, np.where(has_seen_valid, consec_halted + 1, 0))
+        can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
 
         open_mark = np.where(valid_open, ao, last_adj_close)
@@ -219,7 +224,7 @@ def run_dual_lot_backtest(
         def _force_delist(sh_arr: np.ndarray, hd_arr: np.ndarray, slip: float, is_sc: bool) -> None:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_stamp_rmb, total_slip_rmb, delist_closes, sc_sell_trades, def_sell_trades
             for j in np.where(sh_arr > 1e-12)[0]:
-                if is_delisted[j] and t >= last_valid_idx[j]:
+                if consec_halted[j] >= halted_thresh:
                     gross = sh_arr[j] * open_mark[j]
                     fill_g = gross * (1.0 - slip) * (1.0 - cfg.delist_haircut)
                     comm = max(cfg.min_comm, fill_g * cfg.sell_comm_rate) if fill_g > 0 else 0.0

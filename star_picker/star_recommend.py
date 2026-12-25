@@ -486,10 +486,15 @@ def resolve_star_is_st(
                 covered.add(c)
 
     # Overlay live exchange names ONLY on live date (target_ts >= now_ts); zero backward leak on historical dates!
+    # On live date, even codes already covered by a stale namechange table (e.g. end_date=NaT before refresh)
+    # get OR-updated if the live exchange name is newly capped *ST / delisting '退'.
     if norm_target >= eff_now:
         for c in code_idx:
+            live_nm = names.get(c, "")
             if c not in covered:
-                out.loc[c] = is_st_name(names.get(c, ""))
+                out.loc[c] = is_st_name(live_nm)
+            elif live_nm and is_st_name(live_nm):
+                out.loc[c] = True
     return out
 
 

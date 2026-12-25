@@ -294,8 +294,8 @@ def run_rebalance_backtest(
     earns 0.0 cash return for that slot.
     """
     work_df = df
-    date_to_idx: dict[pd.Timestamp, int] = {}
-    all_dates: list[pd.Timestamp] = []
+    all_dates = sorted(pd.to_datetime(work_df["date"]).unique())
+    date_to_idx = {d: i for i, d in enumerate(all_dates)}
     bench_close_map: dict[pd.Timestamp, float] = {}
     if return_trades:
         if "close" in df.columns:
@@ -305,8 +305,6 @@ def run_rebalance_backtest(
         else:
             work_df = df.copy()
             work_df["_bt_entry_price"] = np.nan
-        all_dates = sorted(pd.to_datetime(work_df["date"]).unique())
-        date_to_idx = {d: i for i, d in enumerate(all_dates)}
         bench_close_map = _load_2800_close_map()
 
     sub = work_df[(work_df["date"] >= "2021-01-01") & work_df["liquid"] & work_df[score_col].notna()].copy()
@@ -323,6 +321,7 @@ def run_rebalance_backtest(
     prev_longs = {}
     prev_shorts = {}
     prev_short_meta: dict[str, dict[str, Any]] = {}
+    frozen_shorts: list[dict[str, Any]] = []
     records = []
     trade_rows: list[dict[str, Any]] = []
     for dt in rebal_dates:
@@ -335,10 +334,14 @@ def run_rebalance_backtest(
         dt_ts = pd.Timestamp(dt)
         entry_dt_str = ""
         exit_dt_str = ""
-        if return_trades and dt_ts in date_to_idx:
+        e_ts = None
+        x_ts = None
+        if dt_ts in date_to_idx:
             d_idx = date_to_idx[dt_ts]
             e_ts = all_dates[d_idx + 1] if d_idx + 1 < len(all_dates) else None
             x_ts = all_dates[d_idx + 1 + HOLDING_DAYS] if d_idx + 1 + HOLDING_DAYS < len(all_dates) else None
+        rebal_exec_ts = e_ts if e_ts is not None else dt_ts
+        if return_trades:
             entry_dt_str = str(e_ts.date()) if e_ts is not None else ""
             exit_dt_str = str(x_ts.date()) if x_ts is not None else ""
             b_entry_px = bench_close_map.get(e_ts) if e_ts is not None else None
@@ -425,22 +428,34 @@ def run_rebalance_backtest(
                         "executable": is_exec,
                     })
 
-        # Short leg: ONLY officially shortable stocks on day t!
-        short_pool = g[g["is_shortable"] == 1].copy()
+        # Track in-flight frozen short slots whose deferred exit_date_20d extends strictly past
+        # this rebalance's T+1 entry execution date (`rebal_exec_ts`). Normal 20D trades exit on
+        # `rebal_exec_ts` (t_prev + 21 == t_cur + 1) and free their slot cleanly; suspended shorts
+        # whose resumption occurs later (`exit_ts > rebal_exec_ts`) remain frozen and tie up capital.
+        frozen_shorts = [item for item in frozen_shorts if item["exit_ts"] > rebal_exec_ts]
+        n_frozen = len(frozen_shorts)
+        frozen_weight = min(1.0, sum(float(item["weight"]) for item in frozen_shorts))
+        frozen_syms = {str(item["symbol"]) for item in frozen_shorts}
+        avail_slots = max(0, k - n_frozen)
+        avail_weight = max(0.0, 1.0 - frozen_weight)
+
+        # Short leg: ONLY officially shortable stocks on day t (excluding still-frozen suspended shorts)!
+        short_pool = g[(g["is_shortable"] == 1) & (~g["symbol"].astype(str).isin(frozen_syms))].copy()
         if max_ipo_days is not None and "days_since_ipo" in short_pool.columns:
             young_pool = short_pool[short_pool["days_since_ipo"] <= max_ipo_days]
-            if len(young_pool) >= max(8, k):
+            if len(young_pool) >= max(8, avail_slots):
                 short_pool = young_pool
-        if use_squeeze_guard and "prob_squeeze" in short_pool.columns and short_pool["prob_squeeze"].notna().sum() >= k + 2:
+        if use_squeeze_guard and "prob_squeeze" in short_pool.columns and short_pool["prob_squeeze"].notna().sum() >= max(avail_slots, 1) + 2:
             # Drop only extreme top 15% highest squeeze-risk tail before picking bottom-k
             thresh = short_pool["prob_squeeze"].quantile(0.85)
             filtered = short_pool[short_pool["prob_squeeze"] <= thresh]
-            if len(filtered) >= k:
+            if len(filtered) >= max(avail_slots, 1):
                 short_pool = filtered
 
         s_turn = 1.0
-        if len(short_pool) >= 3:
-            ks = min(k, len(short_pool))
+        min_pool_req = 3 if n_frozen == 0 else 1
+        if avail_slots > 0 and avail_weight > 1e-9 and len(short_pool) >= min_pool_req:
+            ks = min(avail_slots, len(short_pool))
             short_pool = short_pool.sort_values(score_col)
             if buffer_mult > 1.0 and prev_shorts:
                 keep_pool = set(short_pool.head(int(round(ks * buffer_mult)))["symbol"])
@@ -450,9 +465,10 @@ def run_rebalance_backtest(
             else:
                 short_df = short_pool.head(ks)
 
+            slot_w = avail_weight / float(len(short_df))
             short_exec = short_df["fwd_ret_20d"].notna()
             short_slot_rets = -short_df["fwd_ret_20d"].fillna(0.0)
-            short_gross = float(short_slot_rets.mean())
+            short_gross = float((short_slot_rets * slot_w).sum())
             if "actual_hold_days" in short_df.columns:
                 short_hold_days = (
                     pd.to_numeric(short_df["actual_hold_days"], errors="coerce")
@@ -463,25 +479,38 @@ def run_rebalance_backtest(
             else:
                 short_hold_days = np.full(len(short_df), float(HOLDING_DAYS), dtype=np.float64)
             short_slot_borrow = np.where(short_exec.to_numpy(dtype=bool), borrow_fee_annual * (short_hold_days / 252.0), 0.0)
-            short_borrow_cost = float(np.mean(short_slot_borrow))
+            short_borrow_cost = float(np.sum(short_slot_borrow * slot_w))
 
             prev_short_keys = set(prev_shorts.keys())
             cur_short_keys = set(short_df["symbol"].astype(str))
             if real_turnover:
-                cur_shorts = {s: 1.0 / len(short_df) for s in short_df["symbol"]}
+                cur_shorts = {s: slot_w for s in short_df["symbol"]}
+                for f_item in frozen_shorts:
+                    f_sym = str(f_item["symbol"])
+                    cur_shorts[f_sym] = cur_shorts.get(f_sym, 0.0) + float(f_item["weight"])
                 all_s = set(prev_shorts) | set(cur_shorts)
-                s_turn = 0.5 * sum(abs(cur_shorts.get(s, 0.0) - prev_shorts.get(s, 0.0)) for s in all_s) if prev_shorts else 1.0
+                s_turn = 0.5 * sum(abs(cur_shorts.get(s, 0.0) - prev_shorts.get(s, 0.0)) for s in all_s) if prev_shorts else float(sum(cur_shorts.values()))
                 prev_shorts = cur_shorts
                 short_net = short_gross - s_turn * rt_cost - short_borrow_cost
             else:
-                short_net = float((short_slot_rets.to_numpy(dtype=np.float64) - np.where(short_exec.to_numpy(dtype=bool), rt_cost, 0.0) - short_slot_borrow).mean())
+                short_net = float(np.sum((short_slot_rets.to_numpy(dtype=np.float64) - np.where(short_exec.to_numpy(dtype=bool), rt_cost, 0.0) - short_slot_borrow) * slot_w))
+
+            # Register any executable newly opened short whose exit_date_20d extends beyond this rebalance
+            # (on the next rebalance date next_dt_ts, those with exit_ts > next_dt_ts stay frozen and occupy slots!)
+            for _, row_f in short_df.iterrows():
+                if pd.notna(row_f.get("fwd_ret_20d")):
+                    raw_f_xdt = str(row_f.get("exit_date_20d") or "").strip()[:10]
+                    if raw_f_xdt:
+                        f_xts = pd.Timestamp(raw_f_xdt)
+                        if pd.notna(f_xts) and f_xts > rebal_exec_ts:
+                            frozen_shorts.append({"symbol": str(row_f["symbol"]), "exit_ts": f_xts, "weight": slot_w})
 
             sq_vals = short_df["fwd_max_squeeze_20d"]
             max_squeeze_hit = (sq_vals > 0.15).mean() if sq_vals.notna().any() else 0.0
             n_early_exit = int(short_df["early_exit_20d"].fillna(0).sum() + long_early_exit)
 
             if return_trades:
-                w_s = round(100.0 / len(short_df), 2)
+                w_s = round(slot_w * 100.0, 2)
                 for row_pos, (_, row) in enumerate(short_df.iterrows()):
                     sym = str(row["symbol"])
                     epx = row.get("_bt_entry_price")
@@ -586,7 +615,7 @@ def run_rebalance_backtest(
 
         records.append({
             "date": dt,
-            "year": dt.year,
+            "year": int(dt_ts.year),
             "n_univ": len(g),
             "n_short_pool": len(short_pool),
             "n_early_exit": n_early_exit,

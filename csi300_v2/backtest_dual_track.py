@@ -273,6 +273,84 @@ def build_limit_thresh_matrix(
     return limit_thresh
 
 
+def resolve_pit_is_st_matrix(
+    cal: pd.DatetimeIndex,
+    instruments: list[str],
+    *,
+    namechange_sources: Any = None,
+    is_st_panel_path: Path | None = None,
+    raw_open: pd.DataFrame | None = None,
+    raw_high: pd.DataFrame | None = None,
+    raw_low: pd.DataFrame | None = None,
+    raw_close: pd.DataFrame | None = None,
+    default_st_dir: Path | None = None,
+) -> np.ndarray:
+    """Resolve full-market PIT ``is_st`` matrix ``(T, N)`` with graceful fusion for uncovered codes.
+
+    When disk ``st_snapshots`` only has ``sz_change_name.parquet`` (missing SSE ``namechange.parquet`` /
+    ``sh_change_name.parquet``), uncovered codes (especially ``SH60*``) are fused with
+    ``panels/is_st.parquet`` (if present) AND Main Board one-word ±5% pure-price fallback so SSE ST
+    stocks never silently degrade to all-False.
+    """
+    from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
+    T, N = len(cal), len(instruments)
+    if T == 0 or N == 0:
+        return np.zeros((T, N), dtype=bool)
+
+    if namechange_sources is not None:
+        sources: list[Any] = (
+            [namechange_sources]
+            if isinstance(namechange_sources, (str, Path, pd.DataFrame))
+            else list(namechange_sources)
+        )
+    else:
+        st_dir = (
+            Path(default_st_dir).expanduser()
+            if default_st_dir is not None
+            else Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/st_snapshots").expanduser()
+        )
+        sources = [
+            p
+            for p in (
+                st_dir / "namechange.parquet",
+                st_dir / "sh_change_name.parquet",
+                st_dir / "sz_change_name.parquet",
+            )
+            if p.is_file()
+        ]
+
+    has_ohlc = raw_close is not None and raw_high is not None and raw_low is not None
+    st_df, covered = build_pit_st_panel_from_namechanges(
+        cal,
+        instruments,
+        sources,
+        raw_open=raw_open,
+        raw_high=raw_high,
+        raw_low=raw_low,
+        raw_close=raw_close,
+        enable_price_fallback=has_ohlc,
+        return_covered_codes=True,
+    )
+
+    # Fuse panels/is_st.parquet ONLY for stocks NOT covered by namechange tables (e.g. SH60* when only sz_change_name exists)
+    uncovered = [c for c in instruments if c not in covered]
+    if uncovered:
+        cand_st_panel = (
+            Path(is_st_panel_path).expanduser()
+            if is_st_panel_path is not None
+            else Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/is_st.parquet").expanduser()
+        )
+        if cand_st_panel.is_file():
+            raw_st_p = pd.read_parquet(cand_st_panel)
+            raw_st_p.index = pd.to_datetime(raw_st_p.index).tz_localize(None)
+            panel_sub = raw_st_p.reindex(index=cal, columns=uncovered).fillna(False).astype(bool)
+            for c in uncovered:
+                st_df[c] = st_df[c] | panel_sub[c]
+
+    return st_df.reindex(index=cal, columns=instruments).fillna(False).to_numpy(dtype=bool)
+
+
 def load_market_data(
     start_date: str = "2019-06-01",
     end_date: str | None = None,
@@ -317,7 +395,7 @@ def load_market_data(
     # Load Qlib OHLCV + VWAP for all historical CSI 300 stocks (unfiltered by active interval so held stocks leaving CSI 300 can still be priced/sold!)
     feats = D.features(
         instruments,
-        ["$open", "$close", "$vwap", "$volume"],
+        ["$open", "$high", "$low", "$close", "$vwap", "$volume"],
         start_time=start_date,
         end_time=end_date,
     )
@@ -325,6 +403,8 @@ def load_market_data(
     feats.index.names = ["datetime", "instrument"]
 
     open_px = np.full((T, N), np.nan, dtype=np.float64)
+    high_px = np.full((T, N), np.nan, dtype=np.float64)
+    low_px = np.full((T, N), np.nan, dtype=np.float64)
     close_px = np.full((T, N), np.nan, dtype=np.float64)
     vwap_px = np.full((T, N), np.nan, dtype=np.float64)
     raw_px = np.full((T, N), np.nan, dtype=np.float64)
@@ -338,6 +418,8 @@ def load_market_data(
     ok = (d_idx >= 0) & (i_idx >= 0)
 
     open_px[d_idx[ok], i_idx[ok]] = feats["$open"].to_numpy(dtype=np.float64)[ok]
+    high_px[d_idx[ok], i_idx[ok]] = feats["$high"].to_numpy(dtype=np.float64)[ok]
+    low_px[d_idx[ok], i_idx[ok]] = feats["$low"].to_numpy(dtype=np.float64)[ok]
     close_px[d_idx[ok], i_idx[ok]] = feats["$close"].to_numpy(dtype=np.float64)[ok]
     vwap_px[d_idx[ok], i_idx[ok]] = feats["$vwap"].to_numpy(dtype=np.float64)[ok]
     vol_vals = feats["$volume"].to_numpy(dtype=np.float64)[ok]
@@ -351,43 +433,18 @@ def load_market_data(
         valid_c = np.isfinite(close_px[t]) & (close_px[t] > 0)
         last_c[valid_c] = close_px[t, valid_c]
 
-    # Load PIT is_st matrix for Main Board 5% limit threshold (before 2026-07-06)
-    is_st_mat = np.zeros((T, N), dtype=bool)
-    st_loaded = False
-    if namechange_sources is not None:
-        from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
-
-        st_df = build_pit_st_panel_from_namechanges(cal, instruments, namechange_sources, enable_price_fallback=False)
-        is_st_mat = st_df.to_numpy(dtype=bool)
-        st_loaded = True
-    else:
-        default_st_dir = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/st_snapshots").expanduser()
-        auto_sources = [
-            p
-            for p in (
-                default_st_dir / "namechange.parquet",
-                default_st_dir / "sh_change_name.parquet",
-                default_st_dir / "sz_change_name.parquet",
-            )
-            if p.is_file()
-        ]
-        if auto_sources:
-            from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
-
-            st_df = build_pit_st_panel_from_namechanges(cal, instruments, auto_sources, enable_price_fallback=False)
-            is_st_mat = st_df.to_numpy(dtype=bool)
-            st_loaded = True
-
-    if not st_loaded:
-        cand_st_panel = (
-            Path(is_st_panel_path).expanduser()
-            if is_st_panel_path is not None
-            else Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/is_st.parquet").expanduser()
-        )
-        if cand_st_panel.is_file():
-            raw_st_p = pd.read_parquet(cand_st_panel)
-            raw_st_p.index = pd.to_datetime(raw_st_p.index).tz_localize(None)
-            is_st_mat = raw_st_p.reindex(index=cal, columns=instruments).fillna(False).to_numpy(dtype=bool)
+    # Load PIT is_st matrix for Main Board 5% limit threshold (before 2026-07-06), fusing panels/is_st.parquet
+    # and Main Board one-word ±5% price fallback for uncovered codes (e.g. SH60* when only sz_change_name exists)
+    is_st_mat = resolve_pit_is_st_matrix(
+        cal,
+        instruments,
+        namechange_sources=namechange_sources,
+        is_st_panel_path=is_st_panel_path,
+        raw_open=pd.DataFrame(open_px, index=cal, columns=instruments),
+        raw_high=pd.DataFrame(high_px, index=cal, columns=instruments),
+        raw_low=pd.DataFrame(low_px, index=cal, columns=instruments),
+        raw_close=pd.DataFrame(close_px, index=cal, columns=instruments),
+    )
 
     # Board- and ST-aware limit threshold matrix (5% for Main Board ST before 2026-07-06)
     limit_thresh = build_limit_thresh_matrix(cal, instruments, is_st_mat=is_st_mat)

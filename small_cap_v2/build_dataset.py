@@ -566,21 +566,21 @@ def build_pit_fundamental_and_industry_panels(
         # Sort chronologically by (notice_date, report_date)
         grp_s = grp.sort_values(["notice_date", "report_date"], kind="mergesort")
 
-        # Seed quasi-static initial industry label ONLY from earliest non-null quarter within/before calendar
-        # (Spec Section 2: fallback earliest available industry fills ONLY the pre-first-filing gap;
-        #  never overwrites historical disclosures and never pulls post-window future filings backward!)
+        # Strictly causal truncation-invariant industry seed: ONLY pre-window filings (start_pos == 0,
+        # i.e. notice_date < cal[0]) may seed [:first_s_pos]. NEVER pull an in-window future first
+        # filing (0 < start_pos < n_days) backward into earlier dates!
         cur_ind_id = -1
         seed_ind_id = -1
         if seed_static_industry:
             for row_s in grp_s.itertuples(index=False):
+                sp_seed = int(np.searchsorted(cal_ns, pd.Timestamp(row_s.notice_date).to_datetime64(), side="right"))
+                if sp_seed > 0:
+                    break
                 if pd.notna(row_s.industry):
                     s_ind = str(row_s.industry).strip()
                     if s_ind in ind_name_to_id:
-                        sp_seed = int(np.searchsorted(cal_ns, pd.Timestamp(row_s.notice_date).to_datetime64(), side="right"))
-                        if sp_seed < n_days:
-                            seed_ind_id = ind_name_to_id[s_ind]
-                            cur_ind_id = seed_ind_id
-                        break
+                        seed_ind_id = ind_name_to_id[s_ind]
+                        cur_ind_id = seed_ind_id
 
         avail_by_rd: dict[pd.Timestamp, dict[str, Any]] = {}
         active_rd: pd.Timestamp | None = None

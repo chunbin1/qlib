@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -245,6 +246,7 @@ def execute_short_rev_whole_share(
     short_drag_ann: float = 0.0085,
     exec_valid: np.ndarray | None = None,
     max_consec_halted_days: int = 45,
+    prolonged_halt_haircut: float = 0.30,
 ) -> dict[str, Any]:
     all_dates = bundle.dates
     i0 = all_dates.index(start_date)
@@ -366,13 +368,18 @@ def execute_short_rev_whole_share(
         inv_vol_w=inv_vol_w,
         gross_scale=gross_scale,
     )
+    runner_kwargs: dict[str, Any] = {
+        "policy": policy,
+        "trade_days": frozenset(exec_dates),
+        "max_consec_halted_days": int(max_consec_halted_days),
+    }
+    if "prolonged_halt_haircut" in inspect.signature(DailyEventRunner.__init__).parameters:
+        runner_kwargs["prolonged_halt_haircut"] = float(prolonged_halt_haircut)
     run_res = DailyEventRunner(
         daily_strat,
         view,
         broker,
-        policy=policy,
-        trade_days=frozenset(exec_dates),
-        max_consec_halted_days=int(max_consec_halted_days),
+        **runner_kwargs,
     ).run()
 
     eq_all = np.asarray(run_res.equity, dtype=np.float64)

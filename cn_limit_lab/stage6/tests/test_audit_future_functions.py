@@ -22,12 +22,34 @@ import numpy as np
 import pandas as pd
 import pytest
 
-try:
-    import qlib as _compiled_qlib  # noqa: F401 — resolve compiled editable qlib before appending worktree root
-except Exception:
-    pass
-
 _QLIB_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _ensure_compiled_qlib() -> None:
+    if "qlib" in sys.modules:
+        try:
+            import qlib.data._libs.rolling  # noqa: F401
+            return
+        except ModuleNotFoundError:
+            for mod_k in [k for k in list(sys.modules) if k == "qlib" or k.startswith("qlib.")]:
+                sys.modules.pop(mod_k, None)
+    repo_str = str(_QLIB_ROOT)
+    removed = [i for i, p in enumerate(sys.path) if p in ("", ".", repo_str)]
+    saved = [(i, sys.path[i]) for i in removed]
+    for i in reversed(removed):
+        sys.path.pop(i)
+    try:
+        import qlib  # noqa: F401
+        import qlib.data._libs.rolling  # noqa: F401
+    except Exception:
+        pass
+    finally:
+        for i, val in saved:
+            sys.path.insert(i, val)
+
+
+_ensure_compiled_qlib()
+
 for _p in (
     _QLIB_ROOT,
     _QLIB_ROOT / "cn_limit_lab" / "micro_limit",
@@ -741,4 +763,107 @@ def test_load_m5_c_0935_panel_handles_unsorted_codes(tmp_path: Path) -> None:
     assert float(panel.loc[cal[1], "SZ300999"]) == pytest.approx(33.5, rel=1e-5)
     assert float(panel.loc[cal[1], "SH600001"]) == pytest.approx(11.2, rel=1e-5)
     assert float(panel.loc[cal[1], "SZ000002"]) == pytest.approx(22.8, rel=1e-5)
+
+
+def test_p2_n4_cb_same_day_close_limit_down_exposure_no_double_count(tmp_path: Path) -> None:
+    """[P2-N4] When a T+0 CB bought at 09:30 Open is locked at -20% close limit-down and carried overnight,
+    exp_arr[k] must NOT double-count the bond in both day_buy and carry_eq (exposure <= 1.0)."""
+    cal = _write_synthetic_cb_panel(tmp_path, n_days=12)
+    p = load_cb_wide_panels(tmp_path)
+    sc_df = pd.DataFrame(1.0, index=p.cal, columns=p.codes)
+    sc_df["110002.SH"] = 10.0
+
+    # Day 5: Bond 1 opens at 100.0 and locks at -20% close limit-down (80.0);
+    # Day 6: unseals at 75.0 open and exits cleanly.
+    p.close_px.iloc[4, 1] = 100.0
+    p.open_px.iloc[5, 1] = 100.0
+    p.low_px.iloc[5, 1] = 80.0
+    p.close_px.iloc[5, 1] = 80.0
+    p.limit_down_close.iloc[5, 1] = True
+    p.open_px.iloc[6, 1] = 75.0
+    p.close_px.iloc[6, 1] = 75.0
+
+    trig = pd.DataFrame(False, index=p.cal, columns=p.codes)
+    trig.iloc[4, 1] = True  # Trigger at day 4 close -> buy day 5 open
+    res = run_cb_t0_sameday_backtest(
+        p,
+        sc_df,
+        trig,
+        top_k=1,
+        capital=100_000.0,
+        slip_rt_bps=0.0,
+        min_comm=0.0,
+        start_date=str(cal[1].date()),
+        end_date=str(cal[10].date()),
+    )
+    assert res["stats"]["lim_dn_close_locks"] == 1
+    # Previously day_buy (~100k) + carry_eq (~80k) / 100k = 1.80! Now strictly <= 1.0!
+    assert float(res["exposure"].loc[cal[5]]) <= 1.0 + 1e-6
+    assert float(res["exposure"].loc[cal[5]]) == pytest.approx(1.0, abs=0.02)
+
+
+def test_p2_cleanup_stage6_main_st_10pct_reform_2026_07_06() -> None:
+    """[P2-Cleanup] Stage 6 14:30 fuse limit-down check must switch Main Board ST from 5% to 10% on 2026-07-06."""
+    cal = pd.DatetimeIndex(
+        [
+            "2026-06-30",
+            "2026-07-01",
+            "2026-07-02",
+            "2026-07-03",  # Friday before 2026-07-06: Main Board ST limit is 5%
+            "2026-07-06",  # Monday reform effective date: Main Board ST limit is 10%
+            "2026-07-07",
+        ]
+    )
+    n_d, n_c = len(cal), 2
+
+    def _make_store() -> FastMarketStore:
+        st = _build_equity_store(n_days=n_d, n_stocks=n_c)
+        st.cal = cal
+        st.raw_open[:] = 10.0
+        st.raw_close[:] = 10.0
+        st.adj_open[:] = 10.0
+        st.adj_close[:] = 10.0
+        st.is_st[:, 0] = True  # SH600001 is Main Board ST
+        return st
+
+    scores = np.tile(np.array([10.0, 1.0], dtype=np.float32), (n_d, 1))
+    elig = np.ones((n_d, n_c), dtype=bool)
+    pspec = Stage6PortfolioSpec(mode="buffer", top_k=1, hold_buffer=2, rebal_freq=10, rebal_harvest_band=0.0)
+    cfg = Stage6SimConfig(
+        capital=100_000.0,
+        start_date=str(cal[1].date()),
+        end_date=str(cal[-1].date()),
+        stock_slip_rt_bps=0.0,
+        min_comm=0.0,
+        cash_yield_annual=0.0,
+        def_mode="none_cash",
+    )
+
+    # Case 1: 2026-07-03 (pre-reform) -5% at 14:30 -> locked at 5% ST limit-down (blocked!)
+    m5_pre = np.full((n_d, n_c), 10.0, dtype=np.float32)
+    m5_pre[3, 0] = 9.50
+    cb_pre = np.zeros(n_d, dtype=bool)
+    cb_pre[3] = True
+    res_pre = run_stage6_lot_sim(
+        _make_store(), scores, elig, elig, pspec, cfg,
+        circuit_breaker_1430_np=cb_pre,
+        m5_c_1430_np=m5_pre,
+        m5_vwap_1430_1455_np=m5_pre,
+    )
+    assert res_pre["stats"]["cb_1430_triggers"] == 0
+    assert res_pre["stats"]["lim_dn_locks"] == 1
+
+    # Case 2: 2026-07-06 (reform effective date) -5% at 14:30 -> NOT locked under new 10% limit (executes!)
+    m5_post = np.full((n_d, n_c), 10.0, dtype=np.float32)
+    m5_post[4, 0] = 9.50
+    cb_post = np.zeros(n_d, dtype=bool)
+    cb_post[4] = True
+    res_post = run_stage6_lot_sim(
+        _make_store(), scores, elig, elig, pspec, cfg,
+        circuit_breaker_1430_np=cb_post,
+        m5_c_1430_np=m5_post,
+        m5_vwap_1430_1455_np=m5_post,
+    )
+    assert res_post["stats"]["cb_1430_triggers"] == 1
+    assert res_post["stats"]["lim_dn_locks"] == 0
 

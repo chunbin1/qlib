@@ -295,7 +295,10 @@ def simulate_bar_by_bar_stop_and_trail(
                         if bc >= trail_px:
                             ex = bc
                             break
-                        if bc > bo and bh >= trail_px:
+                        # SHORT same-bar bounce sweep: bullish reversal (bc > bo) OR opened below trail_px
+                        # (bo < trail_px) with bh >= trail_px. Bearish bars with bo >= trail_px & bc <= bo
+                        # have bh >= bo >= trail_px BEFORE the arming drop and are NOT post-arm bounces.
+                        if (bc > bo or bo < trail_px) and bh >= trail_px:
                             ex = trail_px
                             break
         return -(ex / ent - 1.0)
@@ -329,7 +332,10 @@ def simulate_bar_by_bar_stop_and_trail(
                     if bc <= trail_px:
                         ex = bc
                         break
-                    if bc < bo and bl <= trail_px:
+                    # LONG same-bar pullback sweep: bearish reversal (bc < bo) OR opened above trail_px
+                    # (bo > trail_px) with bl <= trail_px. Bullish bars with bo <= trail_px & bc >= bo
+                    # have bl <= bo <= trail_px BEFORE the arming rally and are NOT post-arm pullbacks.
+                    if (bc < bo or bo > trail_px) and bl <= trail_px:
                         ex = trail_px
                         break
     return ex / ent - 1.0

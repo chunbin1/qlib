@@ -9,7 +9,34 @@ import numpy as np
 import pandas as pd
 
 HK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, HK_DIR)
+REPO_ROOT = os.path.dirname(HK_DIR)
+
+
+def _ensure_compiled_qlib() -> None:
+    if "qlib" in sys.modules:
+        try:
+            import qlib.data._libs.rolling  # noqa: F401
+            return
+        except ModuleNotFoundError:
+            for mod_k in [k for k in list(sys.modules) if k == "qlib" or k.startswith("qlib.")]:
+                sys.modules.pop(mod_k, None)
+    removed = [i for i, p in enumerate(sys.path) if p in ("", ".", REPO_ROOT)]
+    saved = [(i, sys.path[i]) for i in removed]
+    for i in reversed(removed):
+        sys.path.pop(i)
+    try:
+        import qlib  # noqa: F401
+        import qlib.data._libs.rolling  # noqa: F401
+    except Exception:
+        pass
+    finally:
+        for i, val in saved:
+            sys.path.insert(i, val)
+
+
+_ensure_compiled_qlib()
+if HK_DIR not in sys.path:
+    sys.path.append(HK_DIR)
 
 
 def _load_mod(name: str, filename: str):
@@ -676,6 +703,102 @@ def test_m6_halted_short_resumption_buyout_squeeze_and_multi_month_borrow_fee() 
     # Row 3 exits 2022-02-20 > latest_dt (2022-01-05) -> purged from va_live_m!
     assert list(tr_live_m) == [True, False, False, False, False]
     assert list(va_live_m) == [False, False, True, False, False]
+
+
+def test_p2_b_deferred_exit_matching_bench_return_and_frozen_short_slot_deduction() -> None:
+    """[P2-B]
+    1) When t+21 is suspended and settles on later resumption t_end_eff, fwd_excess_20d uses exact
+       [t_entry, t_end_eff] benchmark return (not fixed 20d bench_fwd_20d).
+    2) run_rebalance_backtest tracks in-flight frozen shorts (exit_date_20d > dt_ts) and deducts
+       both occupied slot count and capital weight on subsequent rebalance dates.
+    """
+    # Part 1: Matching [t_entry, t_end_eff] benchmark return in 02:build_stock_panel
+    dates = pd.bdate_range("2025-01-02", periods=60).strftime("%Y-%m-%d").tolist()
+    # Benchmark rises linearly: close[t] = 100 + t (so 20d return != 30d return!)
+    b_close = np.array([100.0 + float(i) for i in range(60)], dtype=np.float64)
+    b_fwd20 = [b_close[i + 21] / b_close[i + 1] - 1.0 if i + 21 < 60 else np.nan for i in range(60)]
+    bench = pd.DataFrame({
+        "date": dates,
+        "close": b_close,
+        "bench_ret_20d": 0.01,
+        "bench_fwd_20d": b_fwd20,
+    })
+    # Stock trades on days 0..20 and resumes on day 35 (suspended across day 21..34)
+    traded_idx = list(range(21)) + list(range(35, 60))
+    px = pd.DataFrame({
+        "date": [dates[i] for i in traded_idx],
+        "open": [10.0] * len(traded_idx),
+        "high": [10.5] * len(traded_idx),
+        "low": [9.5] * len(traded_idx),
+        "close": [10.0 if i < 21 else 8.0 for i in traded_idx],
+        "raw_close": [10.0 if i < 21 else 8.0 for i in traded_idx],
+        "volume": [100_000.0] * len(traded_idx),
+        "factor": [1.0] * len(traded_idx),
+    })
+    meta = {"listing_date": dates[0], "industry": "Tech", "is_consumer": 0, "is_food18": 0}
+    panel = m02.build_stock_panel("09988", meta, px, None, bench, {}, {}, pd.DataFrame(columns=["date_dt", "sfc_avail_dt"]))
+    assert panel is not None
+    # Row i_t=0: t_entry=1 (close=10.0), t_sched=21 (suspended!), resumes at t_end_eff=35 (close=8.0)
+    row0 = panel.iloc[0]
+    expected_stock_ret = 8.0 / 10.0 - 1.0
+    expected_bench_span_ret = b_close[35] / b_close[1] - 1.0
+    assert abs(float(row0["fwd_ret_20d"]) - expected_stock_ret) < 1e-9
+    assert abs(float(row0["fwd_excess_20d"]) - (expected_stock_ret - expected_bench_span_ret)) < 1e-9
+    # Strictly differs from naive fixed 20d excess!
+    assert abs(float(row0["fwd_excess_20d"]) - (expected_stock_ret - b_fwd20[0])) > 0.05
+
+    # Part 2: Frozen short slot & capital deduction across rebalances in 04:run_rebalance_backtest
+    rebal_d1 = dates[0]
+    rebal_d2 = dates[20]
+    rebal_d3 = dates[40]
+    bt_rows = []
+    # 12 shortable stocks -> k = min(top_k=3, max(3, 12//4=3)) = 3 slots!
+    # On rebal_d1, HK00001 and HK00002 (worst 2 scores) get suspended and do NOT exit until dates[35] (> rebal_d2, < rebal_d3)!
+    # Therefore on rebal_d2, 2 of 3 slots (66.7% weight) are STILL FROZEN -> rebal_d2 can ONLY open 1 new short (33.3% weight)!
+    # On rebal_d3, both thawed (dates[35] <= dates[40]) -> full 3 slots (100% weight) available again!
+    for d_str in dates[:45]:
+        for s_i in range(1, 13):
+            sym = f"HK{s_i:05d}"
+            is_frozen_pair = (d_str == rebal_d1) and (s_i in (1, 2))
+            bt_rows.append({
+                "date": d_str,
+                "symbol": sym,
+                "code": f"{s_i:05d}",
+                "name": sym,
+                "industry": "Tech",
+                "is_shortable": 1,
+                "liquid": True,
+                "score": float(s_i),  # ascending: HK00001..HK00003 are bottom-3 shorts
+                "fwd_ret_20d": -0.10,
+                "bench_fwd_20d": 0.01,
+                "fwd_max_squeeze_20d": 0.02,
+                "early_exit_20d": 1.0 if is_frozen_pair else 0.0,
+                "actual_hold_days": 34.0 if is_frozen_pair else 20.0,
+                "exit_date_20d": dates[35] if is_frozen_pair else dates[min(59, dates.index(d_str) + 21)],
+                "close": 10.0,
+                "raw_close": 10.0,
+            })
+    bt_df = pd.DataFrame(bt_rows)
+    bt_df["date"] = pd.to_datetime(bt_df["date"])
+    res_bt, trades = m04.run_rebalance_backtest(
+        bt_df,
+        score_col="score",
+        top_k=3,
+        long_mode="bench",
+        real_turnover=True,
+        return_trades=True,
+    )
+    trade_list = trades.to_dict("records") if isinstance(trades, pd.DataFrame) else list(trades)
+    sh_d1 = [t for t in trade_list if t["side"] == "short" and t["rebal_date"] == rebal_d1]
+    sh_d2 = [t for t in trade_list if t["side"] == "short" and t["rebal_date"] == rebal_d2]
+    sh_d3 = [t for t in trade_list if t["side"] == "short" and t["rebal_date"] == rebal_d3]
+    assert len(sh_d1) == 3
+    # On rebal_d2: 2 slots frozen (HK00001, HK00002), ONLY 1 new short slot opened with ~33.33% weight!
+    assert len(sh_d2) == 1
+    assert sh_d2[0]["symbol"] not in {"HK00001", "HK00002"}
+    assert abs(float(sh_d2[0]["weight_pct"]) - 33.33) < 0.2
+    # On rebal_d3: all frozen slots thawed -> back to full 3 slots!
+    assert len(sh_d3) == 3
 
 
 if __name__ == "__main__":

@@ -531,13 +531,19 @@ def simulate_bar_by_bar_ib_exit(
                     cand = trough * (1.0 + p2)
                     if cand < new_stop:
                         new_stop = cand
-            # Step 3: Pessimistic intra-bar reversal check against close AND intra-bar bounce sweep
+            # Step 3: Pessimistic intra-bar reversal check against close AND intra-bar bounce sweep.
+            # For SHORT:
+            #   - (bc > bo and bh >= eff_stop): bullish reversal bar swept upward through eff_stop.
+            #   - (bo < eff_stop and bh >= eff_stop): bar opened BELOW eff_stop, so reaching bh >= eff_stop
+            #     MUST have crossed eff_stop upward AFTER opening below it (even if bc <= bo).
+            #   - Bearish bar with bo >= eff_stop and bc <= bo: bh >= bo >= eff_stop occurs BEFORE the
+            #     downward leg that armed eff_stop, so it must NOT be misclassified as a post-arm bounce.
             if new_stop < eff_stop:
                 eff_stop = new_stop
                 if bc >= eff_stop:
                     ex = bc
                     break
-                if bc > bo and bh >= eff_stop:
+                if (bc > bo or bo < eff_stop) and bh >= eff_stop:
                     ex = eff_stop
                     break
         return -(ex / ent - 1.0)
@@ -579,13 +585,19 @@ def simulate_bar_by_bar_ib_exit(
                 cand = peak * (1.0 - p2)
                 if cand > new_stop:
                     new_stop = cand
-        # Step 3: Pessimistic intra-bar reversal check against close AND intra-bar pullback sweep
+        # Step 3: Pessimistic intra-bar reversal check against close AND intra-bar pullback sweep.
+        # For LONG:
+        #   - (bc < bo and bl <= eff_stop): bearish reversal bar swept downward through eff_stop.
+        #   - (bo > eff_stop and bl <= eff_stop): bar opened ABOVE eff_stop, so reaching bl <= eff_stop
+        #     MUST have crossed eff_stop downward AFTER opening above it (even if bc >= bo).
+        #   - Bullish bar with bo <= eff_stop and bc >= bo: bl <= bo <= eff_stop occurs BEFORE the
+        #     upward leg that armed eff_stop, so it must NOT be misclassified as a post-arm pullback.
         if new_stop > eff_stop:
             eff_stop = new_stop
             if bc <= eff_stop:
                 ex = bc
                 break
-            if bc < bo and bl <= eff_stop:
+            if (bc < bo or bo > eff_stop) and bl <= eff_stop:
                 ex = eff_stop
                 break
     return ex / ent - 1.0

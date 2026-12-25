@@ -1400,3 +1400,81 @@ def test_pit_st_future_events_not_covered_and_interval_beats_legacy_event() -> N
     assert bool(st_panel.loc[pd.Timestamp("2024-05-07"), "SZ000001"]) is True
     assert bool(st_panel.loc[pd.Timestamp("2024-05-08"), "SZ000001"]) is False
     assert bool(st_panel.loc[pd.Timestamp("2024-05-15"), "SZ000001"]) is False
+
+
+def test_p1_n2_live_day_overrides_stale_namechange_and_st_reform_date(tmp_path: Path) -> None:
+    """[P1-N2] On live day (>= today_str), even codes covered by a stale namechange table (end_date=NaT)
+    must OR-activate is_st from fresh exchange name / Main Board one-word ±5%, while historical days (< today)
+    NEVER back-project live names. Also verifies 2026-07-06 Main Board ST 5% -> 10% boundary."""
+    from cn_data_hub.schema import InstrumentInfo
+    from cn_data_hub.v2.silver import (
+        board_daily_limit_ratio,
+        bootstrap_equities_silver,
+        compute_board_limit_pct_panel,
+    )
+
+    # 1) 2026-07-06 Main Board ST 5% -> 10% boundary
+    assert board_daily_limit_ratio("SH600000", pd.Timestamp("2026-07-03"), True) == pytest.approx(0.05)
+    assert board_daily_limit_ratio("SH600000", pd.Timestamp("2026-07-06"), True) == pytest.approx(0.10)
+    cal_r = pd.DatetimeIndex(["2026-07-03", "2026-07-06"])
+    st_r = pd.DataFrame({"SH600000": [True, True], "SH688001": [True, True]}, index=cal_r)
+    lim_r = compute_board_limit_pct_panel(cal_r, ["SH600000", "SH688001"], st_r)
+    assert float(lim_r.loc[pd.Timestamp("2026-07-03"), "SH600000"]) == pytest.approx(0.05)
+    assert float(lim_r.loc[pd.Timestamp("2026-07-06"), "SH600000"]) == pytest.approx(0.10)
+    assert float(lim_r.loc[pd.Timestamp("2026-07-03"), "SH688001"]) == pytest.approx(0.20)
+
+    # 2) Stale namechange.parquet says SH688001 & SH600000 are normal with end_date=NaT;
+    #    on live day 2026-03-16, SH688001 receives live *ST name and SH600000 prints one-word -5%.
+    src = _build_synthetic_sources(tmp_path / "src_n2")
+    sdir = tmp_path / "silver_n2"
+    bootstrap_equities_silver(
+        silver_dir=sdir,
+        small_cap_cache_dir=src["sc_dir"],
+        v2_cache_dir=src["v2_dir"],
+        hot_year=2026,
+    )
+    stale_nc = pd.DataFrame(
+        [
+            {"ts_code": "688001.SH", "name": "华兴源创", "start_date": "20190722", "end_date": None},
+            {"ts_code": "600000.SH", "name": "浦发银行", "start_date": "20100101", "end_date": None},
+        ]
+    )
+    sh60_bars = pd.DataFrame(
+        [
+            {"date": "2026-03-11", "open": 12.4, "high": 12.6, "low": 12.3, "close": 12.5, "preclose": 12.0, "volume": 1e6, "amount": 12.5e6, "source": "fake", "preclose_source": "exchange", "is_final": True},
+            {"date": "2026-03-12", "open": 12.5, "high": 12.7, "low": 12.4, "close": 12.6, "preclose": 12.5, "volume": 1e6, "amount": 12.6e6, "source": "fake", "preclose_source": "exchange", "is_final": True},
+            # Live day 2026-03-16: exact one-word -5% (12.6 * 0.95 = 11.97)
+            {"date": "2026-03-16", "open": 11.97, "high": 11.97, "low": 11.97, "close": 11.97, "preclose": 12.6, "volume": 1e5, "amount": 11.97e5, "source": "fake", "preclose_source": "exchange", "is_final": True},
+        ]
+    )
+    bars_n2 = {
+        "SH600000": sh60_bars,
+        "SH688001": make_raw_bars(["2026-03-11", "2026-03-12", "2026-03-16"], [61.0, 62.0, 58.0], prev_close=60.0),
+    }
+    uni_n2 = {
+        "SH600000": InstrumentInfo("SH600000", "浦发银行", None, False, "main_sh"),
+        "SH688001": InstrumentInfo("SH688001", "*ST源创", None, True, "star"),
+    }
+    chain_n2 = ProviderChain(
+        [FakeProvider("fake_n2", bars=bars_n2, universe=uni_n2)],
+        cross_check_sample=0,
+        now_fn=lambda: datetime(2026, 3, 16, 18, 0, tzinfo=CN_TZ),
+    )
+    append_daily_equities(
+        chain_n2,
+        silver_dir=sdir,
+        target_date="2026-03-16",
+        codes=["SH600000", "SH688001"],
+        hot_year=2026,
+        append_benchmarks=False,
+        append_etfs=False,
+        namechange_sources=stale_nc,
+    )
+    df_n2 = pq.read_table(sdir / "bars_1d" / "equities" / "year=2026_ytd.parquet").to_pandas().set_index(["date", "code"])
+    # Historical day 2026-03-12 (< today 2026-03-16) stays False (zero backward leak!)
+    assert bool(df_n2.loc[(pd.Timestamp("2026-03-12"), "SH688001"), "is_st"]) is False
+    assert bool(df_n2.loc[(pd.Timestamp("2026-03-12"), "SH600000"), "is_st"]) is False
+    # Live day 2026-03-16 (>= today): BOTH stale-covered stocks immediately activate ST!
+    assert bool(df_n2.loc[(pd.Timestamp("2026-03-16"), "SH688001"), "is_st"]) is True
+    assert bool(df_n2.loc[(pd.Timestamp("2026-03-16"), "SH600000"), "is_st"]) is True
+    assert bool(df_n2.loc[(pd.Timestamp("2026-03-16"), "SH600000"), "limit_down_close"]) is True

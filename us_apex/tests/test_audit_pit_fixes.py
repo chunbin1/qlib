@@ -400,3 +400,52 @@ def test_m2_exp_b_qwen_ticker_company_map_respects_cutoff_date() -> None:
 
     co_full = qwen_mod.build_ticker_company_map(news_df, cutoff_date="2023-12-31")
     assert any("Meta Platforms" in n for n in co_full["META"])
+
+
+def test_p2_n3_stage1b_passes_prolonged_halt_haircut_030() -> None:
+    """[P2-N3] execute_short_rev_whole_share passes prolonged_halt_haircut=0.30 when DailyEventRunner accepts it."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    stage1b = _load_module("stage1b_haircut", "experiments/stage1b_short_rev_eval.py")
+    dates = ["20230103", "20230104", "20230105"]
+    T, N = 3, 2
+    bundle = SimpleNamespace(
+        dates=dates,
+        symbols=["AAA", "BBB"],
+        ret1_open=np.zeros((T, N), dtype=np.float64),
+        ret1_close=np.zeros((T, N), dtype=np.float64),
+        exec_open=np.full((T, N), 100.0, dtype=np.float64),
+        exec_close=np.full((T, N), 100.0, dtype=np.float64),
+        beta=np.ones((T, N), dtype=np.float64),
+        etf_open_r={"SPY": np.zeros(T), "BIL": np.zeros(T)},
+        etf_close_r={"SPY": np.zeros(T), "BIL": np.zeros(T)},
+        etf_exec_open={"SPY": np.full(T, 400.0), "BIL": np.full(T, 91.0)},
+        etf_exec_close={"SPY": np.full(T, 400.0), "BIL": np.full(T, 91.0)},
+    )
+    captured: dict[str, object] = {}
+
+    class _MockRunner:
+        def __init__(self, strategy, view, broker, *, policy, trade_days=None, max_consec_halted_days=0, prolonged_halt_haircut=0.0):
+            captured["max_consec_halted_days"] = max_consec_halted_days
+            captured["prolonged_halt_haircut"] = prolonged_halt_haircut
+
+        def run(self):
+            return SimpleNamespace(equity=[100_000.0] * (T + 1), trades=[])
+
+    with patch.object(stage1b, "DailyEventRunner", _MockRunner):
+        stage1b.execute_short_rev_whole_share(
+            bundle,
+            scores=np.ones((T, N)),
+            vol20=np.full((T, N), 0.2),
+            long_allow=np.ones((T, N), dtype=bool),
+            short_allow=np.ones((T, N), dtype=bool),
+            mode="long_etf",
+            hedge_etf="SPY",
+            k=1,
+            start_date=dates[0],
+            end_date=dates[-1],
+        )
+
+    assert captured["max_consec_halted_days"] == 45
+    assert captured["prolonged_halt_haircut"] == pytest.approx(0.30)

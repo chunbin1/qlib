@@ -701,3 +701,99 @@ def test_h7_and_m5_post_close_pool_mkt_b1_and_luld_0945_or_unfilled(tmp_path: Pa
     )
     assert pytest.approx(float(day_ev_small["mkt_b1"].iloc[0]), abs=1e-6) == -0.008
 
+
+def test_p2_5_same_bar_trail_stop_open_past_stop_sweep_and_no_false_trigger() -> None:
+    """[P2-5] Verify same-bar trailing-stop bounce/pullback check in BOTH stage4_vanguard_v25 and 04_build_and_train_vanguard:
+    - SHORT: bo < eff_stop & bh >= eff_stop (even if bearish bc <= bo) MUST trigger stop;
+             bo >= eff_stop & bc <= bo & bh >= eff_stop MUST NOT falsely trigger post-arm bounce.
+    - LONG:  bo > eff_stop & bl <= eff_stop (even if bullish bc >= bo) MUST trigger stop;
+             bo <= eff_stop & bc >= bo & bl <= eff_stop MUST NOT falsely trigger post-arm pullback.
+    """
+    v25 = _load_v25()
+    EXIT_SPEC_BY_NAME = v25.EXIT_SPEC_BY_NAME
+    simulate_bar_by_bar_ib_exit = v25.simulate_bar_by_bar_ib_exit
+
+    v04_path = Path(__file__).resolve().parents[1] / "04_build_and_train_vanguard.py"
+    spec = importlib.util.spec_from_file_location("us_cent_v04_p25", v04_path)
+    assert spec is not None and spec.loader is not None
+    v04 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v04)
+
+    be_spec = EXIT_SPEC_BY_NAME["be_a50_f10"]  # arm1=0.05, param1=0.01 (breakeven lock +1%)
+    v_dummy = np.array([1000.0, 1000.0])
+    t_dummy = np.array(["09:35", "09:40"])
+
+    # 1) SHORT Case A (MUST trigger): entry=100, arm1=0.05 (trough<=95), lock p1=0.01 -> eff_stop=99.0.
+    #    Bar 1 opens at 98.0 (< eff_stop=99.0!), sweeps high=99.5 (>= 99.0), dips low=94.0, closes 97.5 (bc <= bo!).
+    #    Because bo < eff_stop and bh >= eff_stop, it MUST stop out at eff_stop=99.0 (+1.0% short return), NOT hold to close 97.5!
+    o_sa = np.array([100.0, 98.0])
+    h_sa = np.array([100.2, 99.5])
+    l_sa = np.array([98.5, 94.0])
+    c_sa = np.array([98.5, 97.5])
+    ret_v25_sa = simulate_bar_by_bar_ib_exit(
+        o_sa, h_sa, l_sa, c_sa, v_dummy, t_dummy, start_idx=0, stop_pct=0.05, spec=be_spec, side="short"
+    )
+    assert ret_v25_sa == pytest.approx(0.01, abs=1e-6)
+    # 04_build_and_train_vanguard: trail_arm_pct=0.05, giveback=0.50 -> peak_gain=0.06 -> locked=0.03 -> trail_px=97.0.
+    # Open at 96.5 (< 97.0), high=97.5 (>= 97.0), low=94.0, close=96.0 (bc <= bo!) -> MUST stop at 97.0 (+3.0%)!
+    o_sa04 = np.array([100.0, 96.5])
+    h_sa04 = np.array([100.2, 97.5])
+    l_sa04 = np.array([98.0, 94.0])
+    c_sa04 = np.array([98.0, 96.0])
+    ret_v04_sa = v04.simulate_bar_by_bar_stop_and_trail(
+        o_sa04, h_sa04, l_sa04, c_sa04, start_idx=0, stop_pct=0.05, trail_arm_pct=0.05, trail_giveback=0.50, side="short"
+    )
+    assert ret_v04_sa == pytest.approx(0.03, abs=1e-6)
+
+    # 2) SHORT Case B (MUST NOT falsely trigger): bearish bar opening ABOVE eff_stop=99.0 (bo=99.8 >= 99.0),
+    #    high=100.0, drops to low=94.0 (arming eff_stop=99.0), closes at 95.0 (bc <= bo). Holds to 95.0 (+5.0%)!
+    o_sb = np.array([100.0, 99.8])
+    h_sb = np.array([100.2, 100.0])
+    l_sb = np.array([99.5, 94.0])
+    c_sb = np.array([99.8, 95.0])
+    ret_v25_sb = simulate_bar_by_bar_ib_exit(
+        o_sb, h_sb, l_sb, c_sb, v_dummy, t_dummy, start_idx=0, stop_pct=0.05, spec=be_spec, side="short"
+    )
+    assert ret_v25_sb == pytest.approx(0.05, abs=1e-6)
+    ret_v04_sb = v04.simulate_bar_by_bar_stop_and_trail(
+        o_sb, h_sb, l_sb, c_sb, start_idx=0, stop_pct=0.05, trail_arm_pct=0.05, trail_giveback=0.50, side="short"
+    )
+    assert ret_v04_sb == pytest.approx(0.05, abs=1e-6)
+
+    # 3) LONG Case A (MUST trigger): entry=100, arm1=0.05, p1=0.01 -> eff_stop=101.0.
+    #    Bar 1 opens at 102.0 (> 101.0!), dips low=100.5 (<= 101.0), rallies high=106.0, closes 103.0 (bc >= bo!).
+    #    MUST stop out at 101.0 (+1.0%)!
+    o_la = np.array([100.0, 102.0])
+    h_la = np.array([101.5, 106.0])
+    l_la = np.array([99.8, 100.5])
+    c_la = np.array([101.5, 103.0])
+    ret_v25_la = simulate_bar_by_bar_ib_exit(
+        o_la, h_la, l_la, c_la, v_dummy, t_dummy, start_idx=0, stop_pct=0.05, spec=be_spec, side="long"
+    )
+    assert ret_v25_la == pytest.approx(0.01, abs=1e-6)
+    # 04_build_and_train_vanguard LONG: high=106.0 -> locked=+3.0% -> trail_px=103.0.
+    # Open=103.5 (> 103.0), low=102.5 (<= 103.0), close=104.0 (bc >= bo!) -> MUST stop at 103.0 (+3.0%)!
+    o_la04 = np.array([100.0, 103.5])
+    h_la04 = np.array([102.0, 106.0])
+    l_la04 = np.array([99.8, 102.5])
+    c_la04 = np.array([102.0, 104.0])
+    ret_v04_la = v04.simulate_bar_by_bar_stop_and_trail(
+        o_la04, h_la04, l_la04, c_la04, start_idx=0, stop_pct=0.05, trail_arm_pct=0.05, trail_giveback=0.50, side="long"
+    )
+    assert ret_v04_la == pytest.approx(0.03, abs=1e-6)
+
+    # 4) LONG Case B (MUST NOT falsely trigger): bullish bar opening BELOW eff_stop=101.0 (bo=100.2 <= 101.0),
+    #    low=100.0, rallies to high=106.0 (arming eff_stop=101.0), closes at 105.0 (bc >= bo). Holds to 105.0 (+5.0%)!
+    o_lb = np.array([100.0, 100.2])
+    h_lb = np.array([100.5, 106.0])
+    l_lb = np.array([99.8, 100.0])
+    c_lb = np.array([100.2, 105.0])
+    ret_v25_lb = simulate_bar_by_bar_ib_exit(
+        o_lb, h_lb, l_lb, c_lb, v_dummy, t_dummy, start_idx=0, stop_pct=0.05, spec=be_spec, side="long"
+    )
+    assert ret_v25_lb == pytest.approx(0.05, abs=1e-6)
+    ret_v04_lb = v04.simulate_bar_by_bar_stop_and_trail(
+        o_lb, h_lb, l_lb, c_lb, start_idx=0, stop_pct=0.05, trail_arm_pct=0.05, trail_giveback=0.50, side="long"
+    )
+    assert ret_v04_lb == pytest.approx(0.05, abs=1e-6)
+

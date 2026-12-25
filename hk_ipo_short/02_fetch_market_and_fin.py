@@ -180,7 +180,13 @@ def build_stock_panel(
 
     # Align onto HKEX trading calendar from stock's first observed bar up to latest benchmark date
     first_bar_dt = px_sub["date"].iloc[0]
-    cal = bench_cal[bench_cal["date"] >= first_bar_dt][["date", "bench_ret_20d", "bench_fwd_20d"]].copy().reset_index(drop=True)
+    bench_cols = ["date", "bench_ret_20d", "bench_fwd_20d"]
+    has_bench_close = "close" in bench_cal.columns
+    if has_bench_close:
+        bench_cols.append("close")
+    cal = bench_cal[bench_cal["date"] >= first_bar_dt][bench_cols].copy().reset_index(drop=True)
+    if has_bench_close:
+        cal = cal.rename(columns={"close": "bench_close"})
     if len(cal) < 5:
         return None
 
@@ -336,6 +342,14 @@ def build_stock_panel(
     exit_dt_list = [""] * n_rows
     fwd_max_sq_arr = np.full(n_rows, np.nan, dtype=np.float64)
 
+    bench_fwd_np = df["bench_fwd_20d"].to_numpy(dtype=np.float64)
+    bench_close_np = (
+        pd.to_numeric(df["bench_close"], errors="coerce").to_numpy(dtype=np.float64)
+        if "bench_close" in df.columns
+        else None
+    )
+    fwd_excess_arr = np.full(n_rows, np.nan, dtype=np.float64)
+
     for i_t in range(n_rows):
         if not has_full_h_np[i_t]:
             continue
@@ -360,6 +374,21 @@ def build_stock_panel(
         fwd_ret_arr[i_t] = exit_px / entry_px - 1.0
         actual_hold_arr[i_t] = float(max(20, t_end_eff - t_entry))
         exit_dt_list[i_t] = str(dates_str_np[t_end_eff])
+        # Compute benchmark return over the EXACT matching holding span [t_entry, t_end_eff]
+        # (so deferred suspension exits are measured against contemporaneous HSI return, not fixed 20d!)
+        if (
+            t_end_eff != t_sched
+            and bench_close_np is not None
+            and np.isfinite(bench_close_np[t_entry])
+            and bench_close_np[t_entry] > 0.0
+            and np.isfinite(bench_close_np[t_end_eff])
+            and bench_close_np[t_end_eff] > 0.0
+        ):
+            bench_r_eff = float(bench_close_np[t_end_eff] / bench_close_np[t_entry] - 1.0)
+        else:
+            bench_r_eff = float(bench_fwd_np[i_t])
+        if np.isfinite(bench_r_eff):
+            fwd_excess_arr[i_t] = fwd_ret_arr[i_t] - bench_r_eff
         win_hi = ffill_high_np[t_entry + 1 : t_end_eff + 1]
         if len(win_hi) >= 20 and np.isfinite(win_hi).any():
             fwd_max_sq_arr[i_t] = float(np.nanmax(win_hi)) / entry_px - 1.0
@@ -368,7 +397,7 @@ def build_stock_panel(
     df["early_exit_20d"] = early_exit_arr
     df["actual_hold_days"] = actual_hold_arr
     df["exit_date_20d"] = exit_dt_list
-    df["fwd_excess_20d"] = df["fwd_ret_20d"] - df["bench_fwd_20d"]
+    df["fwd_excess_20d"] = fwd_excess_arr
     df["fwd_max_squeeze_20d"] = fwd_max_sq_arr
     df["squeeze_label_15pct"] = np.where(
         df["fwd_max_squeeze_20d"].notna(),
@@ -384,7 +413,10 @@ def build_stock_panel(
     df["volume"] = df["volume_filled"]
     df["raw_close"] = df["raw_close_ffill"]
     df["factor"] = df["factor"].ffill().fillna(1.0)
-    df = df.drop(columns=["ffill_close", "ffill_high", "raw_close_ffill", "volume_filled"])
+    drop_cols = ["ffill_close", "ffill_high", "raw_close_ffill", "volume_filled"]
+    if "bench_close" in df.columns:
+        drop_cols.append("bench_close")
+    df = df.drop(columns=drop_cols)
     return df
 
 

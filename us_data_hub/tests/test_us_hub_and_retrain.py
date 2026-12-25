@@ -11,9 +11,14 @@ import subprocess
 import sys
 from typing import Any
 
+try:
+    import qlib as _compiled_qlib  # noqa: F401
+except Exception:
+    pass
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 import pandas as pd
 import pyarrow as pa

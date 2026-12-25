@@ -246,7 +246,8 @@ def load_stage6_market_bundle(
                 cn_20_mask = np.asarray(store.cal >= CHINEXT_20PCT_DATE, dtype=bool)
                 lim_pct[np.ix_(cn_20_mask, is_chinext)] = 0.20
                 is_main = np.array([c.startswith(("SH60", "SZ00")) for c in store.codes], dtype=bool)
-                lim_pct = np.where(store.is_st & is_main[None, :], 0.05, lim_pct)
+                main_st_5pct_mask = np.asarray(store.cal < pd.Timestamp("2026-07-06"), dtype=bool)
+                lim_pct = np.where(store.is_st & is_main[None, :] & main_st_5pct_mask[:, None], 0.05, lim_pct)
 
                 prev_rc = pd.DataFrame(store.raw_close).ffill().shift(1).to_numpy(dtype=np.float32)
                 p400_prev = np.zeros_like(pools_20m["bot400"], dtype=bool)
@@ -368,6 +369,7 @@ def run_stage6_lot_sim(
     is_chinext = np.array([c.startswith("SZ30") for c in codes], dtype=bool)
     is_main_board = np.array([c.startswith(("SH60", "SZ00")) for c in codes], dtype=bool)
     cal_ge_chinext20 = np.asarray(cal >= CHINEXT_20PCT_DATE, dtype=bool)
+    cal_lt_main_st_reform = np.asarray(cal < pd.Timestamp("2026-07-06"), dtype=bool)
 
     consec_halted = np.zeros(n_stocks, dtype=np.int32)
     max_halt = max(1, int(cfg.max_consec_halted_days))
@@ -857,10 +859,10 @@ def run_stage6_lot_sim(
                     continue
                 adj_factor_t = adj_o_j / raw_o_j
 
-                # Board limit percentage at day t
+                # Board limit percentage at day t (Main Board ST: 5% strictly before 2026-07-06, 10% on/after)
                 if bool(is_star[j]) or (bool(is_chinext[j]) and bool(cal_ge_chinext20[t])):
                     lim_pct_j = 0.20
-                elif bool(is_main_board[j]) and bool(is_st_np[t, j]):
+                elif bool(is_main_board[j]) and bool(is_st_np[t, j]) and bool(cal_lt_main_st_reform[t]):
                     lim_pct_j = 0.05
                 else:
                     lim_pct_j = 0.10

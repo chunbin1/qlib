@@ -822,13 +822,15 @@ def build_pit_fundamental_and_industry_panels(
             cur_ind_id = -1
             seed_ind_id = -1
             if seed_static_industry:
-                # Seed pre-first-filing gap ONLY with the stock's EARLIEST non-null filing within/before calendar
-                # (never overwrite historical disclosures, never pull post-window future filings backward!)
+                # Strictly causal truncation-invariant seed: ONLY pre-window filings (start_pos == 0,
+                # i.e. notice_date < cal[0]) may seed [:first_s_pos]. NEVER pull an in-window future
+                # filing (0 < start_pos < n_days) backward into earlier dates!
                 for k_i in range(cs, ce):
-                    if ind_id_all[k_i] >= 0 and int(start_pos_all[k_i]) < n_days:
+                    if int(start_pos_all[k_i]) > 0:
+                        break
+                    if ind_id_all[k_i] >= 0:
                         seed_ind_id = int(ind_id_all[k_i])
                         cur_ind_id = seed_ind_id
-                        break
 
             avail_by_rk: dict[int, list[Any]] = {}
             active_rk = -1

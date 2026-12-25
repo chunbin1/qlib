@@ -18,7 +18,12 @@ for p in (REPO_ROOT, REPO_ROOT / "csi300_v2", REPO_ROOT / "star_picker"):
 def _ensure_compiled_qlib() -> None:
     """Import pre-compiled qlib from site-packages/editable finder without shadowing by uncompiled worktree ./qlib."""
     if "qlib" in sys.modules:
-        return
+        try:
+            import qlib.data._libs.rolling  # noqa: F401
+            return
+        except ModuleNotFoundError:
+            for mod_k in [k for k in list(sys.modules) if k == "qlib" or k.startswith("qlib.")]:
+                sys.modules.pop(mod_k, None)
     repo_str = str(REPO_ROOT)
     removed = [i for i, p in enumerate(sys.path) if p in ("", ".", repo_str)]
     saved = [(i, sys.path[i]) for i in removed]
@@ -26,6 +31,7 @@ def _ensure_compiled_qlib() -> None:
         sys.path.pop(i)
     try:
         import qlib  # noqa: F401
+        import qlib.data._libs.rolling  # noqa: F401
     finally:
         for i, val in saved:
             sys.path.insert(i, val)
@@ -120,9 +126,31 @@ def test_csi300_v2_pit_industry_no_2026_backward_broadcast() -> None:
         bs_ind_map={"SH600002": "银行"},
     )
 
-    # Pre-first-filing gap (2020-01-02..2020-04-20) uses EARLIEST industry "煤炭", NEVER 2026 "人工智能"!
-    assert ind_df.loc[pd.Timestamp("2020-01-02"), "SH600001"] == "煤炭"
-    assert ind_df.loc[pd.Timestamp("2020-04-20"), "SH600001"] == "煤炭"
+    # [P1-N3] Strict truncation invariance: SH600001's first filing is in-window on 2020-04-20,
+    # so 2020-01-02..2020-04-20 MUST remain "UNKNOWN" (never backward-filled from in-window future 2020-04-20!).
+    assert ind_df.loc[pd.Timestamp("2020-01-02"), "SH600001"] == "UNKNOWN"
+    assert ind_df.loc[pd.Timestamp("2020-04-20"), "SH600001"] == "UNKNOWN"
+    assert ind_df.loc[pd.Timestamp("2020-04-21"), "SH600001"] == "煤炭"
+    # Truncation invariance check: building [2020-01..2020-03] vs [2020-01..2020-12] sliced to 2020-03 is bit-for-bit identical!
+    cal_q1 = cal[cal <= pd.Timestamp("2020-03-31")]
+    cal_y1 = cal[cal <= pd.Timestamp("2020-12-31")]
+    _, ind_q1, _, _, _ = build_strict_pit_fundamental_panels(
+        em_df[em_df["notice_date"] <= pd.Timestamp("2020-03-31")],
+        codes,
+        cal_q1,
+        rc.loc[cal_q1],
+        ac.loc[cal_q1],
+        bs_ind_map={"SH600002": "银行"},
+    )
+    _, ind_y1, _, _, _ = build_strict_pit_fundamental_panels(
+        em_df[em_df["notice_date"] <= pd.Timestamp("2020-12-31")],
+        codes,
+        cal_y1,
+        rc.loc[cal_y1],
+        ac.loc[cal_y1],
+        bs_ind_map={"SH600002": "银行"},
+    )
+    pd.testing.assert_frame_equal(ind_q1, ind_y1.loc[cal_q1])
     # On notice_date=2025-04-25 itself: still strictly "煤炭" (notice_date < trade_date!)
     assert ind_df.loc[pd.Timestamp("2025-04-25"), "SH600001"] == "煤炭"
     # First trading day after 2025-04-25 (Monday 2025-04-28): switches to "半导体"!
@@ -192,29 +220,31 @@ def test_star_picker_recommend_and_export_backtests_hard_filter_is_st() -> None:
             {"ts_code": "688002.SH", "name": "正常科创", "start_date": "20200101", "end_date": None},
         ]
     )
-    # Live date (target_ts == now_ts): uncovered SH688003 falls back to live *ST name
+    # Live date (target_ts == now_ts): uncovered SH688003 falls back to live *ST name,
+    # AND stale-covered SH688002 (end_date=None normal in namechange) OR-activates from live *ST name!
     st_live = resolve_star_is_st(
         ["SH688001", "SH688002", "SH688003"],
         pd.Timestamp("2024-05-15"),
-        names={"SH688001": "已摘帽名", "SH688002": "正常科创", "SH688003": "*ST实时名"},
+        names={"SH688001": "已摘帽名", "SH688002": "*ST新戴帽", "SH688003": "*ST实时名"},
         namechange_sources=nc_df,
         now_ts=pd.Timestamp("2024-05-15"),
     )
-    assert bool(st_live["SH688001"]) is True   # PIT namechange wins over stale/future live name
-    assert bool(st_live["SH688002"]) is False
+    assert bool(st_live["SH688001"]) is True   # PIT namechange preserved
+    assert bool(st_live["SH688002"]) is True   # [P1-N2] Stale-covered code OR-activates on live day!
     assert bool(st_live["SH688003"]) is True   # Uncovered code falls back to live *ST name on live date
 
-    # Historical replay date (target_ts < now_ts): uncovered SH688003 MUST NOT back-project future live *ST name!
+    # Historical replay date (target_ts < now_ts): neither covered SH688002 nor uncovered SH688003
+    # may back-project future live *ST names onto 2024-05-15!
     st_hist = resolve_star_is_st(
         ["SH688001", "SH688002", "SH688003"],
         pd.Timestamp("2024-05-15"),
-        names={"SH688001": "已摘帽名", "SH688002": "正常科创", "SH688003": "*ST实时名"},
+        names={"SH688001": "已摘帽名", "SH688002": "*ST新戴帽", "SH688003": "*ST实时名"},
         namechange_sources=nc_df,
         now_ts=pd.Timestamp("2026-12-25"),
     )
     assert bool(st_hist["SH688001"]) is True   # PIT namechange still accurately flags SH688001
-    assert bool(st_hist["SH688002"]) is False
-    assert bool(st_hist["SH688003"]) is False  # Zero backward leak from 2026 live name onto 2024 historical date!
+    assert bool(st_hist["SH688002"]) is False  # Zero backward leak from 2026 live name onto stale-covered code!
+    assert bool(st_hist["SH688003"]) is False  # Zero backward leak from 2026 live name onto uncovered code!
 
     raw_df = pd.DataFrame(
         {
@@ -283,3 +313,53 @@ def test_star_picker_recommend_and_export_backtests_hard_filter_is_st() -> None:
     assert "SH688001" not in bought_codes  # *ST stock NEVER bought despite highest score!
     assert "SH688002" in bought_codes      # Bought while healthy on Day 1
     assert len(sold_st) >= 1 and "ST" in sold_st[0]["reason"]  # Force-exited once capped *ST!
+
+
+def test_p2_1_csi300_resolve_pit_is_st_fuses_panels_and_price_fallback_when_sh_missing(tmp_path: Path) -> None:
+    """[P2-1] When disk st_snapshots only has sz_change_name.parquet (missing SSE namechange),
+    uncovered SH60* stocks must fuse panels/is_st.parquet AND Main Board one-word ±5% fallback."""
+    from csi300_v2.backtest_dual_track import build_limit_thresh_matrix, resolve_pit_is_st_matrix
+
+    cal = pd.bdate_range("2024-05-06", periods=5)
+    insts = ["SH600001", "SH600002", "SZ000001"]
+    st_dir = tmp_path / "st_snapshots"
+    st_dir.mkdir(parents=True)
+    # Only SZ namechange exists on disk (no sh_change_name / namechange)!
+    pd.DataFrame(
+        [{"证券代码": "000001", "变更日期": "2024-05-07", "变更后简称": "*ST深主"}]
+    ).to_parquet(st_dir / "sz_change_name.parquet", index=False)
+
+    # Legacy panels/is_st.parquet knows SH600001 is ST on Day 2+, while SH600002 is False there
+    panel_st = pd.DataFrame(False, index=cal, columns=insts, dtype=bool)
+    panel_st.loc[cal[2]:, "SH600001"] = True
+    panel_path = tmp_path / "is_st.parquet"
+    panel_st.to_parquet(panel_path)
+
+    # SH600002 prints an exact one-word -5% bar on Day 3 (10.0 -> 9.50)
+    ro = pd.DataFrame(10.0, index=cal, columns=insts)
+    rh = pd.DataFrame(10.2, index=cal, columns=insts)
+    rl = pd.DataFrame(9.8, index=cal, columns=insts)
+    rc = pd.DataFrame(10.0, index=cal, columns=insts)
+    for px_df in (ro, rh, rl, rc):
+        px_df.loc[cal[3], "SH600002"] = 9.50
+
+    st_mat = resolve_pit_is_st_matrix(
+        cal,
+        insts,
+        is_st_panel_path=panel_path,
+        raw_open=ro,
+        raw_high=rh,
+        raw_low=rl,
+        raw_close=rc,
+        default_st_dir=st_dir,
+    )
+    lim_mat = build_limit_thresh_matrix(cal, insts, is_st_mat=st_mat)
+
+    # SZ000001 from sz_change_name
+    assert bool(st_mat[0, 2]) is False and bool(st_mat[1, 2]) is True
+    # SH600001 fused from panels/is_st.parquet (NOT silently all False!)
+    assert bool(st_mat[1, 0]) is False and bool(st_mat[2, 0]) is True
+    assert lim_mat[2, 0] == pytest.approx(0.045)
+    # SH600002 activated via one-word -5% price fallback on Day 3!
+    assert bool(st_mat[2, 1]) is False and bool(st_mat[3, 1]) is True
+    assert lim_mat[3, 1] == pytest.approx(0.045)

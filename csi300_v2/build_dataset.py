@@ -710,22 +710,22 @@ def build_strict_pit_fundamental_panels(
         # Sort chronologically by (notice_date, report_date) so events unfold strictly causally
         filings.sort(key=lambda x: (x["notice_date"], x["report_date"]))
 
-        # Earliest non-empty industry within/before calendar window ONLY for pre-first-filing gap
-        # (NEVER broadcast latest 2026 inds.iloc[-1] backward!)
-        earliest_ind = ""
+        # Strictly causal truncation-invariant industry seed:
+        # ONLY filings already disclosed BEFORE cal_full[0] (start_pos == 0) may seed the window start.
+        # NEVER pull an in-window future first filing (0 < start_pos < n_days) backward into [:first_s_pos]!
+        pre_window_ind = ""
         for f in filings:
             if f["industry"]:
                 f_sp = int(np.searchsorted(cal_ns, f["notice_date"].to_datetime64(), side="right"))
+                if f_sp == 0:
+                    pre_window_ind = f["industry"]
                 if f_sp < n_days:
-                    earliest_ind = f["industry"]
-                    break
-        if earliest_ind:
-            em_ind_codes.add(code)
+                    em_ind_codes.add(code)
 
         # Track available filings by report_date strictly as they are announced
         avail_by_rd: dict[pd.Timestamp, dict[str, Any]] = {}
         active_rd: pd.Timestamp | None = None
-        cur_ind = earliest_ind
+        cur_ind = pre_window_ind
 
         # Group filings by notice_date (multiple reports like Q4 + Q1 often release same day)
         notice_events: list[tuple[pd.Timestamp, list[dict[str, Any]]]] = []
@@ -837,10 +837,12 @@ def build_strict_pit_fundamental_panels(
             else:
                 event_states.append((start_pos, nd, state))
 
-        # Fill early pre-first-filing gap ONLY with earliest disclosure (or BaoStock fallback later),
-        # then advance strictly causally across [start_pos, next_start_pos)
-        if event_states and event_states[0][0] > 0 and earliest_ind:
-            ind_arr[: event_states[0][0], j] = earliest_ind
+        # Strictly causal pre-window fill: ONLY pre_window_ind (notice_date < cal_full[0]) may populate
+        # [:first_s_pos]; if no pre-window filing exists, [:first_s_pos] stays empty (falls back to UNKNOWN/CSRC).
+        if event_states and event_states[0][0] > 0 and pre_window_ind:
+            ind_arr[: event_states[0][0], j] = pre_window_ind
+        elif (not event_states) and pre_window_ind:
+            ind_arr[:, j] = pre_window_ind
 
         # Write intervals [start_pos, next_start_pos)
         for idx_ev, (s_pos, _nd, st) in enumerate(event_states):

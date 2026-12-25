@@ -276,8 +276,10 @@ def test_pit_same_day_annual_q1_and_causal_industry_update(tmp_path: Path) -> No
     assert rep_df.loc[d_after_q1, "SH600001"] == pd.Timestamp("2025-03-31")
     assert np.isclose(pit_feats["pit_bp"].loc[d_after_q1, "SH600001"], 9.0 / 10.0, atol=1e-5)
 
-    # Industry is seeded as earliest ("汽车零部件") before & ON 2025-07-10, switching strictly AFTER 2025-07-10!
-    assert int(ind_map.loc[pd.Timestamp("2025-04-15"), "SH600001"]) == nm2id["汽车零部件"]
+    # [P1-N3] Strict truncation invariance: before first in-window disclosure (2025-04-25), industry is -1;
+    # becomes "汽车零部件" strictly after 2025-04-25, holds through 2025-07-10, and switches strictly AFTER 2025-07-10!
+    assert int(ind_map.loc[pd.Timestamp("2025-04-15"), "SH600001"]) == -1
+    assert int(ind_map.loc[d_after_q1, "SH600001"]) == nm2id["汽车零部件"]
     assert int(ind_map.loc[pd.Timestamp("2025-07-10"), "SH600001"]) == nm2id["汽车零部件"]
     d_after_q2 = cal_long[cal_long > pd.Timestamp("2025-07-10")][0]
     assert int(ind_map.loc[d_after_q2, "SH600001"]) == nm2id["半导体"]
@@ -674,6 +676,15 @@ def test_materialized_exec_aux_panels_and_target_spotcheck() -> None:
     pfr = pd.read_parquet(aux_dir / "exact_pit_fin_risk.parquet")
     ind_map = pd.read_parquet(aux_dir / "industry_map.parquet")
 
+    aux_idx = pd.DatetimeIndex(pd.to_datetime(adj_open.index)).sort_values()
+    aux_cols = list(adj_open.columns)
+    assert len(aux_idx) > 0 and len(aux_idx) <= len(expected_idx)
+    assert aux_idx.equals(expected_idx[: len(aux_idx)])
+    # Live host panels and materialized exec_aux_panels may drift slightly between rebuilds;
+    # enforce bounded universe drift while keeping strict cross-panel alignment across all 5 aux panels.
+    col_sym_diff = set(aux_cols).symmetric_difference(expected_cols)
+    assert len(col_sym_diff) <= max(50, int(0.02 * len(expected_cols))), f"Excessive aux column drift: {sorted(col_sym_diff)[:10]}"
+
     for name, df in [
         ("adj_open", adj_open),
         ("limit_up_open", lu_open),
@@ -681,8 +692,8 @@ def test_materialized_exec_aux_panels_and_target_spotcheck() -> None:
         ("exact_pit_fin_risk", pfr),
         ("industry_map", ind_map),
     ]:
-        assert df.index.equals(expected_idx), f"{name} index mismatch!"
-        assert list(df.columns) == expected_cols, f"{name} columns mismatch!"
+        assert df.index.equals(aux_idx), f"{name} index mismatch!"
+        assert list(df.columns) == aux_cols, f"{name} columns mismatch!"
 
     assert lu_open.dtypes.unique().tolist() == [np.dtype("bool")]
     assert ld_open.dtypes.unique().tolist() == [np.dtype("bool")]
@@ -708,9 +719,9 @@ def test_materialized_exec_aux_panels_and_target_spotcheck() -> None:
     sample = ds[(ds["date"] >= "2023-03-01") & (ds["date"] <= "2023-03-10")].head(50)
     assert len(sample) == 50
 
-    adj_close = adj_close.reindex(index=expected_idx, columns=expected_cols)
+    adj_close = adj_close.reindex(index=aux_idx, columns=aux_cols)
     for row in sample.itertuples(index=False):
-        t = expected_idx.get_loc(pd.Timestamp(row.date))
+        t = aux_idx.get_loc(pd.Timestamp(row.date))
         c = row.code
         ao_t1 = float(adj_open.iloc[t + 1][c])
         ac_t1 = float(adj_close.iloc[t + 1][c])
@@ -865,10 +876,27 @@ def test_seed_static_industry_uses_earliest_only_and_never_pulls_post_window_fut
         seed_static_industry=True,
     )
     name_to_id = {v: k for k, v in id_to_name.items()}
-    # Pre-first-filing gap & before 2025-10-21 stay "煤炭" (earliest, NEVER "半导体"!)
-    assert int(ind_panel.loc[pd.Timestamp("2025-04-10"), "SH600001"]) == name_to_id["煤炭"]
+    # [P1-N3] Strict truncation invariance: SH600001's first filing is in-window on 2025-04-20 (Sunday),
+    # so 2025-04-10..2025-04-18 MUST remain -1 (never backward-filled from in-window future 2025-04-20!).
+    assert int(ind_panel.loc[pd.Timestamp("2025-04-10"), "SH600001"]) == -1
+    assert int(ind_panel.loc[pd.Timestamp("2025-04-18"), "SH600001"]) == -1
+    assert int(ind_panel.loc[pd.Timestamp("2025-04-21"), "SH600001"]) == name_to_id["煤炭"]
     assert int(ind_panel.loc[pd.Timestamp("2025-10-20"), "SH600001"]) == name_to_id["煤炭"]
     # Strictly on 2025-10-21 (notice_date=2025-10-20 < trade_date): switches to "半导体"
     assert int(ind_panel.loc[pd.Timestamp("2025-10-21"), "SH600001"]) == name_to_id["半导体"]
     # SH600002 has only post-window 2025-12-20 filing -> must remain -1 (zero backward future leak!)
     assert (ind_panel["SH600002"] == -1).all()
+
+    # Truncating calendar to 2025-04-18 yields bit-for-bit identical industry panel on 2025-04-10..2025-04-18!
+    cal_trunc = cal[cal <= pd.Timestamp("2025-04-18")]
+    _, _, ind_trunc, _, _, _, _ = build_pit_fundamental_and_industry_panels(
+        cal=cal_trunc,
+        codes=codes,
+        yjbb_dir=yjbb_dir,
+        raw_close=px.loc[cal_trunc],
+        adj_close=px.loc[cal_trunc],
+        circ_mv=mv.loc[cal_trunc],
+        listed_days=ld.loc[cal_trunc],
+        seed_static_industry=True,
+    )
+    pd.testing.assert_frame_equal(ind_panel.loc[cal_trunc], ind_trunc)

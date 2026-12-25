@@ -5,9 +5,14 @@ import json
 import sys
 from pathlib import Path
 
+try:
+    import qlib as _compiled_qlib  # noqa: F401
+except Exception:
+    pass
+
 _QLIB_ROOT = Path(__file__).resolve().parents[2]
 if str(_QLIB_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_ROOT))
+    sys.path.append(str(_QLIB_ROOT))
 
 import numpy as np
 import pandas as pd

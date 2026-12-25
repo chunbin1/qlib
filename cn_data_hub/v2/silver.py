@@ -71,6 +71,7 @@ DEFAULT_CSI300_INSTRUMENTS_PATH = Path("~/.qlib/qlib_data/cn_data_csi300/instrum
 
 BENCHMARK_CODES: tuple[str, ...] = ("SH000300", "SH000852", "SZ399303")
 CHINEXT_REFORM_DATE = pd.Timestamp("2020-08-24")
+MAIN_ST_5PCT_END_DATE = pd.Timestamp("2026-07-06")
 ANCHOR_TOLERANCE = 0.002  # 0.2% overlap sanity tolerance (I6)
 LATE_NOTICE_WINDOW_DAYS = 60
 
@@ -121,7 +122,10 @@ def compute_adj_open_panel(
 
 
 def board_daily_limit_ratio(code: str, trade_ts: pd.Timestamp, is_st: bool) -> float:
-    """Return exact A-share board-aware daily price-limit ratio on ``trade_ts``."""
+    """Return exact A-share board-aware daily price-limit ratio on ``trade_ts``.
+
+    Main Board (SH60/SZ00) ST stocks use 5% strictly before ``2026-07-06`` and 10% on/after ``2026-07-06``.
+    """
     b = hub_codes.board(code)
     if b == "star":
         return 0.20
@@ -131,7 +135,9 @@ def board_daily_limit_ratio(code: str, trade_ts: pd.Timestamp, is_st: bool) -> f
         return 0.30
     if b == "index":
         return 0.0
-    return 0.05 if is_st else 0.10
+    if is_st and trade_ts < MAIN_ST_5PCT_END_DATE:
+        return 0.05
+    return 0.10
 
 
 def _normalize_namechange_code(raw: Any, default_exchange: str | None = None) -> str | None:
@@ -442,7 +448,9 @@ def compute_board_limit_pct_panel(
         lim[bj_cols] = np.float32(0.30)
     if main_cols:
         main_st = is_st[main_cols].reindex(index=cal).fillna(False).astype(bool)
-        lim[main_cols] = lim[main_cols].where(~main_st, np.float32(0.05))
+        pre_reform = pd.Series(cal < MAIN_ST_5PCT_END_DATE, index=cal)
+        main_st_5pct = main_st.mul(pre_reform, axis=0)
+        lim[main_cols] = lim[main_cols].where(~main_st_5pct, np.float32(0.05))
     return lim
 
 
@@ -1613,24 +1621,40 @@ def append_daily_equities(
                         ref_close = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
 
                         # Strictly causal per-day ST resolution (zero multi-day look-ahead overwrite!)
+                        is_live_day = d_str >= today_str
+                        is_one_word_5 = bool(
+                            is_main_board
+                            and _is_main_board_one_word_5pct_bar(ro_val, rh_val, rl_val, rc_val, ref_close)
+                        )
                         if code_has_nc and nc_st_panel is not None and d_ts in nc_st_panel.index:
                             row_st_flag = bool(nc_st_panel.at[d_ts, code])
+                            # On live day (>= today_str), allow fresh exchange name or Main Board one-word ±5%
+                            # to OR-activate ST even when namechange.parquet is still stale with end_date=NaT.
+                            # Historical days (< today_str) NEVER back-project live names!
+                            if is_live_day:
+                                if is_one_word_5:
+                                    row_st_flag = True
+                                if live_uni_name and is_st_name(live_uni_name):
+                                    row_st_flag = True
+                                if q_supp and q_supp.get("name"):
+                                    q_dt = str(q_supp.get("date", "") or "")
+                                    if (q_dt == d_str) or ((not q_dt) and (not code_is_multi_day)):
+                                        if is_st_name(str(q_supp["name"])):
+                                            row_st_flag = True
                         else:
                             row_st_flag = cur_st
                             # Pure-price fallback on Main Board: exact one-word ±5% activates ST immediately
-                            if is_main_board and _is_main_board_one_word_5pct_bar(
-                                ro_val, rh_val, rl_val, rc_val, ref_close
-                            ):
+                            if is_one_word_5:
                                 row_st_flag = True
                             # Only overlay live exchange name when catching up to current day (never on historical backfill!)
                             if not code_is_multi_day:
                                 if live_uni_name and end_dt >= today_str:
                                     row_st_flag = is_st_name(live_uni_name)
-                            elif d_str == latest_new_date_str and d_str >= today_str and live_uni_name:
+                            elif d_str == latest_new_date_str and is_live_day and live_uni_name:
                                 row_st_flag = is_st_name(live_uni_name)
                             if q_supp and q_supp.get("name"):
                                 q_dt = str(q_supp.get("date", "") or "")
-                                if (q_dt == d_str) or ((not q_dt) and (not code_is_multi_day)):
+                                if (q_dt == d_str) or ((not q_dt) and (not code_is_multi_day) and is_live_day):
                                     row_st_flag = is_st_name(str(q_supp["name"]))
                         cur_st = row_st_flag
 

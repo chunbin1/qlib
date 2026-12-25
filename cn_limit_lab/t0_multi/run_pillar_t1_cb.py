@@ -710,11 +710,14 @@ def run_cb_t0_sameday_backtest(
         consec_halted = np.where(act_d, 0, consec_halted + 1)
         close_mark = np.where(np.isfinite(last_close) & (last_close > 0.0), last_close, 0.0)
         carry_eq = float(np.sum(carry_bonds.astype(np.float64) * close_mark))
+        # Exclude same-day bought bonds locked at close limit-down from carry_eq when computing daily exposure
+        # so they are NOT double-counted in both day_buy and carry_eq (which inflated exp_arr up to ~200%).
+        prior_carry_eq = float(np.sum(carry_bonds[~bought_today].astype(np.float64) * close_mark[~bought_today]))
 
         nav_t = cash + carry_eq
         nav_arr[k] = nav_t
         turn_arr[k] = 0.5 * (day_buy + day_sell) / pre_nav if pre_nav > 1e-6 else 0.0
-        exp_arr[k] = (day_buy + carry_eq) / pre_nav if pre_nav > 1e-6 else 0.0
+        exp_arr[k] = (day_buy + prior_carry_eq) / pre_nav if pre_nav > 1e-6 else 0.0
 
     nav_s = pd.Series(nav_arr / float(capital), index=dates, name="nav")
     turn_s = pd.Series(turn_arr, index=dates, name="turnover")

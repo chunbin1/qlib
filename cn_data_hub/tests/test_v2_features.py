@@ -280,6 +280,8 @@ def _build_synthetic_silver_hub(hub_root: Path, *, max_date: str | None = None) 
 
 def test_zero_qlib_import_and_schema_contracts() -> None:
     import ast
+    import os
+    import subprocess
 
     for mod_name in ("cn_data_hub.v2.features", "cn_data_hub.v2.query", "cn_data_hub.v2.legacy_views"):
         mod = sys.modules[mod_name]
@@ -290,7 +292,21 @@ def test_zero_qlib_import_and_schema_contracts() -> None:
                     assert alias.name != "qlib" and not alias.name.startswith("qlib.")
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module != "qlib" and not node.module.startswith("qlib.")
-    assert "qlib" not in sys.modules
+
+    # Verify in a clean subprocess so running alongside other test suites that import qlib never conflicts
+    repo_root = str(Path(__file__).resolve().parents[2])
+    sub_env = dict(os.environ)
+    sub_env["PYTHONPATH"] = repo_root + (os.pathsep + sub_env["PYTHONPATH"] if sub_env.get("PYTHONPATH") else "")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import cn_data_hub.v2.features, cn_data_hub.v2.query, cn_data_hub.v2.legacy_views; "
+            "assert 'qlib' not in sys.modules, 'qlib unexpectedly imported!'",
+        ],
+        check=True,
+        env=sub_env,
+    )
     assert len(MODEL_FEATURES_106) == 106
     assert len(LEGACY_BASE42_FEATURES) == 42
     assert set(LEGACY_BASE42_FEATURES).issubset(set(MODEL_FEATURES_106))
@@ -660,6 +676,56 @@ def test_pit_features_prefer_first_notice_ts_safe_and_causal_industry_seed() -> 
 
     # SH600002's only filing is post-window (2025-08-15) -> must remain -1 (zero backward future leak!)
     assert (ind_map["SH600002"] == -1).all()
+
+    # [P1-N3] Strict truncation invariance for industry panel:
+    # A stock whose FIRST filing is in-window on 2025-05-20 must stay -1 on 2025-04-28..2025-05-20,
+    # so building [2025-04-28..2025-05-15] vs [2025-04-28..2025-07-10] sliced to 2025-05-15 is bit-for-bit identical!
+    pit_trunc_df = pd.concat(
+        [
+            pit_df,
+            pd.DataFrame(
+                [
+                    {
+                        "code": "SH600003",
+                        "report_date": pd.Timestamp("2025-03-31"),
+                        "first_notice_ts": pd.Timestamp("2025-05-20"),
+                        "first_notice_ts_safe": pd.Timestamp("2025-05-20"),
+                        "revision_seq": 0,
+                        "eps": 0.4,
+                        "rev": 5e8,
+                        "rev_yoy": 8.0,
+                        "rev_qoq": 2.0,
+                        "np": 5e7,
+                        "np_yoy": 9.0,
+                        "np_qoq": 1.0,
+                        "bps": 3.0,
+                        "roe": 10.0,
+                        "ocf_ps": 0.5,
+                        "gross_margin": 30.0,
+                        "industry": "电力",
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    cal_short = cal[cal <= pd.Timestamp("2025-05-15")]
+    _, _, ind_full, _, _ = build_pit_fundamental_and_industry_panels(
+        cal, codes, pit_trunc_df, px, px, cmv, ld, seed_static_industry=True
+    )
+    _, _, ind_short, _, _ = build_pit_fundamental_and_industry_panels(
+        cal_short,
+        codes,
+        pit_trunc_df[pit_trunc_df["first_notice_ts_safe"] <= pd.Timestamp("2025-05-15")],
+        px.loc[cal_short],
+        px.loc[cal_short],
+        cmv.loc[cal_short],
+        ld.loc[cal_short],
+        seed_static_industry=True,
+    )
+    assert (ind_full.loc[cal_short, "SH600003"] == -1).all()
+    assert int(ind_full.loc[pd.Timestamp("2025-05-21"), "SH600003"]) >= 0
+    pd.testing.assert_frame_equal(ind_full.loc[cal_short, ["SH600003"]], ind_short[["SH600003"]])
 
     # Fallback check: LatestNotice column works when first_notice_ts_safe & first_notice_ts are absent
     pit_latest = pit_df.iloc[[1]].drop(columns=["first_notice_ts", "first_notice_ts_safe"]).copy()

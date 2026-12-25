@@ -348,7 +348,7 @@ def step_panels(univ: pd.DataFrame, cal: pd.DatetimeIndex) -> None:
     valid_turn = (turn_pct >= 0.20) & (vol_shares > 0) & (raw_close > 0)
     float_shares_raw = (vol_shares / (turn_pct / 100.0)).where(valid_turn)
     float_shares_med = float_shares_raw.rolling(10, min_periods=1).median()
-    float_shares_clean = float_shares_med.ffill().bfill(limit=5).astype("float32")
+    float_shares_clean = float_shares_med.ffill().astype("float32")
     circ_mv = (raw_close * float_shares_clean).astype("float32")
 
     print("[panels] 3/5 Loading Qlib cn_data_full adjusted close...")
