@@ -36,7 +36,7 @@ _CAT_DIR = _QLIB_ROOT / "cn_limit_lab" / "catalyst"
 _T0_DIR = _QLIB_ROOT / "cn_limit_lab" / "t0_multi"
 for _p in (_QLIB_ROOT, _MICRO_DIR, _CAT_DIR, _T0_DIR):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.micro_limit.hub_v2_loader import (
@@ -307,7 +307,8 @@ class Stage6SimConfig:
     cash_yield_annual: float = 0.02
     exposure_deadband: float = 0.05
     delist_haircut: float = 0.0
-    delist_tail_guard: int = 5
+    delist_tail_guard: int = 5  # deprecated; unused under strictly causal consec_halted settlement
+    max_consec_halted_days: int = 45
     def_mode: Literal["none_cash", "etf_lot"] = "etf_lot"
     phase_offset: int = 0  # 0..4 phase offset for periodic buffer & harvest
 
@@ -324,6 +325,8 @@ def run_stage6_lot_sim(
     etf_target_weights_np: np.ndarray | None = None,
     veto_mask_np: np.ndarray | None = None,
     circuit_breaker_1430_np: np.ndarray | None = None,
+    m5_c_1430_np: np.ndarray | None = None,
+    lim_dn_1430_np: np.ndarray | None = None,
     m5_vwap_1430_1455_np: np.ndarray | None = None,
     sc_pre_ord: list[np.ndarray] | None = None,
 ) -> dict[str, Any]:
@@ -361,11 +364,13 @@ def run_stage6_lot_sim(
     raw_open_np = store.raw_open
     lim_up_np = store.limit_up_open
     lim_dn_np = store.limit_down_open
-    lim_dn_close_np = store.limit_down_close
+    is_st_np = store.is_st
+    is_chinext = np.array([c.startswith("SZ30") for c in codes], dtype=bool)
+    is_main_board = np.array([c.startswith(("SH60", "SZ00")) for c in codes], dtype=bool)
+    cal_ge_chinext20 = np.asarray(cal >= CHINEXT_20PCT_DATE, dtype=bool)
 
-    last_valid_idx = store.last_valid_idx
-    tail_guard = min(cfg.delist_tail_guard, max(1, n_cal - 1))
-    is_delisted = (last_valid_idx >= 0) & (last_valid_idx < n_cal - tail_guard)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
+    max_halt = max(1, int(cfg.max_consec_halted_days))
 
     sc_slip = (cfg.stock_slip_rt_bps / 10_000.0) * 0.5
     etf_slip = (cfg.etf_slip_rt_bps / 10_000.0) * 0.5
@@ -390,6 +395,9 @@ def run_stage6_lot_sim(
         r_p = raw_close_np[t_pre]
         ok_r = np.isfinite(r_p) & (r_p > 0.0)
         last_raw_close[ok_r] = r_p[ok_r]
+        amt_pre = amt_np[t_pre]
+        active_pre = np.isfinite(amt_pre) & (amt_pre > 0.0) & ok_c
+        consec_halted = np.where(active_pre, 0, consec_halted + 1)
 
     last_etf_adj_close = np.full(max(1, n_etfs), np.nan, dtype=np.float64)
     if use_etf and etf_st is not None:
@@ -417,6 +425,7 @@ def run_stage6_lot_sim(
     ind_cap_skips = 0
     veto_skips = 0
     cb_1430_triggers = 0
+    delist_closes = 0
     rebal_step = 0
 
     def _ind_of(t_sig: int, j: int) -> int:
@@ -434,8 +443,7 @@ def run_stage6_lot_sim(
 
         valid_open = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_open
-        not_delist_last = (~is_delisted) | (t < last_valid_idx)
-        can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+        can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
 
         open_mark = np.where(valid_open, ao.astype(np.float64), last_adj_close)
@@ -457,9 +465,9 @@ def run_stage6_lot_sim(
         sc_bought_today = np.zeros(n_stocks, dtype=bool)
         etf_bought_today = np.zeros(max(1, n_etfs), dtype=bool)
 
-        # Delisting force-close at open of final valid bar
+        # Strictly causal delisting / prolonged-halt settlement (>= max_consec_halted_days observed <= t-1)
         for j in np.flatnonzero(sc_shares > 1e-12):
-            if is_delisted[j] and t >= last_valid_idx[j]:
+            if consec_halted[j] >= max_halt and (not tradable[j]):
                 gross = sc_shares[j] * open_mark[j]
                 fill_g = gross * (1.0 - sc_slip) * (1.0 - cfg.delist_haircut)
                 comm = max(cfg.min_comm, fill_g * cfg.sell_comm_rate) if fill_g > 0 else 0.0
@@ -471,6 +479,7 @@ def run_stage6_lot_sim(
                 total_slip_rmb += gross * sc_slip
                 sc_shares[j] = 0.0
                 sc_hold_days[j] = 0
+                delist_closes += 1
                 sc_sell_trades += 1
 
         sc_pos_idx = np.flatnonzero(sc_shares > 1e-12)
@@ -830,6 +839,8 @@ def run_stage6_lot_sim(
                     _buy_etf(e_i, min(sf_val, cash))
 
         # OPTIONAL STRICTLY CAUSAL 14:30 EXTREME LIMIT-DOWN TAIL FUSE (exits unlocked T+1 holdings at 14:30-14:55 VWAP)
+        # Strictly forbids peeking 15:00 `limit_down_close`; checks 14:30 intraday limit-down (`lim_dn_1430_np` or
+        # `m5_c_1430_np`, falling back to `m5_vwap_1430_1455_np` vs causal ex-right previous close limit price).
         if circuit_breaker_1430_np is not None and bool(circuit_breaker_1430_np[t]):
             held_now = np.flatnonzero(sc_shares > 1e-12)
             exited_any = False
@@ -837,21 +848,50 @@ def run_stage6_lot_sim(
                 j = int(j_np)
                 if sc_hold_days[j] < 1 or sc_bought_today[j]:
                     continue
-                if bool(lim_dn_close_np[t, j]) or not bool(tradable[j]):
+                if not bool(tradable[j]):
                     lim_dn_locks += 1
                     continue
-                # Convert raw 14:30-14:55 VWAP into adj price scale using day t's exact adj_close / raw_close
-                raw_c_j = float(rc[j])
-                adj_c_j = float(ac[j])
-                if not (math.isfinite(raw_c_j) and raw_c_j > 0 and math.isfinite(adj_c_j) and adj_c_j > 0):
+                raw_o_j = float(ro[j])
+                adj_o_j = float(ao[j])
+                if not (math.isfinite(raw_o_j) and raw_o_j > 0.0 and math.isfinite(adj_o_j) and adj_o_j > 0.0):
                     continue
-                # Strictly causal 14:30-14:55 VWAP; if unavailable, defer exit to next-day open (never peek 15:00 close)
+                adj_factor_t = adj_o_j / raw_o_j
+
+                # Board limit percentage at day t
+                if bool(is_star[j]) or (bool(is_chinext[j]) and bool(cal_ge_chinext20[t])):
+                    lim_pct_j = 0.20
+                elif bool(is_main_board[j]) and bool(is_st_np[t, j]):
+                    lim_pct_j = 0.05
+                else:
+                    lim_pct_j = 0.10
+
+                prev_rc_j = float(last_raw_close[j])
+                prev_ac_j = float(last_adj_close[j])
+                ref_prev_raw = prev_rc_j
+                if math.isfinite(prev_rc_j) and prev_rc_j > 0.0 and math.isfinite(prev_ac_j) and prev_ac_j > 0.0:
+                    prev_af = prev_ac_j / prev_rc_j
+                    if prev_af > 0.0 and abs(adj_factor_t / prev_af - 1.0) >= 0.005:
+                        ref_prev_raw = prev_ac_j / adj_factor_t
+                lim_dn_px_j = ref_prev_raw * (1.0 - lim_pct_j + 0.002) if (math.isfinite(ref_prev_raw) and ref_prev_raw > 0.0) else -1.0
+
                 if m5_vwap_1430_1455_np is None:
                     continue
                 raw_vwap_pm = float(m5_vwap_1430_1455_np[t, j])
                 if not (math.isfinite(raw_vwap_pm) and raw_vwap_pm > 0.0):
                     continue
-                exec_adj_pm = raw_vwap_pm * (adj_c_j / raw_c_j)
+
+                if lim_dn_1430_np is not None:
+                    is_ld_1430 = bool(lim_dn_1430_np[t, j])
+                elif m5_c_1430_np is not None and math.isfinite(float(m5_c_1430_np[t, j])) and float(m5_c_1430_np[t, j]) > 0.0:
+                    is_ld_1430 = bool(lim_dn_px_j > 0.0 and float(m5_c_1430_np[t, j]) <= lim_dn_px_j)
+                else:
+                    is_ld_1430 = bool(lim_dn_px_j > 0.0 and raw_vwap_pm <= lim_dn_px_j)
+
+                if is_ld_1430:
+                    lim_dn_locks += 1
+                    continue
+
+                exec_adj_pm = raw_vwap_pm * adj_factor_t
                 if _sell_stock_at_px(j, sc_shares[j], exec_adj_pm, sc_slip):
                     exited_any = True
             if exited_any:
@@ -890,6 +930,8 @@ def run_stage6_lot_sim(
         if use_etf:
             etf_hold_days[:n_etfs][etf_shares[:n_etfs] > 1e-12] += 1
             etf_hold_days[:n_etfs][etf_shares[:n_etfs] <= 1e-12] = 0
+        active_day = np.isfinite(amt_t) & (amt_t > 0.0) & valid_c
+        consec_halted = np.where(active_day, 0, consec_halted + 1)
 
     nav_s = pd.Series(nav_arr, index=dates, name="nav")
     turn_s = pd.Series(turn_arr, index=dates, name="turnover")
@@ -918,6 +960,7 @@ def run_stage6_lot_sim(
             "ind_cap_skips": ind_cap_skips,
             "veto_skips": veto_skips,
             "cb_1430_triggers": cb_1430_triggers,
+            "delist_closes": delist_closes,
             "final_nav_rmb": round(float(nav_arr[-1]), 2),
         },
     }
@@ -984,6 +1027,8 @@ def run_5phase_eval(
     etf_target_weights_np: np.ndarray | None = None,
     veto_mask_np: np.ndarray | None = None,
     circuit_breaker_1430_np: np.ndarray | None = None,
+    m5_c_1430_np: np.ndarray | None = None,
+    lim_dn_1430_np: np.ndarray | None = None,
     m5_vwap_1430_1455_np: np.ndarray | None = None,
     sc_pre_ord: list[np.ndarray] | None = None,
     n_phases: int = 5,
@@ -1016,6 +1061,7 @@ def run_5phase_eval(
             exposure_deadband=base_cfg.exposure_deadband,
             delist_haircut=base_cfg.delist_haircut,
             delist_tail_guard=base_cfg.delist_tail_guard,
+            max_consec_halted_days=base_cfg.max_consec_halted_days,
             def_mode=base_cfg.def_mode,
             phase_offset=p,
         )
@@ -1025,6 +1071,8 @@ def run_5phase_eval(
             etf_target_weights_np=etf_target_weights_np,
             veto_mask_np=veto_mask_np,
             circuit_breaker_1430_np=circuit_breaker_1430_np,
+            m5_c_1430_np=m5_c_1430_np,
+            lim_dn_1430_np=lim_dn_1430_np,
             m5_vwap_1430_1455_np=m5_vwap_1430_1455_np,
             sc_pre_ord=sc_pre_ord,
         )

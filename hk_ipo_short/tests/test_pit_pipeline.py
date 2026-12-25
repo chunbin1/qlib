@@ -19,6 +19,7 @@ def _load_mod(name: str, filename: str):
     return mod
 
 
+m01 = _load_mod("hk_m01", "01_fetch_hkex_sfc.py")
 m02 = _load_mod("hk_m02", "02_fetch_market_and_fin.py")
 m04 = _load_mod("hk_m04", "04_train_and_backtest.py")
 
@@ -104,10 +105,12 @@ def test_pit_shortable_sfc_and_suspended_early_exit() -> None:
     # 3. Future annual report (eff 2025-07-04) must NOT appear in Q1 2025
     assert (panel["rev_yoy"] == 10.0).all()
 
-    # 4. Survivorship-safe early exit: on decision day 15, entry is day 16 (close=10.0),
-    # stock suspends after day 29 (last close=8.2) before day 36 exit -> fwd_ret_20d MUST be (8.2/10.0 - 1) = -0.18, NOT NaN!
+    # 4. Survivorship-safe unresumed halt: on decision day 15, entry is day 16 (close=10.0),
+    # stock suspends after day 29 (last close=8.2) and never resumes through day 59 -> settles at 8.2
+    # AND records actual_hold_days = 59 - 16 = 43 trading days (> 20) so borrow fee accrues through sample end!
     assert abs(panel.loc[15, "fwd_ret_20d"] - (8.2 / 10.0 - 1.0)) < 1e-6
     assert panel.loc[15, "early_exit_20d"] == 1.0
+    assert panel.loc[15, "actual_hold_days"] == 43.0
 
     # 5. Incomplete end-of-sample window (days 40..59 where bench_fwd_20d is NaN):
     # BOTH fwd_ret_20d and squeeze_label_15pct MUST be NaN (no partial 5-19 day squeeze labels!)
@@ -397,6 +400,282 @@ def test_infer_only_end_to_end_flow() -> None:
         m05.OUT_DIR = orig_out
         m05.MODEL_CKPT_PATH = orig_ckpt
         sys.argv = orig_argv
+
+
+def test_m6_reconcile_universe_recovers_delisted_hkex_ds_list_equities(tmp_path) -> None:
+    """[M-6] Historical HKEX `ds_listYYYYMMDD.csv` shortable Main Board stocks that vanished from
+    Eastmoney's active list (delisted/privatized) must be retained in the candidate universe."""
+    ds_2021 = (
+        "No.,Stock Code,Stock Short Name,Currency,Type,Remarks\n"
+        "1,700,TENCENT,HKD,EQTY,\n"
+        "2,2097,MIXUE GROUP,HKD,EQTY,\n"
+        "3,1991,PRIVATIZED CO,HKD,EQTY,\n"
+        "4,2800,TRACKER FUND,HKD,TRST,\n"
+        "5,8123,GEM STOCK,HKD,EQTY,\n"
+    )
+    ds_2024 = (
+        "No.,Stock Code,Stock Short Name,Currency,Type,Remarks\n"
+        "1,700,TENCENT,HKD,EQTY,\n"
+        "2,2097,MIXUE GROUP,HKD,EQTY,\n"
+    )
+    (tmp_path / "ds_list20210312.csv").write_text(ds_2021, encoding="utf-8")
+    (tmp_path / "ds_list20241206.csv").write_text(ds_2024, encoding="utf-8")
+
+    em_ipo_df = pd.DataFrame(
+        [
+            {
+                "code": "02097",
+                "name": "蜜雪集团",
+                "industry": "食物饮品",
+                "listing_date": "2021-01-15",
+                "is_consumer": 1,
+                "is_food18": 1,
+            }
+        ]
+    )
+    # 00700 is active pre-2018 on Eastmoney; 01991 vanished completely due to privatization delisting!
+    merged_df, merged_map = m01.reconcile_universe_with_historical_ds_lists(
+        em_ipo_df,
+        {},
+        ds_dir=str(tmp_path),
+        as_of="2024-12-31",
+        active_em_codes={"00700", "02097"},
+    )
+    codes = set(merged_df["code"].tolist())
+    assert "02097" in codes
+    assert "01991" in codes  # Delisted/privatized equity recovered!
+    assert "00700" not in codes  # Active pre-2018 stock excluded
+    assert "02800" not in codes  # TRST ETF excluded
+    assert "08123" not in codes  # GEM excluded
+    rec_row = merged_df[merged_df["code"] == "01991"].iloc[0]
+    assert int(rec_row["is_delisted_recovered"]) == 1
+    assert int(rec_row["ever_shortable"]) == 1
+    assert rec_row["first_short_date"] == "2021-03-12"
+    assert rec_row["last_short_date"] == "2021-03-12"
+    assert set(merged_map.keys()) == {"20210312", "20241206"}
+
+
+def test_m6_halted_short_resumption_buyout_squeeze_and_multi_month_borrow_fee() -> None:
+    """[M-6] A short suspended on `t+21` MUST NOT cover at pre-halt `ffill_close` free of interest;
+    it must defer to the first traded resumption day `t_exit >= t+21` (capturing buyout surges) and
+    accrue `borrow_fee_annual * (actual_hold_days / 252.0)` across the entire halt."""
+    dates = pd.bdate_range("2024-01-02", periods=95).strftime("%Y-%m-%d").tolist()
+    bench = pd.DataFrame(
+        {
+            "date": dates,
+            "bench_ret_20d": 0.0,
+            "bench_fwd_20d": [0.0 if i < 74 else np.nan for i in range(95)],
+        }
+    )
+    # Stock trades days 0..25 (entry on day 16 @ 10.0, drops to 8.0 on day 25),
+    # suspends across days 26..78 (including scheduled day 36 = t+21 for decision day 15),
+    # then resumes on day 79 at HK$15.0 (+50% privatization buyout jump vs entry, 63 trading days held!).
+    traded_dates = dates[:26] + dates[79:85]
+    closes = [10.0] * 25 + [8.0] + [15.0] * 6
+    px = pd.DataFrame(
+        {
+            "date": traded_dates,
+            "open": closes,
+            "high": [c * 1.02 for c in closes],
+            "low": [c * 0.98 for c in closes],
+            "close": closes,
+            "volume": [2_000_000.0] * len(traded_dates),
+            "raw_close": closes,
+            "factor": [1.0] * len(traded_dates),
+        }
+    )
+    meta = {"listing_date": dates[0], "industry": "食物饮品", "is_consumer": 1, "is_food18": 0}
+    panel = m02.build_stock_panel(
+        "01991",
+        meta,
+        px,
+        None,
+        bench,
+        {"01991": [(dates[5], 1)]},
+        {},
+        pd.DataFrame(columns=["date_dt", "sfc_avail_dt"]),
+    )
+    assert panel is not None
+
+    # Decision day 15 -> entry day 16 (10.0), scheduled day 36 is halted -> defers to resumption day 79 (15.0)!
+    assert abs(float(panel.loc[15, "fwd_ret_20d"]) - 0.50) < 1e-6  # +50% stock surge (NOT -20% pre-halt 8.0!)
+    assert float(panel.loc[15, "actual_hold_days"]) == 63.0        # 79 - 16 = 63 trading days frozen!
+    assert str(panel.loc[15, "exit_date_20d"]) == dates[79]
+    assert float(panel.loc[15, "squeeze_label_15pct"]) == 1.0
+
+    # Verify `04_train_and_backtest.run_rebalance_backtest` charges exact 63-day multi-month borrow interest!
+    rebal_dt = pd.Timestamp("2024-02-01")
+    bt_rows = []
+    for i in range(6):
+        is_halted_squeeze = i == 0
+        bt_rows.append(
+            {
+                "date": rebal_dt,
+                "symbol": f"HK0000{i}",
+                "code": f"0000{i}",
+                "name": f"S{i}",
+                "industry": "消费",
+                "close": 10.0,
+                "liquid": True,
+                "is_shortable": 1,
+                "days_since_ipo": 120,
+                "score": float(i),
+                "bench_fwd_20d": 0.0,
+                "fwd_ret_20d": 0.50 if is_halted_squeeze else 0.0,
+                "actual_hold_days": 83.0 if is_halted_squeeze else 20.0,
+                "exit_date_20d": "2024-06-03" if is_halted_squeeze else "2024-03-01",
+                "early_exit_20d": 1.0 if is_halted_squeeze else 0.0,
+                "fwd_max_squeeze_20d": 0.53 if is_halted_squeeze else 0.02,
+            }
+        )
+    # Append t+1 row so _bt_entry_price is populated when return_trades=True
+    for i in range(6):
+        bt_rows.append(
+            {
+                "date": pd.Timestamp("2024-02-02"),
+                "symbol": f"HK0000{i}",
+                "code": f"0000{i}",
+                "name": f"S{i}",
+                "industry": "消费",
+                "close": 10.0,
+                "liquid": False,
+                "is_shortable": 1,
+                "days_since_ipo": 121,
+                "score": float(i),
+                "bench_fwd_20d": np.nan,
+                "fwd_ret_20d": np.nan,
+                "actual_hold_days": np.nan,
+                "exit_date_20d": "",
+                "early_exit_20d": 0.0,
+                "fwd_max_squeeze_20d": np.nan,
+            }
+        )
+    bt_df = pd.DataFrame(bt_rows)
+    fee_ann = 0.12
+    bt_res, tr_res = m04.run_rebalance_backtest(
+        bt_df, "score", top_k=3, long_mode="bench", real_turnover=True, borrow_fee_annual=fee_ann, return_trades=True
+    )
+    assert len(bt_res) == 1
+    expected_borrow = np.mean([fee_ann * (83.0 / 252.0), fee_ann * (20.0 / 252.0), fee_ann * (20.0 / 252.0)])
+    naive_20d_borrow = fee_ann * (20.0 / 252.0)
+    assert abs(float(bt_res.loc[0, "short_borrow_cost"]) - expected_borrow) < 1e-9
+    assert float(bt_res.loc[0, "short_borrow_cost"]) > naive_20d_borrow * 2.0
+    expected_short_net = (-0.50 / 3.0) - (2.0 * m04.ONE_WAY_TX_COST) - expected_borrow
+    assert abs(float(bt_res.loc[0, "short_net"]) - expected_short_net) < 1e-9
+    sq_trade = tr_res[(tr_res["side"] == "short") & (tr_res["symbol"] == "HK00000")].iloc[0]
+    assert sq_trade["exit_date"] == "2024-06-03"
+    assert sq_trade["actual_hold_days"] == 83.0
+
+    # Also verify unresumed 18-month HKEX delisting cap (378 trading days after last traded session)
+    dates_long = pd.bdate_range("2022-01-03", periods=460).strftime("%Y-%m-%d").tolist()
+    bench_long = pd.DataFrame(
+        {
+            "date": dates_long,
+            "bench_ret_20d": 0.0,
+            "bench_fwd_20d": [0.0 if i < 438 else np.nan for i in range(460)],
+        }
+    )
+    px_long = pd.DataFrame(
+        {
+            "date": dates_long[:25],
+            "open": [10.0] * 25,
+            "high": [10.2] * 25,
+            "low": [9.8] * 25,
+            "close": [10.0] * 24 + [4.0],
+            "volume": [1_000_000.0] * 25,
+            "raw_close": [10.0] * 24 + [4.0],
+            "factor": [1.0] * 25,
+        }
+    )
+    panel_long = m02.build_stock_panel(
+        "01992",
+        {"listing_date": dates_long[0], "industry": "科技", "is_consumer": 0, "is_food18": 0},
+        px_long,
+        None,
+        bench_long,
+        {"01992": [(dates_long[2], 1)]},
+        {},
+        pd.DataFrame(columns=["date_dt", "sfc_avail_dt"]),
+    )
+    assert panel_long is not None
+    # Last trade index = 24; 18m delisting cap = 24 + 378 = 402 (< 459); entry on decision day 10 is index 11 -> hold = 402 - 11 = 391d
+    assert float(panel_long.loc[10, "actual_hold_days"]) == float((24 + m02.HKEX_DELIST_HALT_DAYS) - 11)
+
+    # Verify `m04.fit_predict_walk_forward` itself purges pre-embargo rows whose resumption `exit_date_20d >= test_start`
+    rng_wf = np.random.default_rng(99)
+    tr_dates = pd.bdate_range("2021-01-04", "2021-11-12")
+    te_dates = pd.bdate_range("2022-01-03", "2022-01-10")
+    wf_rows = []
+    for d in list(tr_dates) + list(te_dates):
+        is_tr = d < pd.Timestamp("2022-01-01")
+        is_late_resump = is_tr and d >= pd.Timestamp("2021-11-01")
+        for s_i in range(4):
+            rec = {
+                "date": d,
+                "symbol": f"HK0001{s_i}",
+                "turnover_20d_hkd": 2e7,
+                "days_since_ipo": 120.0,
+                "is_traded": 1.0,
+                "is_shortable": 1.0,
+                "is_consumer": 1.0,
+                "vol_20d": 0.40,
+                "fwd_excess_20d": float(rng_wf.normal(0.0, 0.05)),
+                "squeeze_label_15pct": float(s_i % 2),
+                "exit_date_20d": "2022-02-15" if is_late_resump else str((d + pd.Timedelta(days=28)).date()),
+            }
+            for f_col in m04.FEATURES:
+                rec.setdefault(f_col, float(rng_wf.normal()))
+            wf_rows.append(rec)
+    wf_base = pd.DataFrame(wf_rows)
+    wf_poison = wf_base.copy()
+    # Poison labels on pre-2021-11-15 rows whose suspension did not resolve until 2022-02-15 (>= 2022-01-01 test_start)
+    wf_poison.loc[wf_poison["exit_date_20d"] == "2022-02-15", "fwd_excess_20d"] = 100.0
+    out_clean, _ = m04.fit_predict_walk_forward(wf_base.copy())
+    out_poison, _ = m04.fit_predict_walk_forward(wf_poison.copy())
+    te_clean = out_clean.loc[out_clean["date"] >= "2022-01-01", "pred_tab_v2"].to_numpy()
+    te_poison = out_poison.loc[out_poison["date"] >= "2022-01-01", "pred_tab_v2"].to_numpy()
+    assert np.isfinite(te_clean).all()
+    assert np.array_equal(te_clean, te_poison)
+
+    # Verify `05_train_transformer` fold & live bootstrap masks also purge cross-boundary resumptions
+    m05_tf = _load_mod("hk_m05_purge", "05_train_transformer.py")
+    tf_df = pd.DataFrame(
+        [
+            # 0: clean train row (exits before val_start 2021-06-15) -> kept in tr_mask
+            {"date": pd.Timestamp("2021-04-15"), "exit_date_20d": "2021-05-20", "liquid": True, "is_shortable": 1, "target_clip": -0.05},
+            # 1: suspended train row resuming inside val window (>= 2021-06-15) -> MUST be purged from tr_mask!
+            {"date": pd.Timestamp("2021-04-28"), "exit_date_20d": "2021-08-10", "liquid": True, "is_shortable": 1, "target_clip": 0.35},
+            # 2: clean val row (exits before test_start 2022-01-01) -> kept in va_mask
+            {"date": pd.Timestamp("2021-10-15"), "exit_date_20d": "2021-11-18", "liquid": True, "is_shortable": 1, "target_clip": -0.02},
+            # 3: suspended val row resuming inside test year (>= 2022-01-01) -> MUST be purged from va_mask!
+            {"date": pd.Timestamp("2021-11-10"), "exit_date_20d": "2022-02-20", "liquid": True, "is_shortable": 1, "target_clip": 0.35},
+            # 4: test row -> kept in te_mask
+            {"date": pd.Timestamp("2022-01-10"), "exit_date_20d": "2022-02-10", "liquid": True, "is_shortable": 1, "target_clip": np.nan},
+        ]
+    )
+    tr_m, va_m, te_m = m05_tf.build_transformer_fold_masks(
+        tf_df,
+        np.ones(len(tf_df), dtype=bool),
+        train_end=pd.Timestamp("2021-05-01"),
+        val_start=pd.Timestamp("2021-06-15"),
+        val_end=pd.Timestamp("2021-11-15"),
+        test_start=pd.Timestamp("2022-01-01"),
+        test_end=pd.Timestamp("2022-12-31"),
+    )
+    assert list(tr_m) == [True, False, False, False, False]
+    assert list(va_m) == [False, False, True, False, False]
+    assert list(te_m) == [False, False, False, False, True]
+
+    # Live bootstrap masks as of 2022-01-05 (`val_end=2021-11-21`, `val_start=2021-07-09`, `train_end=2021-05-25`)
+    tr_live_m, va_live_m = m05_tf.build_transformer_live_masks(
+        tf_df,
+        np.ones(len(tf_df), dtype=bool),
+        latest_dt=pd.Timestamp("2022-01-05"),
+    )
+    # Row 1 exits 2021-08-10 >= val_start (2021-07-09) -> purged from tr_live_m;
+    # Row 3 exits 2022-02-20 > latest_dt (2022-01-05) -> purged from va_live_m!
+    assert list(tr_live_m) == [True, False, False, False, False]
+    assert list(va_live_m) == [False, False, True, False, False]
 
 
 if __name__ == "__main__":

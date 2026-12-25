@@ -133,16 +133,15 @@ def load_cb_panels_and_meta_from_hub(
     cb_ew_ma40 = cb_ew_nav.rolling(40, min_periods=20).mean()
     cb_ew_above_ma40 = (cb_ew_nav >= cb_ew_ma40).fillna(True)
 
-    valid_bar = (
-        np.isfinite(close_px.to_numpy())
-        & (close_px.to_numpy() > 0)
-        & np.isfinite(amount_yuan.to_numpy())
-        & (amount_yuan.to_numpy() > 0)
-    )
-    n_days = len(cal)
-    any_v = valid_bar.any(axis=0)
-    rev_first = np.argmax(valid_bar[::-1, :], axis=0)
-    lvi = np.where(any_v, n_days - 1 - rev_first, -1).astype(np.int32)
+    prev_c = close_px.ffill().shift(1)
+    limit_down_close = (
+        prev_c.notna()
+        & (prev_c > 0.0)
+        & close_px.notna()
+        & (close_px > 0.0)
+        & (listed_days_cb.fillna(3.0) >= 2.0)
+        & (close_px <= prev_c * 0.802)
+    ).fillna(False).astype(bool)
 
     panels = CbWidePanels(
         cal=cal,
@@ -174,7 +173,8 @@ def load_cb_panels_and_meta_from_hub(
         cb_ret_20d=cb_ret_20d,
         cb_ew_nav=cb_ew_nav,
         cb_ew_above_ma40=cb_ew_above_ma40,
-        last_valid_idx=lvi,
+        last_valid_idx=None,
+        limit_down_close=limit_down_close,
     )
     return panels, cb_meta
 

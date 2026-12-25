@@ -177,9 +177,9 @@ def main() -> None:
     bt_cb_tr = run_cb_buffer_lot_backtest(
         cb_tr, sc_t, be_t, he_t, None, CbSwingConfig(capital=250_000.0, top_k=8, hold_buffer=16, rebal_freq=5, end_date="2024-06-28")
     )
-    chk_idx = bt_cb_tr["nav_rmb"].index[:-4]  # Exclude 3-day delist_tail_guard artificial cutoff edge
+    chk_idx = bt_cb_tr["nav_rmb"].index  # Full window checked (0 tail days sliced off!)
     cb_trunc_diff = float((bt_cb_full["nav_rmb"].loc[chk_idx] - bt_cb_tr["nav_rmb"].loc[chk_idx]).abs().max())
-    assert cb_trunc_diff < 1e-6, f"CB hub truncation failed: {cb_trunc_diff}"
+    assert cb_trunc_diff == 0.0, f"CB hub truncation failed: {cb_trunc_diff}"
 
     # ------------------------------------------------------------------
     # 3. Pillar T3 Meta-Portfolios Fed with Hub-Backed Pillar Streams

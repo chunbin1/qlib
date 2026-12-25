@@ -183,7 +183,7 @@ def main() -> None:
     nav_diff = float(np.max(np.abs(nav_sub_full.to_numpy() - bt_trunc["nav_rmb"].to_numpy())))
     print(f"[truncation-invariance <= {cut_date}] max_signal_diff={sig_diff:.2e}, max_nav_rmb_diff={nav_diff:.2e}")
     assert sig_diff == 0.0, f"Signal truncation leak: {sig_diff}"
-    assert nav_diff < 1e-6, f"NAV truncation diff (note delist_tail_guard only affects stocks delisting inside last 5 days of window): {nav_diff}"
+    assert nav_diff == 0.0, f"NAV truncation diff across full window must be 0.0: {nav_diff}"
     print("[PASS] Parity + Speed + Truncation Invariance verified!")
 
 

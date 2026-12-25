@@ -70,14 +70,17 @@ def load_from_qlib(as_of: str | None = None):
     df["date"] = pd.to_datetime(df["date"])
 
     # Merge calendar-aligned, survivorship-safe forward labels & metadata from PIT panel
-    panel = pd.read_parquet(
-        os.path.join(DATA_DIR, "hk_ipo_panel.parquet"),
-        columns=[
-            "symbol", "date", "code", "industry",
-            "bench_fwd_20d", "fwd_ret_20d", "fwd_excess_20d",
-            "early_exit_20d", "fwd_max_squeeze_20d", "squeeze_label_15pct",
-        ],
-    )
+    import pyarrow.parquet as pq
+
+    panel_path = os.path.join(DATA_DIR, "hk_ipo_panel.parquet")
+    want_cols = [
+        "symbol", "date", "code", "industry",
+        "bench_fwd_20d", "fwd_ret_20d", "fwd_excess_20d",
+        "early_exit_20d", "actual_hold_days", "exit_date_20d",
+        "fwd_max_squeeze_20d", "squeeze_label_15pct",
+    ]
+    avail_panel_cols = set(pq.read_schema(panel_path).names)
+    panel = pd.read_parquet(panel_path, columns=[c for c in want_cols if c in avail_panel_cols])
     panel["date"] = pd.to_datetime(panel["date"])
     df = df.merge(panel, on=["symbol", "date"], how="left")
 
@@ -188,8 +191,12 @@ def fit_predict_walk_forward(df):
         test_start = pd.Timestamp(f"{yr}-01-01")
         test_end = pd.Timestamp(f"{yr}-12-31")
 
-        # V2: Train strictly on shortable liquid universe to avoid non-shortable noise
+        # V2: Train strictly on shortable liquid universe to avoid non-shortable noise,
+        # and purge any long-suspended training row whose actual resumption/settlement date >= test_start!
         base_tr = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1)
+        if "exit_date_20d" in df.columns:
+            exit_ts = pd.to_datetime(df["exit_date_20d"].replace("", pd.NA), errors="coerce")
+            base_tr = base_tr & (exit_ts.isna() | (exit_ts < test_start))
         tr_clip = df.loc[base_tr & df["target_clip"].notna()]
         tr_shrp = df.loc[base_tr & df["target_sharpe"].notna()]
         te_mask = (df["date"] >= test_start) & (df["date"] <= test_end) & df["liquid"]
@@ -446,6 +453,18 @@ def run_rebalance_backtest(
             short_exec = short_df["fwd_ret_20d"].notna()
             short_slot_rets = -short_df["fwd_ret_20d"].fillna(0.0)
             short_gross = float(short_slot_rets.mean())
+            if "actual_hold_days" in short_df.columns:
+                short_hold_days = (
+                    pd.to_numeric(short_df["actual_hold_days"], errors="coerce")
+                    .fillna(float(HOLDING_DAYS))
+                    .clip(lower=float(HOLDING_DAYS))
+                    .to_numpy(dtype=np.float64)
+                )
+            else:
+                short_hold_days = np.full(len(short_df), float(HOLDING_DAYS), dtype=np.float64)
+            short_slot_borrow = np.where(short_exec.to_numpy(dtype=bool), borrow_fee_annual * (short_hold_days / 252.0), 0.0)
+            short_borrow_cost = float(np.mean(short_slot_borrow))
+
             prev_short_keys = set(prev_shorts.keys())
             cur_short_keys = set(short_df["symbol"].astype(str))
             if real_turnover:
@@ -453,10 +472,9 @@ def run_rebalance_backtest(
                 all_s = set(prev_shorts) | set(cur_shorts)
                 s_turn = 0.5 * sum(abs(cur_shorts.get(s, 0.0) - prev_shorts.get(s, 0.0)) for s in all_s) if prev_shorts else 1.0
                 prev_shorts = cur_shorts
-                exec_frac = float(short_exec.mean())
-                short_net = short_gross - s_turn * rt_cost - exec_frac * period_borrow
+                short_net = short_gross - s_turn * rt_cost - short_borrow_cost
             else:
-                short_net = float((short_slot_rets - np.where(short_exec, rt_cost + period_borrow, 0.0)).mean())
+                short_net = float((short_slot_rets.to_numpy(dtype=np.float64) - np.where(short_exec.to_numpy(dtype=bool), rt_cost, 0.0) - short_slot_borrow).mean())
 
             sq_vals = short_df["fwd_max_squeeze_20d"]
             max_squeeze_hit = (sq_vals > 0.15).mean() if sq_vals.notna().any() else 0.0
@@ -464,17 +482,20 @@ def run_rebalance_backtest(
 
             if return_trades:
                 w_s = round(100.0 / len(short_df), 2)
-                for _, row in short_df.iterrows():
+                for row_pos, (_, row) in enumerate(short_df.iterrows()):
                     sym = str(row["symbol"])
                     epx = row.get("_bt_entry_price")
                     fr = row.get("fwd_ret_20d")
                     sq = row.get("fwd_max_squeeze_20d")
                     is_exec = bool(pd.notna(fr))
                     xpx = epx * (1.0 + fr) if is_exec and pd.notna(epx) else np.nan
+                    raw_xdt = str(row.get("exit_date_20d") or "").strip()[:10] if is_exec else ""
+                    row_exit_dt = raw_xdt if raw_xdt else exit_dt_str
+                    row_hd = float(short_hold_days[row_pos]) if is_exec else None
                     trade_rows.append({
                         "rebal_date": str(dt_ts.date()),
                         "entry_date": entry_dt_str,
-                        "exit_date": exit_dt_str,
+                        "exit_date": row_exit_dt,
                         "year": int(dt_ts.year),
                         "side": "short",
                         "action": "续持空" if sym in prev_short_keys else "新开空",
@@ -489,6 +510,8 @@ def run_rebalance_backtest(
                         "exit_price": round(float(xpx), 3) if is_exec and pd.notna(xpx) else None,
                         "stock_ret_pct": round(float(fr) * 100.0, 2) if is_exec else None,
                         "leg_gross_pct": round(-float(fr) * 100.0, 2) if is_exec else 0.0,
+                        "actual_hold_days": round(row_hd, 1) if row_hd is not None else None,
+                        "borrow_fee_pct": round(float(short_slot_borrow[row_pos]) * 100.0, 4) if is_exec else 0.0,
                         "max_squeeze_pct": round(float(sq) * 100.0, 2) if pd.notna(sq) else None,
                         "hit_squeeze_15": bool(pd.notna(sq) and sq > 0.15),
                         "early_exit": bool(pd.notna(row.get("early_exit_20d")) and row.get("early_exit_20d") > 0.5),
@@ -528,7 +551,7 @@ def run_rebalance_backtest(
                     for _, r in short_df.iterrows()
                 }
         else:
-            short_gross = short_net = max_squeeze_hit = 0.0
+            short_gross = short_net = max_squeeze_hit = short_borrow_cost = 0.0
             n_early_exit = long_early_exit
             if return_trades and prev_short_meta:
                 for sym in sorted(prev_short_meta.keys()):
@@ -571,6 +594,7 @@ def run_rebalance_backtest(
             "long_net": long_net,
             "short_gross": short_gross,
             "short_net": short_net,
+            "short_borrow_cost": short_borrow_cost,
             "ls_gross": ls_gross,
             "ls_net": ls_net,
             "bench": bench_r,
@@ -719,6 +743,9 @@ def generate_live_signals(df):
     latest_dt = df["date"].max()
     train_cutoff = latest_dt - pd.Timedelta(days=45)
     base_tr = (df["date"] <= train_cutoff) & df["liquid"] & (df["is_shortable"] == 1)
+    if "exit_date_20d" in df.columns:
+        exit_ts = pd.to_datetime(df["exit_date_20d"].replace("", pd.NA), errors="coerce")
+        base_tr = base_tr & (exit_ts.isna() | (exit_ts <= latest_dt))
 
     # Align strictly to latest_dt so every stock in the cross-section shares the exact same as-of date
     recent = df[df["date"] == latest_dt].copy()

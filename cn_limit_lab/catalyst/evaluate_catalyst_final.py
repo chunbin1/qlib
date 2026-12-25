@@ -45,8 +45,46 @@ from catalyst_engine import (
     cs_rank_pct,
     is_star_code,
     load_catalyst_store,
+    load_m5_c_0935_panel,
     run_catalyst_lot_backtest,
 )
+
+
+def resolve_ths_static_industry_valid_from(
+    hithink_dir: Path,
+    static_meta_path: Path | None = None,
+) -> pd.Timestamp:
+    """Resolve `valid_from` date gate from `static_snapshots_meta.json` for static THS industry snapshot."""
+    if static_meta_path is not None:
+        meta_fp: Path | None = Path(static_meta_path)
+        if not meta_fp.is_file():
+            raise FileNotFoundError(
+                f"Explicit `static_snapshots_meta.json` not found at {meta_fp}."
+            )
+    else:
+        candidates = [
+            Path(hithink_dir) / "static_snapshots_meta.json",
+            Path(hithink_dir).parent / "static_snapshots_meta.json",
+            Path("~/.qlib/hub_v2/silver/pit_intervals/static_snapshots_meta.json").expanduser(),
+        ]
+        meta_fp = next((p for p in candidates if p.is_file()), None)
+    if meta_fp is None:
+        raise FileNotFoundError(
+            "Missing `static_snapshots_meta.json` required to gate static `ths_stock_industry_snapshot_202612.parquet`."
+        )
+    meta = json.loads(meta_fp.read_text(encoding="utf-8"))
+    datasets = meta.get("datasets", meta) if isinstance(meta, dict) else {}
+    vf_raw: Any = None
+    for key in ("ths_stock_industry_snapshot_202612", "ths_static_industry_snapshot"):
+        entry = datasets.get(key) if isinstance(datasets, dict) else None
+        if isinstance(entry, dict) and entry.get("valid_from"):
+            vf_raw = entry["valid_from"]
+            break
+    if vf_raw is None and isinstance(meta, dict):
+        vf_raw = meta.get("valid_from")
+    if not vf_raw:
+        raise ValueError(f"`static_snapshots_meta.json` at {meta_fp} missing `valid_from` for THS static industry snapshot.")
+    return pd.Timestamp(vf_raw).tz_localize(None)
 
 
 def is_selection_score(m_is: dict[str, Any]) -> float:
@@ -284,14 +322,24 @@ def evaluate_hithink_5y_ths_industry(
     exp_s: pd.Series,
     etf_ch: pd.Series,
     hithink_dir: Path,
+    *,
+    static_meta_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Compare 86 PIT `yjbb` Industries vs 320 Hithink Official THS Industries on `2022-2023` IS -> `2024-2026` OOS."""
+    """Compare 86 PIT `yjbb` Industries vs 320 Hithink Official THS Industries on `2022-2023` IS -> `2024-2026` OOS.
+
+    Enforces `static_snapshots_meta.json` `valid_from` date gate: strictly forbids projecting
+    `ths_stock_industry_snapshot_202612.parquet` onto historical trading dates `< valid_from`
+    (forcing causal PIT `yjbb` `pit_pct` on `< valid_from` and activating THS snapshot only on `>= valid_from`).
+    """
     bars_path = hithink_dir / "ths_industry_bars_5y.parquet"
     snap_path = hithink_dir / "ths_stock_industry_snapshot_202612.parquet"
     if not (bars_path.is_file() and snap_path.is_file()):
         return {"status": "skipped"}
 
+    valid_from_ts = resolve_ths_static_industry_valid_from(hithink_dir, static_meta_path=static_meta_path)
     cal, codes = store.cal, store.codes
+    valid_gate_mask = cal >= valid_from_ts
+
     bars = pd.read_parquet(bars_path)
     bars["date"] = pd.to_datetime(bars["date"]).dt.tz_localize(None)
     snap = pd.read_parquet(snap_path).sort_values("rank_idx").drop_duplicates("code", keep="first")
@@ -313,9 +361,11 @@ def evaluate_hithink_5y_ths_industry(
     for c in codes:
         ti = c2i.get(c)
         if ti is not None and ti in ths_pct.columns:
-            proj[c] = ths_pct[ti].astype("float32")
             mapped += 1
+            if bool(valid_gate_mask.any()):
+                proj.loc[valid_gate_mask, c] = ths_pct.loc[valid_gate_mask, ti].astype("float32")
     unmapped_delisted = int((~pd.Index(codes).isin(c2i.keys())).sum())
+    # On all dates `< valid_from` (and unmapped codes on `>= valid_from`), force causal PIT `yjbb` `pit_pct`!
     proj = proj.combine_first(pit_pct)
 
     sc_pit, el_pit, hd_pit = base_score_fn(top_m_ind=35)
@@ -329,6 +379,9 @@ def evaluate_hithink_5y_ths_industry(
 
     return {
         "window": "2022-01-04..2026-12-14 (IS=2022-2023, OOS=2024-2026)",
+        "static_snapshot_valid_from": valid_from_ts.strftime("%Y-%m-%d"),
+        "gated_pit_only_days": int((~valid_gate_mask).sum()),
+        "active_ths_snapshot_days": int(valid_gate_mask.sum()),
         "ths_industries": int(piv_c.shape[1]),
         "mapped_stocks": mapped,
         "delisted_backfilled_via_pit_yjbb": unmapped_delisted,
@@ -355,13 +408,22 @@ def evaluate_hithink_morning_auction(
     exp_s: pd.Series,
     etf_ch: pd.Series,
     hithink_dir: Path,
+    *,
+    m5_c_0935_df: pd.DataFrame | None = None,
+    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
 ) -> dict[str, Any]:
-    """Quantify Hithink `<= 09:25:05` Call-Auction Filtering on `09:35` Entry (`2025.12-2026.12` & `2024-2026`)."""
+    """Quantify Hithink `<= 09:25:05` Call-Auction Filtering on `09:35` `m5_c_0935` Entry (`2025.12-2026.12` & `2024-2026`)."""
     opp_path = hithink_dir / "hithink_auction_opps_202512_202612.parquet"
     stat_path = hithink_dir / "hithink_limit_stats_202512_202612.parquet"
     bench_path = hithink_dir / "hithink_auction_bench_2024_2026.parquet"
     cal, codes = store.cal, store.codes
     out: dict[str, Any] = {}
+
+    m5_exec_df = (
+        m5_c_0935_df
+        if m5_c_0935_df is not None
+        else (store.m5_c_0935 if store.m5_c_0935 is not None else load_m5_c_0935_panel(cal, codes, hithink_dir=hithink_dir, hub_root=hub_root))
+    )
 
     if stat_path.is_file():
         st_df = pd.read_parquet(stat_path)
@@ -400,8 +462,14 @@ def evaluate_hithink_morning_auction(
             c_auc_p10 = AccountSimConfig(capital=250_000.0, start_date="2025-12-15", end_date="2026-12-14", slip_rt_bps=slip_bps, min_comm=5.0, extra_open_buy_slip_bps=10.0)
 
             rb = run_catalyst_lot_backtest(store, champ_score, champ_elig, champ_hold, champ_pcfg, c_blind, exp_s, etf_ch)
-            ra0 = run_catalyst_lot_backtest(store, champ_score, champ_elig, champ_hold, champ_pcfg, c_auc_same, exp_s, etf_ch, allow_p, boost_p)
-            ra10 = run_catalyst_lot_backtest(store, champ_score, champ_elig, champ_hold, champ_pcfg, c_auc_p10, exp_s, etf_ch, allow_p, boost_p)
+            ra0 = run_catalyst_lot_backtest(
+                store, champ_score, champ_elig, champ_hold, champ_pcfg, c_auc_same, exp_s, etf_ch,
+                allow_p, boost_p, morning_exec_raw_px_t=m5_exec_df,
+            )
+            ra10 = run_catalyst_lot_backtest(
+                store, champ_score, champ_elig, champ_hold, champ_pcfg, c_auc_p10, exp_s, etf_ch,
+                allow_p, boost_p, morning_exec_raw_px_t=m5_exec_df,
+            )
             out[f"auction_202512_202612_{tag}"] = {
                 "blind_T1_open": rb["metrics_full"],
                 "auction_0925_filtered_0935_same_slip": ra0["metrics_full"],
@@ -421,7 +489,10 @@ def evaluate_hithink_morning_auction(
         cb3 = AccountSimConfig(capital=250_000.0, start_date="2024-01-02", end_date="2026-12-14", slip_rt_bps=30.0, min_comm=5.0)
         ca3 = AccountSimConfig(capital=250_000.0, start_date="2024-01-02", end_date="2026-12-14", slip_rt_bps=30.0, min_comm=5.0, extra_open_buy_slip_bps=10.0)
         rb3 = run_catalyst_lot_backtest(store, champ_score, champ_elig, champ_hold, champ_pcfg, cb3, exp_s, etf_ch)
-        ra3 = run_catalyst_lot_backtest(store, champ_score, champ_elig, champ_hold, champ_pcfg, ca3, exp_s, etf_ch, allow_3y, b_boost)
+        ra3 = run_catalyst_lot_backtest(
+            store, champ_score, champ_elig, champ_hold, champ_pcfg, ca3, exp_s, etf_ch,
+            allow_3y, b_boost, morning_exec_raw_px_t=m5_exec_df,
+        )
         out["auction_3y_2024_2026_1x_30bps"] = {
             "blind_T1_open": rb3["metrics_full"],
             "auction_0925_filtered_0935_plus10bp_extra_buyslip": ra3["metrics_full"],

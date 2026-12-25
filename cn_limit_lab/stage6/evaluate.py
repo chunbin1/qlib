@@ -47,7 +47,7 @@ for _p in (
     _QLIB_ROOT / "cn_limit_lab" / "t0_multi",
 ):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_limit_lab.micro_limit.micro_limit_engine import cs_rank_pct_np, cs_zscore_np, precompute_daily_orders
 from cn_limit_lab.micro_limit.run_axis_c_asymmetry import (
@@ -625,6 +625,7 @@ def run_is_freeze() -> dict[str, Any]:
             exposure_s=ex, etf_target_weights_np=micro_base["etf_s2"],
             veto_mask_np=vm if c_try["veto_mode"] != "none" else None,
             circuit_breaker_1430_np=micro_base["fuse_1430"] if c_try["use_1430_fuse"] else None,
+            m5_c_1430_np=bundle.m5_c_1430 if c_try["use_1430_fuse"] else None,
             m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455 if c_try["use_1430_fuse"] else None,
         )
         obj = _is_rank_obj(r)
@@ -963,6 +964,7 @@ def run_blind_oos() -> dict[str, Any]:
                     store, sc, el, hs, pspec, cfg,
                     exposure_s=exp_s, etf_target_weights_np=etf_w, veto_mask_np=veto,
                     circuit_breaker_1430_np=micro_base["fuse_1430"] if fuse1430 else None,
+                    m5_c_1430_np=bundle.m5_c_1430 if fuse1430 else None,
                     m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455 if fuse1430 else None,
                     sc_pre_ord=pre_ord,
                 )
@@ -1126,8 +1128,8 @@ def run_blind_oos() -> dict[str, Any]:
     cfg_f_m3 = Stage6SimConfig(capital=250_000.0, start_date=IS_START, end_date=OOS_END, stock_slip_rt_bps=30.0, etf_slip_rt_bps=10.0, min_comm=5.0, def_mode="etf_lot")
     cfg_c_m3 = Stage6SimConfig(capital=250_000.0, start_date=IS_START, end_date=cut_dt, stock_slip_rt_bps=30.0, etf_slip_rt_bps=10.0, min_comm=5.0, def_mode="etf_lot")
 
-    r_m3_full = run_stage6_lot_sim(store, m3_sc, m3_el, micro_base["hold_safe"], pspec_m3, cfg_f_m3, exposure_s=m3_ex, etf_target_weights_np=micro_base["etf_s2"], veto_mask_np=m3_vm if m3_cfg["veto_mode"] != "none" else None, circuit_breaker_1430_np=micro_base["fuse_1430"] if m3_cfg.get("use_1430_fuse") else None, m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455 if m3_cfg.get("use_1430_fuse") else None)
-    r_m3_cut = run_stage6_lot_sim(b_cut.store, m3_sc_c, m3_el_c, mb_cut["hold_safe"], pspec_m3, cfg_c_m3, exposure_s=m3_ex_c, etf_target_weights_np=mb_cut["etf_s2"], veto_mask_np=m3_vm_c if m3_cfg["veto_mode"] != "none" else None, circuit_breaker_1430_np=mb_cut["fuse_1430"] if m3_cfg.get("use_1430_fuse") else None, m5_vwap_1430_1455_np=b_cut.m5_vwap_1430_1455 if m3_cfg.get("use_1430_fuse") else None)
+    r_m3_full = run_stage6_lot_sim(store, m3_sc, m3_el, micro_base["hold_safe"], pspec_m3, cfg_f_m3, exposure_s=m3_ex, etf_target_weights_np=micro_base["etf_s2"], veto_mask_np=m3_vm if m3_cfg["veto_mode"] != "none" else None, circuit_breaker_1430_np=micro_base["fuse_1430"] if m3_cfg.get("use_1430_fuse") else None, m5_c_1430_np=bundle.m5_c_1430 if m3_cfg.get("use_1430_fuse") else None, m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455 if m3_cfg.get("use_1430_fuse") else None)
+    r_m3_cut = run_stage6_lot_sim(b_cut.store, m3_sc_c, m3_el_c, mb_cut["hold_safe"], pspec_m3, cfg_c_m3, exposure_s=m3_ex_c, etf_target_weights_np=mb_cut["etf_s2"], veto_mask_np=m3_vm_c if m3_cfg["veto_mode"] != "none" else None, circuit_breaker_1430_np=mb_cut["fuse_1430"] if m3_cfg.get("use_1430_fuse") else None, m5_c_1430_np=b_cut.m5_c_1430 if m3_cfg.get("use_1430_fuse") else None, m5_vwap_1430_1455_np=b_cut.m5_vwap_1430_1455 if m3_cfg.get("use_1430_fuse") else None)
     m3_diff = float((r_m3_full["nav"].reindex(r_m3_cut["nav"].index) - r_m3_cut["nav"]).abs().max())
 
     r_c4_full = run_stage6_lot_sim(store, c4_sc, c4_el, c4_hs, pspec_c4, cfg_f_m3, exposure_s=c4_ex, etf_target_weights_np=cat_base["etf_s2"], veto_mask_np=c4_vm if c4_cfg["veto_mode"] != "none" else None)

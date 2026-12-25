@@ -107,6 +107,58 @@ def _load_live_models(device, infer_date=None, path=None):
     return models, trained_as_of
 
 
+def build_transformer_fold_masks(
+    df: pd.DataFrame,
+    has_seq: np.ndarray,
+    *,
+    train_end: pd.Timestamp,
+    val_start: pd.Timestamp,
+    val_end: pd.Timestamp,
+    test_start: pd.Timestamp,
+    test_end: pd.Timestamp,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Construct walk-forward `(tr_mask, va_mask, te_mask)` purging long-suspended rows whose actual
+    resumption/settlement `exit_date_20d` crosses into `>= val_start` (for train) or `>= test_start` (for val)."""
+    if "exit_date_20d" in df.columns:
+        exit_ts = pd.to_datetime(df["exit_date_20d"].replace("", pd.NA), errors="coerce")
+        tr_no_leak = exit_ts.isna() | (exit_ts < val_start)
+        va_no_leak = exit_ts.isna() | (exit_ts < test_start)
+    else:
+        tr_no_leak = True
+        va_no_leak = True
+
+    base_elig = df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+    tr_mask = ((df["date"] <= train_end) & tr_no_leak & base_elig).to_numpy(dtype=bool)
+    va_mask = ((df["date"] >= val_start) & (df["date"] <= val_end) & va_no_leak & base_elig).to_numpy(dtype=bool)
+    te_mask = ((df["date"] >= test_start) & (df["date"] <= test_end) & df["liquid"] & has_seq).to_numpy(dtype=bool)
+    return tr_mask, va_mask, te_mask
+
+
+def build_transformer_live_masks(
+    df: pd.DataFrame,
+    has_seq: np.ndarray,
+    *,
+    latest_dt: pd.Timestamp,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Construct `--infer-only` live bootstrap `(tr_live_mask, va_live_mask)` purging cross-boundary resumptions."""
+    val_end = latest_dt - pd.Timedelta(days=45)
+    val_start = val_end - pd.Timedelta(days=135)
+    train_end = val_start - pd.Timedelta(days=45)
+
+    if "exit_date_20d" in df.columns:
+        exit_ts = pd.to_datetime(df["exit_date_20d"].replace("", pd.NA), errors="coerce")
+        tr_no_leak = exit_ts.isna() | (exit_ts < val_start)
+        va_no_leak = exit_ts.isna() | (exit_ts <= latest_dt)
+    else:
+        tr_no_leak = True
+        va_no_leak = True
+
+    base_elig = df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+    tr_live_mask = ((df["date"] <= train_end) & tr_no_leak & base_elig).to_numpy(dtype=bool)
+    va_live_mask = ((df["date"] >= val_start) & (df["date"] <= val_end) & va_no_leak & base_elig).to_numpy(dtype=bool)
+    return tr_live_mask, va_live_mask
+
+
 def _prepare_live_columns(df):
     """Ensure causal `liquid` and V1/V2 target columns exist (matching 04_train_and_backtest.py)."""
     return bt04.add_causal_targets(df)
@@ -424,11 +476,7 @@ def main():
                 print("  Existing checkpoint is newer than historical --as-of; bootstrapping temporary live fold without overwriting cache...")
             else:
                 print("  No compatible tf_live_models.pt found; bootstrapping live 2-seed fold only...")
-            val_end = latest_dt - pd.Timedelta(days=45)
-            val_start = val_end - pd.Timedelta(days=135)
-            train_end = val_start - pd.Timedelta(days=45)
-            tr_live_mask = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
-            va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+            tr_live_mask, va_live_mask = build_transformer_live_masks(df, has_seq, latest_dt=latest_dt)
             tr_idx, va_idx = np.where(tr_live_mask)[0], np.where(va_live_mask)[0]
             live_models = []
             live_tf_preds = []
@@ -480,9 +528,15 @@ def main():
         test_start = pd.Timestamp(f"{yr}-01-01")
         test_end = pd.Timestamp(f"{yr}-12-31")
 
-        tr_mask = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
-        va_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
-        te_mask = (df["date"] >= test_start) & (df["date"] <= test_end) & df["liquid"] & has_seq
+        tr_mask, va_mask, te_mask = build_transformer_fold_masks(
+            df,
+            has_seq,
+            train_end=train_end,
+            val_start=val_start,
+            val_end=val_end,
+            test_start=test_start,
+            test_end=test_end,
+        )
 
         tr_idx = np.where(tr_mask)[0]
         va_idx = np.where(va_mask)[0]

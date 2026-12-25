@@ -34,6 +34,7 @@ import pandas as pd
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 HEADERS = {"User-Agent": "Mozilla/5.0"}
+HKEX_DELIST_HALT_DAYS = 378  # HKEX Main Board 18-month continuous suspension delisting rule (~1.5 * 252 trading days)
 
 
 def add_months(dt_str: str, months: int = 6) -> datetime.date:
@@ -299,25 +300,76 @@ def build_stock_panel(
     df["sfc_si_to_turn20"] = df["sfc_short_hkd"] / (df["turnover_20d_hkd"] + 1e5)
     df["rel_ret_20d_hsi"] = df["ret_20d"] - df["bench_ret_20d"]
 
-    # Survivorship-safe 20-day forward return on HKEX trading calendar:
-    # - Entry requires stock to actually trade on t+1 (is_traded[t+1] == 1)
-    # - Exit at t+21 calendar date uses ffill_close[t+21] (i.e. actual close[t+21] if traded,
-    #   or last observable traded close in [t+1..t+21] if suspended/delisted before t+21!)
-    # - Strictly NaN if t+21 is beyond benchmark calendar (bench_fwd_20d is NaN).
-    entry_close = df["close"].shift(-1)       # NaN if suspended on t+1
-    exit_close = df["ffill_close"].shift(-21) # Last observable close up to t+21
-    has_full_horizon = df["bench_fwd_20d"].notna()
-    df["fwd_ret_20d"] = np.where(has_full_horizon & entry_close.notna(), exit_close / entry_close - 1.0, np.nan)
-    df["early_exit_20d"] = np.where(has_full_horizon & entry_close.notna() & df["close"].shift(-21).isna(), 1.0, 0.0)
-    df["fwd_excess_20d"] = df["fwd_ret_20d"] - df["bench_fwd_20d"]
+    # Survivorship-safe & suspension-realistic 20-day forward return on HKEX trading calendar:
+    # - Entry requires stock to actually trade on t+1 (`is_traded[t+1] == 1`).
+    # - Scheduled exit is `t_sched = t + 21` (`HOLDING_DAYS = 20` trading days after `t + 1`).
+    # - If `t + 21` is suspended (`close[t+21]` is NaN / `is_traded[t+21] == 0`), exit CANNOT cover free-of-interest
+    #   at pre-halt `ffill_close[t+21]`: it MUST defer to the first real traded resumption session `t_exit >= t + 21`
+    #   at its real `close[t_exit]`, recording `actual_hold_days = t_exit - (t + 1)` so backtest charges full borrow
+    #   interest across the entire halt!
+    # - If still unresumed through dataset end (`N - 1`), settles at last traded close before suspension and accrues
+    #   full borrow interest up to `min(N - 1, t_last_trade + HKEX_DELIST_HALT_DAYS)` (sample end or 18-month HKEX delisting cap).
+    n_rows = len(df)
+    real_close_np = df["close"].to_numpy(dtype=np.float64, copy=False)
+    ffill_high_np = df["ffill_high"].to_numpy(dtype=np.float64, copy=False)
+    traded_np = (df["is_traded"].to_numpy(dtype=np.float64, copy=False) >= 0.5) & np.isfinite(real_close_np) & (real_close_np > 0.0)
+    has_full_h_np = df["bench_fwd_20d"].notna().to_numpy(dtype=bool, copy=False)
+    dates_str_np = df["date"].astype(str).to_numpy()
 
-    # Forward 20-day max upward squeeze: strictly require full 20-day calendar window (min_periods=20)
-    fwd_high_20 = df["ffill_high"].iloc[::-1].rolling(20, min_periods=20).max().iloc[::-1].shift(-2)
-    df["fwd_max_squeeze_20d"] = np.where(
-        has_full_horizon & entry_close.notna() & fwd_high_20.notna(),
-        fwd_high_20 / entry_close - 1.0,
-        np.nan,
-    )
+    next_traded_idx = np.full(n_rows, -1, dtype=np.int32)
+    nxt_i = -1
+    for i_rev in range(n_rows - 1, -1, -1):
+        if traded_np[i_rev]:
+            nxt_i = i_rev
+        next_traded_idx[i_rev] = nxt_i
+
+    last_traded_up_to = np.full(n_rows, -1, dtype=np.int32)
+    lst_i = -1
+    for i_fwd in range(n_rows):
+        if traded_np[i_fwd]:
+            lst_i = i_fwd
+        last_traded_up_to[i_fwd] = lst_i
+
+    fwd_ret_arr = np.full(n_rows, np.nan, dtype=np.float64)
+    early_exit_arr = np.zeros(n_rows, dtype=np.float64)
+    actual_hold_arr = np.full(n_rows, np.nan, dtype=np.float64)
+    exit_dt_list = [""] * n_rows
+    fwd_max_sq_arr = np.full(n_rows, np.nan, dtype=np.float64)
+
+    for i_t in range(n_rows):
+        if not has_full_h_np[i_t]:
+            continue
+        t_entry = i_t + 1
+        t_sched = i_t + 21
+        if t_sched >= n_rows or not traded_np[t_entry]:
+            continue
+        entry_px = float(real_close_np[t_entry])
+        t_res = int(next_traded_idx[t_sched])
+        if t_res >= t_sched:
+            exit_px = float(real_close_np[t_res])
+            t_end_eff = t_res
+            if t_res > t_sched:
+                early_exit_arr[i_t] = 1.0
+        else:
+            # Unresumed through dataset end: settle at last traded close with full borrow fee up to sample end or 18m delisting cap
+            t_last_tr = int(last_traded_up_to[n_rows - 1])
+            exit_px = float(real_close_np[t_last_tr])
+            t_end_eff = min(n_rows - 1, t_last_tr + HKEX_DELIST_HALT_DAYS)
+            early_exit_arr[i_t] = 1.0
+
+        fwd_ret_arr[i_t] = exit_px / entry_px - 1.0
+        actual_hold_arr[i_t] = float(max(20, t_end_eff - t_entry))
+        exit_dt_list[i_t] = str(dates_str_np[t_end_eff])
+        win_hi = ffill_high_np[t_entry + 1 : t_end_eff + 1]
+        if len(win_hi) >= 20 and np.isfinite(win_hi).any():
+            fwd_max_sq_arr[i_t] = float(np.nanmax(win_hi)) / entry_px - 1.0
+
+    df["fwd_ret_20d"] = fwd_ret_arr
+    df["early_exit_20d"] = early_exit_arr
+    df["actual_hold_days"] = actual_hold_arr
+    df["exit_date_20d"] = exit_dt_list
+    df["fwd_excess_20d"] = df["fwd_ret_20d"] - df["bench_fwd_20d"]
+    df["fwd_max_squeeze_20d"] = fwd_max_sq_arr
     df["squeeze_label_15pct"] = np.where(
         df["fwd_max_squeeze_20d"].notna(),
         (df["fwd_max_squeeze_20d"] > 0.15).astype(float),
@@ -382,6 +434,13 @@ def main():
         code5 = row["code"]
         ticker = f"{int(code5):04d}.HK"
         px = fetch_yahoo_daily(ticker)
+        if px is None or len(px) < 5:
+            # Fallback to local cached delisted OHLCV if present (for privatized/delisted HK stocks dropped by Yahoo)
+            for ext in ("parquet", "csv"):
+                local_fp = os.path.join(DATA_DIR, "delisted_ohlcv", f"{code5}.{ext}")
+                if os.path.isfile(local_fp):
+                    px = pd.read_parquet(local_fp) if ext == "parquet" else pd.read_csv(local_fp)
+                    break
         if px is None or len(px) < 5:
             return code5, None, None
         px = px[px["date"] <= as_of].copy()

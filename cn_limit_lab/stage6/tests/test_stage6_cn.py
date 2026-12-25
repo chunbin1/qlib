@@ -15,9 +15,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+try:
+    import qlib as _compiled_qlib  # noqa: F401 — resolve compiled editable qlib before appending worktree root
+except Exception:
+    pass
+
 _QLIB_ROOT = Path(__file__).resolve().parents[3]
 if str(_QLIB_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_ROOT))
+    sys.path.append(str(_QLIB_ROOT))
 
 from cn_limit_lab.micro_limit.micro_limit_engine import FastMarketStore, calc_buy_lot_qty, calc_sell_lot_qty
 from cn_limit_lab.stage6.engine import (
@@ -265,13 +270,14 @@ def test_multi_pillar_delist_with_nan_open_keeps_nav_finite() -> None:
         run_supercore_multi_pillar_lot_sim,
     )
 
-    store = _make_synthetic_store(n_days=20, n_stocks=4)
-    # Mark stock 0 as delisted on day 6 with NaN open price on its delist day
-    store.last_valid_idx[0] = 6
+    store = _make_synthetic_store(n_days=25, n_stocks=4)
+    # Stock 0 halts permanently from day 6 onward with NaN OHLC and 0 turnover;
+    # settles causally after max_consec_halted_days=5 consecutive halted trading sessions
     store.adj_open[6:, 0] = np.nan
     store.raw_open[6:, 0] = np.nan
     store.adj_close[6:, 0] = np.nan
     store.raw_close[6:, 0] = np.nan
+    store.amount_yuan[6:, 0] = 0.0
 
     n_days, n_st = store.raw_close.shape
     etf_px = np.full((n_days, 1), 100.0, dtype=np.float64)
@@ -300,6 +306,8 @@ def test_multi_pillar_delist_with_nan_open_keeps_nav_finite() -> None:
         capital=500_000.0,
         start_date=str(store.cal[1].date()),
         end_date=str(store.cal[-1].date()),
+        delist_haircut=0.20,
+        max_consec_halted_days=5,
     )
     res = run_supercore_multi_pillar_lot_sim(
         store,
@@ -309,6 +317,7 @@ def test_multi_pillar_delist_with_nan_open_keeps_nav_finite() -> None:
         cfg,
     )
     assert np.isfinite(res["nav"]).all()
+    assert res["stats"]["delist_closes"] == 1
     assert float(res["nav"].iloc[-1]) > 400_000.0
 
 

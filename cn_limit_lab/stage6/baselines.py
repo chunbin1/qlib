@@ -34,7 +34,7 @@ for _p in (
     _QLIB_ROOT / "cn_limit_lab" / "t0_multi",
 ):
     if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+        sys.path.append(str(_p))
 
 from cn_data_hub.v2.micro_5m import MICRO_5M_CORE8_COLS
 from cn_data_hub.v2.query import HubStore
@@ -410,7 +410,9 @@ def run_phase1_is_baseline_audit() -> dict[str, Any]:
         run_5phase_eval(
             store, micro["m2_score"], micro["m2_elig"], micro["hold_safe"], pspec_m_ind1, cfg_25_1x,
             exposure_s=micro["exp_c4"], etf_target_weights_np=micro["etf_s2"],
-            circuit_breaker_1430_np=micro["fuse_1430"], m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455,
+            circuit_breaker_1430_np=micro["fuse_1430"],
+            m5_c_1430_np=bundle.m5_c_1430,
+            m5_vwap_1430_1455_np=bundle.m5_vwap_1430_1455,
         )
     )
 
