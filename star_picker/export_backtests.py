@@ -36,6 +36,9 @@ from qlib.contrib.evaluate import risk_analysis
 from qlib.data import D
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges  # noqa: E402
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_full").expanduser()
 V2_DIR = Path("~/.qlib/models/rolling_star_v2").expanduser()
 BASE_DIR = Path("~/.qlib/models/rolling_star_2023_2026").expanduser()
@@ -204,12 +207,32 @@ def load_market_data() -> dict[str, Any]:
     s50_df = s50_df.sort_values("date").set_index("date")
     s50_ret = s50_df["close"].pct_change().fillna(0.0)
 
+    # Load PIT is_st panel for STAR Market (SH68* *ST & delisting consolidation)
+    st_dir = QLIB_DATA_DIR / "small_cap_cache" / "st_snapshots"
+    st_sources = [p for p in (st_dir / "namechange.parquet", st_dir / "sh_change_name.parquet") if p.is_file()]
+    if st_sources:
+        is_st_mat = build_pit_st_panel_from_namechanges(
+            close_mat.index,
+            list(close_mat.columns),
+            st_sources,
+            enable_price_fallback=False,
+        )
+    else:
+        st_panel_path = QLIB_DATA_DIR / "small_cap_cache" / "panels" / "is_st.parquet"
+        if st_panel_path.is_file():
+            raw_st = pd.read_parquet(st_panel_path)
+            raw_st.index = pd.to_datetime(raw_st.index).tz_localize(None)
+            is_st_mat = raw_st.reindex(index=close_mat.index, columns=close_mat.columns).fillna(False).astype(bool)
+        else:
+            is_st_mat = pd.DataFrame(False, index=close_mat.index, columns=close_mat.columns, dtype=bool)
+
     return {
         "close": close_mat,
         "raw_price": raw_price_mat,
         "ret": daily_ret,
         "amt": amt_mat,
         "volume": vol_mat,
+        "is_st": is_st_mat,
         "ew_ret": ew_ret,
         "ew_nav": ew_nav,
         "ew_ma20": ew_ma20,
@@ -244,6 +267,12 @@ def simulate_with_trades(
         mine_signal.unstack("instrument").sort_index().shift(1).reindex(dates)
         if mine_signal is not None
         else None
+    )
+    is_st_mat = mkt.get("is_st")
+    is_st_prev = (
+        is_st_mat.shift(1).reindex(index=dates, columns=ret_mat.columns).fillna(False).astype(bool)
+        if is_st_mat is not None
+        else pd.DataFrame(False, index=dates, columns=ret_mat.columns, dtype=bool)
     )
 
     # Strictly causal T-1 MA20/MA60 exposure state machine
@@ -301,14 +330,15 @@ def simulate_with_trades(
         else:
             regime, target_exp = "bull", 0.95
 
-        # Tradability
+        # Tradability & hard ~is_st buy prohibition (strictly causal T-1 ST status)
         v_row = vol_mat.loc[dt]
+        st_prev_row = is_st_prev.loc[dt]
         can_buy, can_sell = set(), set()
         for sym in r_row.index:
             sr, vv = r_row.get(sym, np.nan), v_row.get(sym, np.nan)
             if pd.isna(sr) or pd.isna(vv) or vv <= 0:
                 continue
-            if sr < LIMIT_THRESHOLD:
+            if sr < LIMIT_THRESHOLD and not bool(st_prev_row.get(sym, False)):
                 can_buy.add(sym)
             if sr > -LIMIT_THRESHOLD:
                 can_sell.add(sym)
@@ -337,7 +367,9 @@ def simulate_with_trades(
 
         if not sig_row.empty and is_rebal:
             first_valid = False
-            cand = sig_row.copy()
+            # Hard ~is_st filter on candidate universe
+            non_st_idx = st_prev_row.index[~st_prev_row.astype(bool)]
+            cand = sig_row.loc[sig_row.index.intersection(non_st_idx)].copy()
             if liq_q > 0.0:
                 a_row = amt20_prev.loc[dt].reindex(cand.index).dropna()
                 if len(a_row) > max(topk, 20):
@@ -369,12 +401,17 @@ def simulate_with_trades(
                     to_sell = []
                     sell_reasons: dict[str, str] = {}
                     for s in cur_held:
-                        if hold_days.get(s, 0) < hold_thresh or s not in can_sell:
+                        if s not in can_sell:
+                            continue
+                        is_st_held = bool(st_prev_row.get(s, False))
+                        if not is_st_held and hold_days.get(s, 0) < hold_thresh:
                             continue
                         pos = rank_map.get(s, 999999)
-                        if pos > buffer_rank:
+                        if is_st_held or pos > buffer_rank:
                             to_sell.append(s)
-                            if safe_set is not None and s not in safe_set:
+                            if is_st_held:
+                                sell_reasons[s] = "触发ST/*ST硬过滤强制调出"
+                            elif safe_set is not None and s not in safe_set:
                                 sell_reasons[s] = "触发排雷/流动性过滤调出"
                             else:
                                 sell_reasons[s] = f"动量跌出前{buffer_rank}缓冲带"
@@ -387,8 +424,15 @@ def simulate_with_trades(
                     comb_sorted = sig_row.reindex(list(dict.fromkeys(last_sorted + today_cands))).sort_values(ascending=False).index.tolist()
                     bottom_set = set(comb_sorted[-n_drop:]) if n_drop > 0 else set()
                     sell_cands = [s for s in last_sorted if (s in bottom_set) or (s not in cand.index)]
-                    to_sell = [s for s in sell_cands if hold_days.get(s, 0) >= hold_thresh and s in can_sell]
-                    sell_reasons = {s: f"Top{topk}/Drop{n_drop}调出" for s in to_sell}
+                    to_sell = [
+                        s
+                        for s in sell_cands
+                        if s in can_sell and (bool(st_prev_row.get(s, False)) or hold_days.get(s, 0) >= hold_thresh)
+                    ]
+                    sell_reasons = {
+                        s: ("触发ST/*ST硬过滤强制调出" if bool(st_prev_row.get(s, False)) else f"Top{topk}/Drop{n_drop}调出")
+                        for s in to_sell
+                    }
                     to_buy = [s for s in today_cands[: max(0, len(to_sell) + topk - len(last_sorted))] if s in can_buy]
 
                 freed_cash = cur_cash

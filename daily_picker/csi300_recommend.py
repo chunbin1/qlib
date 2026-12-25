@@ -159,6 +159,157 @@ def load_lightgbm_model(path: Path):
         return pickle.load(f)
 
 
+def align_csv_raw_price_and_vwap(df: pd.DataFrame, *, is_index: bool = False) -> tuple[float, float, float]:
+    """Detect whether CSV ``vwap`` flipped from raw to post-adjusted scale and return ``(raw_close, raw_vwap, implied_factor)``.
+
+    In ``cn_data_csi300``, OHLC are backward/post-adjusted while ``vwap`` was historically raw
+    unadjusted (and ``factor`` may be ``1.0`` or the true adjustment factor). On/after
+    ``2026-12-08``, some rows had ``vwap`` written on the post-adjusted scale (inside
+    ``[low * 0.90, high * 1.10]``). This helper inspects ``$vwap / $close`` vs ``$factor`` and
+    strictly causal prior rows to recover real unadjusted ``(raw_close, raw_vwap)``.
+    """
+    last = df.iloc[-1]
+    close_hfq = float(last["close"])
+    low_hfq = float(last["low"]) if "low" in df.columns and pd.notna(last["low"]) else close_hfq
+    high_hfq = float(last["high"]) if "high" in df.columns and pd.notna(last["high"]) else close_hfq
+    vwap = float(last["vwap"]) if "vwap" in df.columns and pd.notna(last["vwap"]) else float("nan")
+    factor = float(last["factor"]) if "factor" in df.columns and pd.notna(last["factor"]) else 1.0
+
+    if is_index or not (np.isfinite(close_hfq) and close_hfq > 0):
+        return close_hfq, (vwap if np.isfinite(vwap) and vwap > 0 else close_hfq), 1.0
+
+    has_vwap = np.isfinite(vwap) and vwap > 0
+    in_hfq_band = bool(
+        has_vwap
+        and np.isfinite(low_hfq)
+        and np.isfinite(high_hfq)
+        and (low_hfq * 0.90 <= vwap <= high_hfq * 1.10)
+    )
+
+    # Case 1: Explicit non-unit factor column available (adj_close / raw_close)
+    if np.isfinite(factor) and factor > 0 and abs(factor - 1.0) > 1e-4:
+        raw_close = close_hfq / factor
+        if has_vwap:
+            if in_hfq_band and abs(vwap / close_hfq - 1.0) <= 0.15:
+                raw_vwap = vwap / factor
+            else:
+                raw_vwap = vwap
+        else:
+            raw_vwap = raw_close
+        return raw_close, raw_vwap, factor
+
+    # Case 2: factor == 1.0 (cn_data_csi300 convention) -> infer causal scale from prior rows
+    if not has_vwap:
+        return close_hfq, close_hfq, 1.0
+
+    if not in_hfq_band:
+        # vwap is clearly unadjusted raw price while close is hfq
+        implied_factor = close_hfq / vwap
+        return vwap, vwap, implied_factor
+
+    # vwap lies inside [0.90*low_hfq, 1.10*high_hfq]: check if prior rows were raw unadjusted
+    if len(df) >= 2 and {"low", "high", "close", "vwap"}.issubset(df.columns):
+        hist = df.iloc[:-1]
+        h_c = pd.to_numeric(hist["close"], errors="coerce")
+        h_l = pd.to_numeric(hist["low"], errors="coerce")
+        h_h = pd.to_numeric(hist["high"], errors="coerce")
+        h_v = pd.to_numeric(hist["vwap"], errors="coerce")
+        valid_h = (h_c > 0) & (h_l > 0) & (h_h > 0) & (h_v > 0)
+        raw_hist_mask = valid_h & ((h_v < h_l * 0.90) | (h_v > h_h * 1.10))
+        if bool(raw_hist_mask.any()):
+            ratios = (h_c[raw_hist_mask] / h_v[raw_hist_mask]).tail(20)
+            implied_factor = float(ratios.median())
+            if np.isfinite(implied_factor) and (implied_factor > 1.15 or implied_factor < 0.85):
+                return close_hfq / implied_factor, vwap / implied_factor, implied_factor
+
+    return vwap, vwap, 1.0
+
+
+def align_vwap0_dataframe(
+    df: pd.DataFrame,
+    *,
+    factor_series: pd.Series | None = None,
+    window: int = 20,
+) -> pd.DataFrame:
+    """Strictly causal per-instrument alignment of Alpha158 ``VWAP0`` (``$vwap / $close``).
+
+    Eliminates single-day or multi-day scale jumps caused when ``$vwap`` switches between raw
+    and post-adjusted scales (e.g. ``2026-12-08``) while preserving intraday ``vwap / close``
+    variation and zero future look-ahead.
+    """
+    if df is None or df.empty:
+        return df
+
+    target_col: Any = None
+    if isinstance(df.columns, pd.MultiIndex):
+        for col in df.columns:
+            if col[-1] == "VWAP0":
+                target_col = col
+                break
+    elif "VWAP0" in df.columns:
+        target_col = "VWAP0"
+
+    if target_col is None:
+        return df
+
+    out = df.copy()
+    vwap0 = pd.to_numeric(out[target_col], errors="coerce").astype(np.float64)
+    fac_aligned: pd.Series | None = None
+    if factor_series is not None and not factor_series.empty:
+        fac_aligned = pd.to_numeric(factor_series.reindex(out.index), errors="coerce").astype(np.float64)
+
+    if isinstance(out.index, pd.MultiIndex) and out.index.nlevels >= 2:
+        inst_level = "instrument" if "instrument" in out.index.names else 1
+        groups = vwap0.groupby(level=inst_level, sort=False).indices
+    else:
+        groups = {"__single__": np.arange(len(out), dtype=np.int64)}
+
+    vals = vwap0.to_numpy(copy=True)
+    fac_vals = fac_aligned.to_numpy(copy=False) if fac_aligned is not None else None
+
+    for _inst, pos_idx in groups.items():
+        pos_arr = np.asarray(pos_idx, dtype=np.int64)
+        hist_buf: list[float] = []
+        for p in pos_arr:
+            v = float(vals[p])
+            if not (np.isfinite(v) and v > 0.0):
+                continue
+            f_val = float(fac_vals[p]) if (fac_vals is not None and np.isfinite(fac_vals[p]) and fac_vals[p] > 0.0) else 1.0
+            if len(hist_buf) >= 3:
+                prev_med = float(np.median(hist_buf[-window:]))
+                rel_diff = abs(v / prev_med - 1.0) if prev_med > 0 else 0.0
+                # Case A: Historical VWAP0 was raw/hfq (far from 1.0), today flipped to hfq/hfq (~1.0)
+                if (prev_med < 0.80 or prev_med > 1.25) and (0.85 <= v <= 1.15) and rel_diff > 0.25:
+                    if abs(f_val - 1.0) > 1e-4 and abs((v / f_val) / prev_med - 1.0) <= 0.25:
+                        v = v / f_val
+                    else:
+                        v = v * prev_med
+                    vals[p] = v
+                # Case B: Historical VWAP0 was hfq/hfq (~1.0), today flipped to raw/hfq (far from 1.0)
+                elif (0.85 <= prev_med <= 1.15) and (v < 0.75 or v > 1.30) and rel_diff > 0.25:
+                    if abs(f_val - 1.0) > 1e-4 and (0.85 <= v * f_val <= 1.15):
+                        v = v * f_val
+                        vals[p] = v
+            hist_buf.append(v)
+
+    out[target_col] = vals.astype(out[target_col].dtype if pd.api.types.is_float_dtype(out[target_col].dtype) else np.float32)
+    return out
+
+
+def _make_vwap_scale_align_processor(factor_series: pd.Series | None = None):
+    from qlib.data.dataset.processor import Processor
+
+    class VwapScaleAlignProcessor(Processor):
+        def __init__(self, fac: pd.Series | None = None, window: int = 20):
+            self._factor_series = fac
+            self._window = window
+
+        def __call__(self, df: pd.DataFrame) -> pd.DataFrame:
+            return align_vwap0_dataframe(df, factor_series=self._factor_series, window=self._window)
+
+    return VwapScaleAlignProcessor(fac=factor_series)
+
+
 def run_models_range(
     qlib_dir: Path,
     start_date: str,
@@ -230,9 +381,27 @@ def run_models_range(
         preds["transformer"] = tr_model.predict(tr_ds)
 
     if model_mode in ("both", "lightgbm"):
+        from qlib.data import D
+
         lgb_path = resolve_model_path(models_root, "csi300_lightgbm")
         lgb_model = load_lightgbm_model(lgb_path)
         lookback_start = (dt.date.fromisoformat(start_date) - dt.timedelta(days=180)).isoformat()
+        factor_s: pd.Series | None = None
+        try:
+            fac_df = D.features(
+                D.instruments("csi300"),
+                ["$factor"],
+                start_time=lookback_start,
+                end_time=end_date,
+            )
+            if fac_df is not None and not fac_df.empty and "$factor" in fac_df.columns:
+                fac_ser = fac_df["$factor"]
+                if isinstance(fac_ser.index, pd.MultiIndex) and list(fac_ser.index.names) == ["instrument", "datetime"]:
+                    factor_s = fac_ser.swaplevel().sort_index()
+                else:
+                    factor_s = fac_ser.sort_index()
+        except Exception:
+            factor_s = None
         lgb_ds = init_instance_by_config(
             {
                 "class": "DatasetH",
@@ -247,6 +416,7 @@ def run_models_range(
                             "fit_start_time": lookback_start,
                             "fit_end_time": end_date,
                             "instruments": "csi300",
+                            "infer_processors": [_make_vwap_scale_align_processor(factor_s)],
                         },
                     },
                     "segments": {"test": (start_date, end_date)},
@@ -499,15 +669,18 @@ def compute_market_stats(csv_dir: Path, qcodes: list[str], eval_date: str, lates
         ret_1d = (close_hfq / float(df.iloc[-2]["close"]) - 1.0) * 100.0 if len(df) >= 2 else np.nan
         ret_5d = (close_hfq / float(df.iloc[-6]["close"]) - 1.0) * 100.0 if len(df) >= 6 else np.nan
         vol = float(last["volume"])
-        vwap = float(last["vwap"])
-        amount_yi = (vol * vwap) / 1e8
+        aligned_raw_close, aligned_raw_vwap, _ = align_csv_raw_price_and_vwap(
+            df,
+            is_index=(qcode == "SH000300"),
+        )
+        amount_yi = (vol * aligned_raw_vwap) / 1e8
 
         q = latest_quotes.get(qcode)
         if q and q.get("date") == eval_date and q.get("close", 0) > 0:
             raw_close = q["close"]
             amount_yi = q["amount"] / 1e8
         else:
-            raw_close = close_hfq if qcode == "SH000300" else vwap
+            raw_close = aligned_raw_close
 
         limit_pct = 19.5 if (qcode.startswith("SH688") or qcode.startswith("SZ300") or qcode.startswith("SZ301")) else 9.5
         is_limit_up = bool(pd.notna(ret_1d) and ret_1d >= limit_pct)

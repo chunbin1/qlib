@@ -664,23 +664,19 @@ def build_strict_pit_fundamental_panels(
     report_arr = np.full((n_days, n_codes), np.datetime64("NaT"), dtype="datetime64[ns]")
 
     adj_close_vals = adj_close.values  # [n_days, n_codes]
-    ind_by_code: dict[str, str] = {}
+    ind_arr = np.full((n_days, n_codes), "", dtype=object)
 
     fallback_notice_cnt = 0
     total_filings = 0
+    em_ind_codes: set[str] = set()
+    bs_fallback_cnt = 0
 
     for code, grp in em_df.groupby("code"):
         if code not in code_to_idx:
             continue
         j = code_to_idx[code]
 
-        # Extract static industry label from EastMoney PUBLISHNAME (most recent non-empty)
-        inds = grp["PUBLISHNAME"].dropna().astype(str).str.strip()
-        inds = inds[inds != ""]
-        if not inds.empty:
-            ind_by_code[code] = inds.iloc[-1]
-
-        # Build list of filings with strictly conservative effective_notice_date
+        # Build list of filings with strictly conservative effective_notice_date & PIT industry
         filings: list[dict[str, Any]] = []
         for _, r in grp.iterrows():
             rd = r["report_date"]
@@ -690,9 +686,16 @@ def build_strict_pit_fundamental_panels(
             if pd.isna(nd) or nd < rd:
                 nd = _statutory_pit_date(rd)
                 fallback_notice_cnt += 1
+            raw_ind = r.get("PUBLISHNAME", None)
+            ind_str = ""
+            if pd.notna(raw_ind):
+                s_ind = str(raw_ind).strip()
+                if s_ind and s_ind.lower() not in ("nan", "none"):
+                    ind_str = s_ind
             filings.append({
                 "report_date": rd,
                 "notice_date": nd,
+                "industry": ind_str,
                 "eps": float(r["BASIC_EPS"]) if pd.notna(r["BASIC_EPS"]) else np.nan,
                 "np": float(r["PARENT_NETPROFIT"]) if pd.notna(r["PARENT_NETPROFIT"]) else np.nan,
                 "bps": float(r["BPS"]) if pd.notna(r["BPS"]) else np.nan,
@@ -707,9 +710,22 @@ def build_strict_pit_fundamental_panels(
         # Sort chronologically by (notice_date, report_date) so events unfold strictly causally
         filings.sort(key=lambda x: (x["notice_date"], x["report_date"]))
 
+        # Earliest non-empty industry within/before calendar window ONLY for pre-first-filing gap
+        # (NEVER broadcast latest 2026 inds.iloc[-1] backward!)
+        earliest_ind = ""
+        for f in filings:
+            if f["industry"]:
+                f_sp = int(np.searchsorted(cal_ns, f["notice_date"].to_datetime64(), side="right"))
+                if f_sp < n_days:
+                    earliest_ind = f["industry"]
+                    break
+        if earliest_ind:
+            em_ind_codes.add(code)
+
         # Track available filings by report_date strictly as they are announced
         avail_by_rd: dict[pd.Timestamp, dict[str, Any]] = {}
         active_rd: pd.Timestamp | None = None
+        cur_ind = earliest_ind
 
         # Group filings by notice_date (multiple reports like Q4 + Q1 often release same day)
         notice_events: list[tuple[pd.Timestamp, list[dict[str, Any]]]] = []
@@ -724,10 +740,14 @@ def build_strict_pit_fundamental_panels(
         for nd, ev_filings in notice_events:
             # First trading day STRICTLY AFTER notice_date (guarantees notice_date < trade_date!)
             start_pos = int(np.searchsorted(cal_ns, nd.to_datetime64(), side="right"))
+            ev_ind = cur_ind
             for f in ev_filings:
                 avail_by_rd[f["report_date"]] = f
                 if active_rd is None or f["report_date"] >= active_rd:
                     active_rd = f["report_date"]
+                if f["industry"]:
+                    ev_ind = f["industry"]
+            cur_ind = ev_ind
             if active_rd is None or start_pos >= n_days:
                 continue
 
@@ -798,6 +818,7 @@ def build_strict_pit_fundamental_panels(
             state = {
                 "report_date": active_rd,
                 "notice_date": cur["notice_date"],
+                "industry": cur_ind,
                 "eps_ttm_adj": eps_ttm_adj,
                 "bps": cur["bps"],
                 "roe": roe_ttm,
@@ -816,6 +837,11 @@ def build_strict_pit_fundamental_panels(
             else:
                 event_states.append((start_pos, nd, state))
 
+        # Fill early pre-first-filing gap ONLY with earliest disclosure (or BaoStock fallback later),
+        # then advance strictly causally across [start_pos, next_start_pos)
+        if event_states and event_states[0][0] > 0 and earliest_ind:
+            ind_arr[: event_states[0][0], j] = earliest_ind
+
         # Write intervals [start_pos, next_start_pos)
         for idx_ev, (s_pos, _nd, st) in enumerate(event_states):
             e_pos = event_states[idx_ev + 1][0] if idx_ev + 1 < len(event_states) else n_days
@@ -831,6 +857,8 @@ def build_strict_pit_fundamental_panels(
             arrs["np_yoy"][s_pos:e_pos, j] = st["np_yoy"]
             arrs["np_qoq"][s_pos:e_pos, j] = st["np_qoq"]
             arrs["earnings_accel"][s_pos:e_pos, j] = st["earnings_accel"]
+            if st["industry"]:
+                ind_arr[s_pos:e_pos, j] = st["industry"]
 
             nd64 = st["notice_date"].to_datetime64()
             rd64 = st["report_date"].to_datetime64()
@@ -870,33 +898,33 @@ def build_strict_pit_fundamental_panels(
         "post_ann_drift_5d": pd.DataFrame(arrs["post_ann_drift_5d"], index=cal_full, columns=codes, dtype="float32"),
     }
 
-    # Build industry mapping (EastMoney PUBLISHNAME primary, BaoStock CSRC fallback)
-    em_ind_cnt = len(ind_by_code)
-    bs_fallback_cnt = 0
-    final_ind_map: dict[str, str] = {}
-    for c in codes:
-        if c in ind_by_code:
-            final_ind_map[c] = ind_by_code[c]
-        elif c in bs_ind_map:
-            final_ind_map[c] = f"CSRC_{bs_ind_map[c]}"
-            bs_fallback_cnt += 1
-        else:
-            final_ind_map[c] = "UNKNOWN"
+    # Fill remaining empty industry cells with BaoStock CSRC fallback or UNKNOWN (never overwriting PIT values!)
+    unknown_ind_codes = 0
+    for j, c in enumerate(codes):
+        col = ind_arr[:, j]
+        empty_mask = col == ""
+        if np.any(empty_mask):
+            if c in bs_ind_map:
+                col[empty_mask] = f"CSRC_{bs_ind_map[c]}"
+                if c not in em_ind_codes:
+                    bs_fallback_cnt += 1
+            else:
+                col[empty_mask] = "UNKNOWN"
+                if c not in em_ind_codes:
+                    unknown_ind_codes += 1
 
-    ind_df = pd.DataFrame(
-        {c: final_ind_map[c] for c in codes},
-        index=cal_full,
-    )
+    ind_df = pd.DataFrame(ind_arr, index=cal_full, columns=codes)
     notice_df = pd.DataFrame(notice_arr, index=cal_full, columns=codes)
     report_df = pd.DataFrame(report_arr, index=cal_full, columns=codes)
 
+    unique_inds = set(pd.unique(ind_arr.ravel()).tolist())
     pit_stats = {
         "total_em_filings": int(total_filings),
         "fallback_to_statutory_notice_count": int(fallback_notice_cnt),
-        "codes_with_em_industry": int(em_ind_cnt),
+        "codes_with_em_industry": int(len(em_ind_codes)),
         "codes_with_baostock_industry_fallback": int(bs_fallback_cnt),
-        "codes_unknown_industry": int(sum(1 for v in final_ind_map.values() if v == "UNKNOWN")),
-        "unique_industries": int(len(set(final_ind_map.values()))),
+        "codes_unknown_industry": int(unknown_ind_codes),
+        "unique_industries": int(len(unique_inds)),
     }
     return pit_panels, ind_df, notice_df, report_df, pit_stats
 

@@ -106,7 +106,8 @@ class WeightSimConfig:
     delist_haircut: float = 0.0
     defensive_cost: float = 0.0005
     cash_yield_annual: float = 0.0
-    delist_tail_guard: int = 5
+    delist_tail_guard: int = 5  # Deprecated/unused: retained only for backward-compatible signature
+    max_consec_halted_days: int = 45
 
 
 @dataclass(frozen=True)
@@ -125,7 +126,8 @@ class CashLotSimConfig:
     cash_yield_annual: float = 0.0
     risk_degree: float = 1.0
     exposure_deadband: float = 0.05
-    delist_tail_guard: int = 5
+    delist_tail_guard: int = 5  # Deprecated/unused: retained only for backward-compatible signature
+    max_consec_halted_days: int = 45
 
 
 @dataclass(frozen=True)
@@ -1354,14 +1356,25 @@ def run_weight_backtest(
         else np.zeros(n_cal, dtype=np.float64)
     )
 
-    last_valid_idx = panels.get_last_valid_idx()
-    tail_guard = min(cfg.delist_tail_guard, max(1, n_cal - 1))
-    is_delisted_stock = (last_valid_idx >= 0) & (last_valid_idx < n_cal - tail_guard)
+    halted_thresh = max(1, int(cfg.max_consec_halted_days))
 
     slip_oneway = (cfg.slip_rt_bps / 10_000.0) * 0.5
     buy_fee = cfg.buy_comm_rate + slip_oneway
     sell_fee = cfg.sell_comm_rate + cfg.stamp_duty + slip_oneway
     daily_cash_rate = (1.0 + cfg.cash_yield_annual) ** (1.0 / 252.0) - 1.0 if cfg.cash_yield_annual > 0.0 else 0.0
+
+    # Strictly causal consecutive-halted counter (warmed up strictly before start_i; zero future scan!)
+    has_seen_valid = np.zeros(n_stocks, dtype=bool)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
+    for t_pre in range(start_i):
+        trad_pre = (
+            np.isfinite(amt_np[t_pre])
+            & (amt_np[t_pre] > 0.0)
+            & np.isfinite(adj_close_np[t_pre])
+            & (adj_close_np[t_pre] > 0.0)
+        )
+        has_seen_valid |= trad_pre
+        consec_halted = np.where(trad_pre, 0, np.where(has_seen_valid, consec_halted + 1, 0))
 
     nav_arr = np.ones(n_sim, dtype=np.float64)
     turn_arr = np.zeros(n_sim, dtype=np.float64)
@@ -1396,19 +1409,21 @@ def run_weight_backtest(
                     w_hold = w_hold * (1.0 + r_stock) / gross
                     w_def = w_def * (1.0 + float(def_ret_np[t])) / gross
 
-            # Delisting force-close at final valid bar
+            tradable = np.isfinite(amt_np[t]) & (amt_np[t] > 0.0) & np.isfinite(adj_close_np[t]) & (adj_close_np[t] > 0.0)
+            has_seen_valid |= tradable
+            consec_halted = np.where(tradable, 0, np.where(has_seen_valid, consec_halted + 1, 0))
+
+            # Strictly causal delisting settlement after >= max_consec_halted_days consecutive halted days
             delist_cost = 0.0
             held_idx = np.where(w_hold > 1e-8)[0]
             for j in held_idx:
-                if is_delisted_stock[j] and t >= last_valid_idx[j]:
+                if consec_halted[j] >= halted_thresh:
                     delist_cost += w_hold[j] * (sell_fee + cfg.delist_haircut)
                     w_hold[j] = 0.0
                     delist_closes += 1
 
             w_tgt = tgt_np[t]
-            tradable = np.isfinite(amt_np[t]) & (amt_np[t] > 0.0) & np.isfinite(adj_close_np[t]) & (adj_close_np[t] > 0.0)
-            not_delist_last = (~is_delisted_stock) | (t < last_valid_idx)
-            can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+            can_buy = tradable & (~lim_up_np[t])
             can_sell = tradable & (~lim_dn_np[t])
 
             want_sell = (w_hold > 1e-8) & (w_tgt < w_hold - 1e-8)
@@ -1480,18 +1495,22 @@ def run_weight_backtest(
                     upd_ov = held_mask & valid_ao & np.isfinite(last_close) & (last_close > 0.0)
                     v_hold[upd_ov] *= ao_t[upd_ov] / last_close[upd_ov]
 
-            # 2) Delisting force-close at open of final valid bar
+            tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_ao
+            has_seen_valid |= tradable
+            consec_halted = np.where(tradable, 0, np.where(has_seen_valid, consec_halted + 1, 0))
+
+            # 2) Strictly causal delisting settlement after >= max_consec_halted_days consecutive halted days
             held_idx = np.where(v_hold > 1e-12)[0]
             delist_sell_val = 0.0
             for j in held_idx:
-                if is_delisted_stock[j] and t >= last_valid_idx[j]:
+                if consec_halted[j] >= halted_thresh:
                     amt_d = v_hold[j]
                     v_cash += amt_d * max(0.0, 1.0 - sell_fee - cfg.delist_haircut)
                     delist_sell_val += amt_d
                     v_hold[j] = 0.0
                     delist_closes += 1
 
-            # 3) Execute rebalance at day t open using strictly T-1 signal
+            # 3) Execute rebalance at day t open using strictly T-1 signal (no future last_valid_idx peek!)
             pre_nav = float(np.sum(v_hold)) + v_def + v_cash
             buy_val = 0.0
             sell_val = delist_sell_val
@@ -1500,9 +1519,7 @@ def run_weight_backtest(
             if pre_nav > 1e-12:
                 w_tgt = tgt_np[t]
                 w_hold_open = v_hold / pre_nav
-                tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_ao
-                not_delist_last = (~is_delisted_stock) | (t < last_valid_idx)
-                can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+                can_buy = tradable & (~lim_up_np[t])
                 can_sell = tradable & (~lim_dn_np[t])
 
                 want_sell = (v_hold > 1e-12) & (w_tgt < w_hold_open - 1e-8)
@@ -1781,9 +1798,7 @@ def run_cash_lot_backtest(
         lim_up_np = panels.limit_up_close.to_numpy(dtype=bool, copy=False)
         lim_dn_np = panels.limit_down_close.to_numpy(dtype=bool, copy=False)
 
-    last_valid_idx = panels.get_last_valid_idx()
-    tail_guard = min(cfg.delist_tail_guard, max(1, n_cal - 1))
-    is_delisted_stock = (last_valid_idx >= 0) & (last_valid_idx < n_cal - tail_guard)
+    halted_thresh = max(1, int(cfg.max_consec_halted_days))
 
     slip_oneway = (cfg.slip_rt_bps / 10_000.0) * 0.5
     daily_cash_rate = (1.0 + cfg.cash_yield_annual) ** (1.0 / 252.0) - 1.0 if cfg.cash_yield_annual > 0.0 else 0.0
@@ -1796,6 +1811,8 @@ def run_cash_lot_backtest(
 
     last_adj_close = np.full(n_stocks, np.nan, dtype=np.float64)
     last_raw_close = np.full(n_stocks, np.nan, dtype=np.float64)
+    has_seen_valid = np.zeros(n_stocks, dtype=bool)
+    consec_halted = np.zeros(n_stocks, dtype=np.int32)
     for t_pre in range(start_i):
         c_pre = adj_close_np[t_pre]
         ok_pre = np.isfinite(c_pre) & (c_pre > 0.0)
@@ -1803,6 +1820,9 @@ def run_cash_lot_backtest(
         rc_pre = raw_close_np[t_pre]
         ok_rc = np.isfinite(rc_pre) & (rc_pre > 0.0)
         last_raw_close[ok_rc] = rc_pre[ok_rc]
+        trad_pre = np.isfinite(amt_np[t_pre]) & (amt_np[t_pre] > 0.0) & ok_pre
+        has_seen_valid |= trad_pre
+        consec_halted = np.where(trad_pre, 0, np.where(has_seen_valid, consec_halted + 1, 0))
 
     nav_arr = np.ones(n_sim, dtype=np.float64) * float(cfg.capital)
     turn_arr = np.zeros(n_sim, dtype=np.float64)
@@ -1841,15 +1861,16 @@ def run_cash_lot_backtest(
 
         valid_deal = np.isfinite(d_adj) & (d_adj > 0.0) & np.isfinite(d_raw) & (d_raw > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_deal
-        not_delist_last = (~is_delisted_stock) | (t < last_valid_idx)
-        can_buy = tradable & (~lim_up_np[t]) & not_delist_last
+        has_seen_valid |= tradable
+        consec_halted = np.where(tradable, 0, np.where(has_seen_valid, consec_halted + 1, 0))
+        can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
 
         # Mark-to-market at execution time (open for NextOpen, close for NextClose; fallback to last_adj_close if suspended)
         exec_mark_px = np.where(valid_deal, d_adj, last_adj_close)
         exec_mark_px = np.where(np.isfinite(exec_mark_px) & (exec_mark_px > 0.0), exec_mark_px, 0.0)
 
-        # 2) Delisting force-close at final valid trading bar
+        # 2) Strictly causal delisting settlement after >= max_consec_halted_days consecutive halted days
         day_buy_notional = 0.0
         day_sell_notional = 0.0
         day_def_turn = 0.0
@@ -1857,7 +1878,7 @@ def run_cash_lot_backtest(
 
         held_idx_now = np.where(adj_shares > 1e-12)[0]
         for j in held_idx_now:
-            if is_delisted_stock[j] and t >= last_valid_idx[j]:
+            if consec_halted[j] >= halted_thresh:
                 px_j = exec_mark_px[j]
                 gross = adj_shares[j] * px_j
                 fill_gross = gross * (1.0 - slip_oneway) * (1.0 - cfg.delist_haircut)

@@ -29,6 +29,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 import warnings
 from dataclasses import asdict, dataclass, field
@@ -46,6 +47,8 @@ import pandas as pd
 import scipy.sparse as sp
 
 REPO_ROOT = Path(os.environ.get("QLIB_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 QLIB_DATA_DIR = Path(os.environ.get("QLIB_DATA_DIR", str(Path.home() / ".qlib" / "qlib_data" / "cn_data_csi300"))).expanduser()
 V1_ROLLING_DIR = Path(os.environ.get("QLIB_V1_ROLLING_DIR", str(Path.home() / ".qlib" / "models" / "rolling_2020_2026"))).expanduser()
 V2_CACHE_DIR = Path(os.environ.get("QLIB_V2_CACHE_DIR", str(Path.home() / ".qlib" / "csi300_v2_cache"))).expanduser()
@@ -156,6 +159,7 @@ class MarketData:
     bench_regime: pd.DataFrame # indexed by dates, strictly causal per-day features
     labels: dict[str, pd.Series] = field(default_factory=dict)
     raw_open: np.ndarray | None = None  # (T, N) unadjusted real RMB open price (optional)
+    is_st: np.ndarray | None = None     # (T, N) bool PIT ST/*ST status (optional)
 
 
 @dataclass
@@ -231,12 +235,42 @@ def zscore_rows_inplace(mat: np.ndarray, clip: float = 3.0) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def _board_limit_threshold(code: str, dt: pd.Timestamp) -> float:
+MAIN_ST_5PCT_END_DATE = pd.Timestamp("2026-07-06")
+
+
+def _board_limit_threshold(code: str, dt: pd.Timestamp, is_st: bool = False) -> float:
     if code.startswith("SH68"):
         return 0.195
-    if code.startswith("SZ30") and dt >= CHINEXT_20PCT_DATE:
-        return 0.195
+    if code.startswith("SZ30"):
+        return 0.195 if dt >= CHINEXT_20PCT_DATE else 0.095
+    if is_st and dt < MAIN_ST_5PCT_END_DATE:
+        return 0.045
     return 0.095
+
+
+def build_limit_thresh_matrix(
+    cal: pd.DatetimeIndex,
+    instruments: list[str],
+    is_st_mat: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build board- and ST-aware limit threshold matrix ``(T, N)``.
+
+    Main Board (SH60/SZ00) ST stocks use 5% limit threshold (``0.045``) strictly before
+    ``2026-07-06`` and 10% (``0.095``) on/after ``2026-07-06``. STAR (SH68) uses 20%
+    (``0.195``), ChiNext (SZ30) uses 20% on/after ``2020-08-24``.
+    """
+    T, N = len(cal), len(instruments)
+    limit_thresh = np.full((T, N), 0.095, dtype=np.float64)
+    pre_st_reform = np.asarray(cal < MAIN_ST_5PCT_END_DATE, dtype=bool)
+    for j, code in enumerate(instruments):
+        if code.startswith("SH68"):
+            limit_thresh[:, j] = 0.195
+        elif code.startswith("SZ30"):
+            limit_thresh[cal >= CHINEXT_20PCT_DATE, j] = 0.195
+        elif is_st_mat is not None and code.startswith(("SH60", "SZ00")):
+            st_5pct_mask = is_st_mat[:, j].astype(bool) & pre_st_reform
+            limit_thresh[st_5pct_mask, j] = 0.045
+    return limit_thresh
 
 
 def load_market_data(
@@ -244,6 +278,8 @@ def load_market_data(
     end_date: str | None = None,
     v2_dataset_path: Path | None = None,
     bench_regime_path: Path | None = None,
+    namechange_sources: Any = None,
+    is_st_panel_path: Path | None = None,
 ) -> MarketData:
     """Load dynamic CSI 300 prices, membership, benchmark, and optional V2 metadata."""
     import qlib
@@ -315,13 +351,46 @@ def load_market_data(
         valid_c = np.isfinite(close_px[t]) & (close_px[t] > 0)
         last_c[valid_c] = close_px[t, valid_c]
 
-    # Board-aware limit threshold matrix
-    limit_thresh = np.full((T, N), 0.095, dtype=np.float64)
-    for j, code in enumerate(instruments):
-        if code.startswith("SH68"):
-            limit_thresh[:, j] = 0.195
-        elif code.startswith("SZ30"):
-            limit_thresh[cal >= CHINEXT_20PCT_DATE, j] = 0.195
+    # Load PIT is_st matrix for Main Board 5% limit threshold (before 2026-07-06)
+    is_st_mat = np.zeros((T, N), dtype=bool)
+    st_loaded = False
+    if namechange_sources is not None:
+        from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
+        st_df = build_pit_st_panel_from_namechanges(cal, instruments, namechange_sources, enable_price_fallback=False)
+        is_st_mat = st_df.to_numpy(dtype=bool)
+        st_loaded = True
+    else:
+        default_st_dir = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/st_snapshots").expanduser()
+        auto_sources = [
+            p
+            for p in (
+                default_st_dir / "namechange.parquet",
+                default_st_dir / "sh_change_name.parquet",
+                default_st_dir / "sz_change_name.parquet",
+            )
+            if p.is_file()
+        ]
+        if auto_sources:
+            from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
+
+            st_df = build_pit_st_panel_from_namechanges(cal, instruments, auto_sources, enable_price_fallback=False)
+            is_st_mat = st_df.to_numpy(dtype=bool)
+            st_loaded = True
+
+    if not st_loaded:
+        cand_st_panel = (
+            Path(is_st_panel_path).expanduser()
+            if is_st_panel_path is not None
+            else Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/is_st.parquet").expanduser()
+        )
+        if cand_st_panel.is_file():
+            raw_st_p = pd.read_parquet(cand_st_panel)
+            raw_st_p.index = pd.to_datetime(raw_st_p.index).tz_localize(None)
+            is_st_mat = raw_st_p.reindex(index=cal, columns=instruments).fillna(False).to_numpy(dtype=bool)
+
+    # Board- and ST-aware limit threshold matrix (5% for Main Board ST before 2026-07-06)
+    limit_thresh = build_limit_thresh_matrix(cal, instruments, is_st_mat=is_st_mat)
 
     # Benchmark SH000300
     b_df = D.features(["SH000300"], ["$close"], start_time="2019-01-01", end_time=end_date)
@@ -477,6 +546,7 @@ def load_market_data(
         bench_regime=bench_regime,
         labels=labels,
         raw_open=raw_open,
+        is_st=is_st_mat,
     )
 
 

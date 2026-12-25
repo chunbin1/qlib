@@ -566,17 +566,20 @@ def build_pit_fundamental_and_industry_panels(
         # Sort chronologically by (notice_date, report_date)
         grp_s = grp.sort_values(["notice_date", "report_date"], kind="mergesort")
 
-        # Seed quasi-static initial industry label from earliest non-null quarter if requested
-        # (Spec Section 2: fallback earliest available industry strictly forward-filled;
-        #  any subsequent change still takes effect strictly at NOTICE_DATE < trade_date!)
+        # Seed quasi-static initial industry label ONLY from earliest non-null quarter within/before calendar
+        # (Spec Section 2: fallback earliest available industry fills ONLY the pre-first-filing gap;
+        #  never overwrites historical disclosures and never pulls post-window future filings backward!)
         cur_ind_id = -1
+        seed_ind_id = -1
         if seed_static_industry:
-            for raw_ind in grp_s["industry"].values:
-                if pd.notna(raw_ind):
-                    s_ind = str(raw_ind).strip()
+            for row_s in grp_s.itertuples(index=False):
+                if pd.notna(row_s.industry):
+                    s_ind = str(row_s.industry).strip()
                     if s_ind in ind_name_to_id:
-                        cur_ind_id = ind_name_to_id[s_ind]
-                        ind_arr[:, j] = cur_ind_id
+                        sp_seed = int(np.searchsorted(cal_ns, pd.Timestamp(row_s.notice_date).to_datetime64(), side="right"))
+                        if sp_seed < n_days:
+                            seed_ind_id = ind_name_to_id[s_ind]
+                            cur_ind_id = seed_ind_id
                         break
 
         avail_by_rd: dict[pd.Timestamp, dict[str, Any]] = {}
@@ -741,6 +744,14 @@ def build_pit_fundamental_and_industry_panels(
                 event_states[-1] = (start_pos, state)
             else:
                 event_states.append((start_pos, state))
+
+        # Fill pre-first-filing gap ONLY with earliest disclosure (never overwriting historical intervals)
+        if event_states:
+            first_s_pos = event_states[0][0]
+            if first_s_pos > 0 and seed_ind_id >= 0:
+                ind_arr[:first_s_pos, j] = seed_ind_id
+        elif seed_ind_id >= 0:
+            ind_arr[:, j] = seed_ind_id
 
         # Write intervals [s_pos, e_pos)
         for idx_ev, (s_pos, st) in enumerate(event_states):

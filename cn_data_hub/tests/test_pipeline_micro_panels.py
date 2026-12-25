@@ -923,6 +923,82 @@ def test_p1_q4_yjbb_auto_refresh_throttle_dynamic_ipo_long_halt_resumption_and_s
     assert yjbb_calls == []
 
 
+def test_micro_panels_sh68_star_namechange_and_main_board_one_word_5pct(tmp_path: Path) -> None:
+    """[H-4] micro_panels reads sh_change_name/namechange for SH68* *ST and activates Main Board ST
+    immediately on a single-day exact one-word -5% limit-down bar (blocking first-day escape)."""
+    cdir, v2dir = _seed_store(tmp_path / "st_test")
+    assert v2dir is not None
+    pdir = cdir / "panels"
+    st_dir = cdir / "st_snapshots"
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed sh_change_name.parquet marking STAR stock SH688001 as *ST starting 2026-04-21
+    pd.DataFrame(
+        [
+            {"ts_code": "688001.SH", "name": "科创一号", "start_date": "20200101", "end_date": "20260420"},
+            {"ts_code": "688001.SH", "name": "*ST科一", "start_date": "20260421", "end_date": None},
+        ]
+    ).to_parquet(st_dir / "sh_change_name.parquet", index=False)
+
+    rc_hist = pd.read_parquet(pdir / "raw_close.parquet")
+    p_main = float(rc_hist.iloc[-1]["SH600001"])
+    # SH600001 has NO namechange record and suffers an exact one-word -5.0% limit-down on 2026-04-21
+    dn5 = round(p_main * 0.95, 4)
+    one_word_bar = pd.DataFrame(
+        [
+            {
+                "date": "2026-04-20",
+                "open": p_main,
+                "high": p_main * 1.01,
+                "low": p_main * 0.99,
+                "close": p_main,
+                "preclose": p_main,
+                "volume": 1_000_000.0,
+                "amount": p_main * 1_000_000.0,
+                "source": "fake",
+                "preclose_source": "exchange",
+                "is_final": True,
+            },
+            {
+                "date": "2026-04-21",
+                "open": dn5,
+                "high": dn5,
+                "low": dn5,
+                "close": dn5,
+                "preclose": p_main,
+                "volume": 100_000.0,
+                "amount": dn5 * 100_000.0,
+                "source": "fake",
+                "preclose_source": "exchange",
+                "is_final": True,
+            },
+        ]
+    )
+    bars = _build_bars_for_store(cdir, new_dates=["2026-04-21"], overrides={"SH600001": one_word_bar})
+    chain = ProviderChain(
+        [FakeProvider("hithink", bars=bars)],
+        now_fn=lambda: datetime(2026, 4, 25, 17, 0, tzinfo=CN_TZ),  # historical backfill (target < today)
+    )
+    update_micro_panels(
+        target_date="2026-04-21",
+        cache_dir=cdir,
+        v2_cache_dir=v2dir,
+        chain=chain,
+        refresh_yjbb=False,
+        allow_snapshot_patch=False,
+        quote_supplement_fetcher=lambda codes: {},
+    )
+
+    st_after = pd.read_parquet(pdir / "is_st.parquet")
+    ld_after = pd.read_parquet(pdir / "limit_down.parquet")
+    dt21 = pd.Timestamp("2026-04-21")
+    # STAR SH688001 *ST accurately marked from sh_change_name.parquet!
+    assert bool(st_after.loc[dt21, "SH688001"]) is True
+    # SH600001 single-day exact one-word -5% activates is_st AND limit_down immediately on day 1!
+    assert bool(st_after.loc[dt21, "SH600001"]) is True
+    assert bool(ld_after.loc[dt21, "SH600001"]) is True
+
+
 def test_p1_1_retry_failure_preserves_i2_adj_chain_and_main_batch_fallback(tmp_path: Path) -> None:
     """P1-1 + I2 regression:
     1) When wide retry fails and main batch does NOT cover the hole, defer today's row for that stock so

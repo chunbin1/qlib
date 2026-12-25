@@ -14,9 +14,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -350,46 +357,30 @@ def step_panels(univ: pd.DataFrame, cal: pd.DatetimeIndex) -> None:
     adj_close = q_df["$close"].unstack(level="instrument").reindex(index=cal, columns=codes).astype("float32")
 
     print("[panels] 4/5 Building causal is_st, limit_up, limit_down, listed_days...")
-    # 1) Exact SZ dated name-change state machine (SZ00 + SZ30)
-    is_st_sz = pd.DataFrame(False, index=cal, columns=codes)
-    sz_path = ST_DIR / "sz_change_name.parquet"
-    if sz_path.exists():
-        sz_df = pd.read_parquet(sz_path)
-        sz_df["变更日期"] = pd.to_datetime(sz_df["变更日期"], errors="coerce")
-        sz_df = sz_df.dropna(subset=["变更日期"]).sort_values("变更日期")
-        sz_df["code"] = "SZ" + sz_df["证券代码"].astype(str).str.zfill(6)
-        sz_df = sz_df[sz_df["code"].isin(code_set)]
-        for code, grp in sz_df.groupby("code"):
-            # Reconstruct name timeline on calendar
-            pre_2019 = grp[grp["变更日期"] < cal[0]]
-            cur_st = False
-            if not pre_2019.empty:
-                nm0 = str(pre_2019.iloc[-1]["变更后简称"])
-                cur_st = ("ST" in nm0.upper()) or ("退" in nm0)
-            in_win = grp[(grp["变更日期"] >= cal[0]) & (grp["变更日期"] <= cal[-1])]
-            if in_win.empty:
-                if cur_st:
-                    is_st_sz[code] = True
-                continue
-            s = pd.Series(np.nan, index=cal, dtype="float32")
-            s.iloc[0] = 1.0 if cur_st else 0.0
-            for _, r in in_win.iterrows():
-                idx_pos = cal.searchsorted(r["变更日期"])
-                if idx_pos < len(cal):
-                    nm = str(r["变更后简称"])
-                    s.iloc[idx_pos] = 1.0 if (("ST" in nm.upper()) or ("退" in nm)) else 0.0
-            is_st_sz[code] = s.ffill().fillna(0.0) > 0.5
+    # Full-market (SH60/SH68/SZ00/SZ30/BJ) PIT ST state machine from namechange tables
+    # + Main Board pure-price fallback (single-day exact one-word ±5% immediate activation OR 40d>=2 touches)
+    st_sources = [
+        p
+        for p in (
+            ST_DIR / "namechange.parquet",
+            ST_DIR / "sh_change_name.parquet",
+            ST_DIR / "sz_change_name.parquet",
+        )
+        if p.is_file()
+    ]
+    is_st = build_pit_st_panel_from_namechanges(
+        cal,
+        codes,
+        st_sources,
+        raw_open=raw_open,
+        raw_high=raw_high,
+        raw_low=raw_low,
+        raw_close=raw_close,
+        enable_price_fallback=True,
+    )
 
-    # 2) Causal 5%-limit microstructure ST detector for Main Board (SH60, SZ00)
     prev_raw_close = raw_close.shift(1)
-    raw_ret = raw_close / prev_raw_close - 1.0
     main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
-    is_st_micro = pd.DataFrame(False, index=cal, columns=codes)
-    r_main = raw_ret[main_cols]
-    hit_5_up = (r_main >= 0.047) & (r_main <= 0.053) & (raw_high[main_cols] == raw_close[main_cols])
-    hit_5_dn = (r_main >= -0.053) & (r_main <= -0.047) & (raw_low[main_cols] == raw_close[main_cols])
-    is_st_micro[main_cols] = ((hit_5_up | hit_5_dn).rolling(40, min_periods=1).sum() >= 2)
-    is_st = is_st_sz | is_st_micro
 
     # Board-aware limit_up / limit_down
     lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")

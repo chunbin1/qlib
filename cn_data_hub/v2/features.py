@@ -585,7 +585,12 @@ def _normalize_pit_filings_arrays(
     sub = pit_ledger_df.iloc[np.flatnonzero(keep)]
     c_idx = c_idx_raw[keep]
 
-    know_col = "first_notice_ts" if "first_notice_ts" in sub.columns else "notice_date"
+    know_col = next(
+        (c for c in ("first_notice_ts_safe", "first_notice_ts", "LatestNotice", "notice_date") if c in sub.columns),
+        None,
+    )
+    if know_col is None:
+        raise KeyError("pit_ledger_df missing required knowledge timestamp column")
     nd_ser = pd.to_datetime(sub[know_col], errors="coerce").dt.tz_localize(None)
     if "report_date" in sub.columns:
         rd_ser = pd.to_datetime(sub["report_date"], errors="coerce").dt.tz_localize(None)
@@ -815,11 +820,14 @@ def build_pit_fundamental_and_industry_panels(
         for cs, ce in zip(code_starts, code_ends):
             j = int(c_idx_all[cs])
             cur_ind_id = -1
+            seed_ind_id = -1
             if seed_static_industry:
+                # Seed pre-first-filing gap ONLY with the stock's EARLIEST non-null filing within/before calendar
+                # (never overwrite historical disclosures, never pull post-window future filings backward!)
                 for k_i in range(cs, ce):
-                    if ind_id_all[k_i] >= 0:
-                        cur_ind_id = int(ind_id_all[k_i])
-                        ind_arr[:, j] = cur_ind_id
+                    if ind_id_all[k_i] >= 0 and int(start_pos_all[k_i]) < n_days:
+                        seed_ind_id = int(ind_id_all[k_i])
+                        cur_ind_id = seed_ind_id
                         break
 
             avail_by_rk: dict[int, list[Any]] = {}
@@ -840,6 +848,7 @@ def build_pit_fundamental_and_industry_panels(
                 if pos_k == ce and pos_k > cs:
                     # Keep at least the last 8 filings if a delinquent stock hasn't filed in 3+ years
                     pos_k = max(cs, ce - 8)
+            pre_window_ind_id = cur_ind_id
             event_states: list[tuple[int, tuple[Any, ...]]] = []
             while pos_k < ce:
                 cur_nd_i64 = nd_i64_all[pos_k]
@@ -986,6 +995,16 @@ def build_pit_fundamental_and_industry_panels(
                     event_states.append((start_pos, st_tuple))
 
             n_ev = len(event_states)
+            if n_ev > 0:
+                first_s_pos = event_states[0][0]
+                if first_s_pos > 0:
+                    fill_pre_ind = pre_window_ind_id if pre_window_ind_id >= 0 else seed_ind_id
+                    if fill_pre_ind >= 0:
+                        ind_arr[:first_s_pos, j] = fill_pre_ind
+            elif pre_window_ind_id >= 0:
+                ind_arr[:, j] = pre_window_ind_id
+            elif seed_ind_id >= 0:
+                ind_arr[:, j] = seed_ind_id
             for idx_ev in range(n_ev):
                 s_pos, st = event_states[idx_ev]
                 e_pos = event_states[idx_ev + 1][0] if idx_ev + 1 < n_ev else n_days
@@ -1781,7 +1800,7 @@ def load_silver_window(
     if pit_path.is_file():
         pit_avail = set(pq.read_schema(pit_path).names)
         want_pit = [
-            "code", "report_date", "first_notice_ts", "notice_date", "revision_seq",
+            "code", "report_date", "first_notice_ts_safe", "first_notice_ts", "LatestNotice", "notice_date", "revision_seq",
             "eps", "rev", "rev_yoy", "rev_qoq", "np", "np_yoy", "np_qoq",
             "bps", "roe", "ocf_ps", "gross_margin", "industry_id",
         ]

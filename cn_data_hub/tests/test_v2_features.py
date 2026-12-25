@@ -561,3 +561,111 @@ def test_query_projection_bitemporal_guards_bundles_and_legacy_views(tmp_path: P
     star_code0 = star_out["star_codes"][0].lower()
     bin_loaded = hub_io.read_bin(qlib_sb / "features" / star_code0 / "close.day.bin")
     assert bin_loaded is not None and len(bin_loaded[1]) > 0
+
+
+def test_pit_features_prefer_first_notice_ts_safe_and_causal_industry_seed() -> None:
+    """[L-1] Prefer ``first_notice_ts_safe`` over ``first_notice_ts`` (and fallback to ``LatestNotice``);
+    [M-3] ``seed_static_industry`` seeds ONLY pre-first-filing gap with earliest disclosure and NEVER
+    overwrites historical disclosures or pulls post-window future filings backward.
+    """
+    from cn_data_hub.v2.features import build_pit_fundamental_and_industry_panels
+
+    cal = pd.bdate_range("2025-04-28", "2025-07-10")
+    codes = ["SH600001", "SH600002", "SH600003"]
+    px = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
+    cmv = pd.DataFrame(1e9, index=cal, columns=codes, dtype="float32")
+    ld = pd.DataFrame(500, index=cal, columns=codes, dtype="int32")
+
+    # SH600001: delinquent filing whose legacy first_notice_ts fell back to statutory 2025-05-01,
+    # while zero-early-leak first_notice_ts_safe is 2025-06-30!
+    # Also switches industry from "煤炭" (first filing) to "半导体" on 2025-06-30 (effective 2025-07-01).
+    # SH600002: only has a post-window future filing (2025-08-15) -> must NOT seed backward into cal!
+    pit_df = pd.DataFrame(
+        [
+            {
+                "code": "SH600001",
+                "report_date": pd.Timestamp("2024-09-30"),
+                "first_notice_ts": pd.Timestamp("2024-10-25"),
+                "first_notice_ts_safe": pd.Timestamp("2024-10-25"),
+                "revision_seq": 0,
+                "eps": 0.5,
+                "rev": 1e9,
+                "rev_yoy": 5.0,
+                "rev_qoq": 1.0,
+                "np": 1e8,
+                "np_yoy": 5.0,
+                "np_qoq": 1.0,
+                "bps": 5.0,
+                "roe": 8.0,
+                "ocf_ps": 0.5,
+                "gross_margin": 30.0,
+                "industry": "煤炭",
+            },
+            {
+                "code": "SH600001",
+                "report_date": pd.Timestamp("2024-12-31"),
+                "first_notice_ts": pd.Timestamp("2025-05-01"),       # early statutory fallback
+                "first_notice_ts_safe": pd.Timestamp("2025-06-30"),  # true safe date -> effective 2025-07-01!
+                "revision_seq": 0,
+                "eps": 1.5,
+                "rev": 2e9,
+                "rev_yoy": 20.0,
+                "rev_qoq": 5.0,
+                "np": 3e8,
+                "np_yoy": 30.0,
+                "np_qoq": 8.0,
+                "bps": 6.0,
+                "roe": 24.0,
+                "ocf_ps": 1.2,
+                "gross_margin": 45.0,
+                "industry": "半导体",
+            },
+            {
+                "code": "SH600002",
+                "report_date": pd.Timestamp("2025-06-30"),
+                "first_notice_ts": pd.Timestamp("2025-08-15"),
+                "first_notice_ts_safe": pd.Timestamp("2025-08-15"),
+                "revision_seq": 0,
+                "eps": 0.8,
+                "rev": 1e9,
+                "rev_yoy": 10.0,
+                "rev_qoq": 2.0,
+                "np": 1e8,
+                "np_yoy": 10.0,
+                "np_qoq": 2.0,
+                "bps": 4.0,
+                "roe": 12.0,
+                "ocf_ps": 0.7,
+                "gross_margin": 35.0,
+                "industry": "白酒",
+            },
+        ]
+    )
+
+    pit_feats, _risk, ind_map, id_to_name, _stats = build_pit_fundamental_and_industry_panels(
+        cal, codes, pit_df, px, px, cmv, ld, seed_static_industry=True
+    )
+    name_to_id = {v: k for k, v in id_to_name.items()}
+
+    # Before 2025-07-01 (including 2025-05-15 after legacy first_notice_ts and 2025-06-30 itself):
+    # MUST still see 2024Q3 filing and "煤炭", NOT 2024Q4 or "半导体"!
+    assert float(pit_feats["pit_roe_val"].loc[pd.Timestamp("2025-05-15"), "SH600001"]) != pytest.approx(0.24, abs=1e-3)
+    assert float(pit_feats["pit_roe_val"].loc[pd.Timestamp("2025-06-30"), "SH600001"]) != pytest.approx(0.24, abs=1e-3)
+    assert int(ind_map.loc[pd.Timestamp("2025-05-15"), "SH600001"]) == name_to_id["煤炭"]
+    assert int(ind_map.loc[pd.Timestamp("2025-06-30"), "SH600001"]) == name_to_id["煤炭"]
+
+    # On 2025-07-01 (strictly > first_notice_ts_safe=2025-06-30): 2024Q4 + "半导体" take effect!
+    assert float(pit_feats["pit_roe_val"].loc[pd.Timestamp("2025-07-01"), "SH600001"]) == pytest.approx(0.24, abs=1e-5)
+    assert int(ind_map.loc[pd.Timestamp("2025-07-01"), "SH600001"]) == name_to_id["半导体"]
+
+    # SH600002's only filing is post-window (2025-08-15) -> must remain -1 (zero backward future leak!)
+    assert (ind_map["SH600002"] == -1).all()
+
+    # Fallback check: LatestNotice column works when first_notice_ts_safe & first_notice_ts are absent
+    pit_latest = pit_df.iloc[[1]].drop(columns=["first_notice_ts", "first_notice_ts_safe"]).copy()
+    pit_latest["LatestNotice"] = pd.Timestamp("2025-06-30")
+    pit_feats2, _, _, _, _ = build_pit_fundamental_and_industry_panels(
+        cal, codes, pit_latest, px, px, cmv, ld, seed_static_industry=True
+    )
+    assert np.isnan(pit_feats2["pit_roe_val"].loc[pd.Timestamp("2025-06-30"), "SH600001"])
+    assert float(pit_feats2["pit_roe_val"].loc[pd.Timestamp("2025-07-01"), "SH600001"]) == pytest.approx(0.24, abs=1e-5)

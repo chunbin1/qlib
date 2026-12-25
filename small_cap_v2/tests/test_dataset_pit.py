@@ -780,3 +780,95 @@ def test_build_pit_filters_first_notice_dates_parquet_and_prefers_ledger(tmp_pat
     assert pd.isna(notice_panel.loc[pd.Timestamp("2025-10-20"), "SH600001"])
     assert pd.Timestamp(notice_panel.loc[pd.Timestamp("2025-10-21"), "SH600001"]) == pd.Timestamp("2025-10-20")
     assert np.isfinite(feats["pit_bp"].loc[pd.Timestamp("2025-10-21"), "SH600001"])
+
+
+def test_seed_static_industry_uses_earliest_only_and_never_pulls_post_window_future(tmp_path: Path) -> None:
+    """[M-3] small_cap_v2 seed_static_industry fills pre-first-filing gap ONLY with earliest disclosure,
+    never overwrites historical disclosures, and never pulls post-window future filings backward."""
+    yjbb_dir = tmp_path / "yjbb_ind"
+    yjbb_dir.mkdir(parents=True)
+
+    # SH600001: earliest disclosure 2025-04-20 ("煤炭"), later switches to "半导体" on 2025-10-20 (effective 2025-10-21)
+    # SH600002: only disclosure is 2025-12-20 (strictly after cal[-1]=2025-11-05!) -> must remain -1!
+    pd.DataFrame(
+        [
+            {
+                "股票代码": "600001",
+                "最新公告日期": "2025-04-20",
+                "每股收益": 0.4,
+                "营业总收入-营业总收入": 4e8,
+                "营业总收入-同比增长": 5.0,
+                "营业总收入-季度环比增长": 2.0,
+                "净利润-净利润": 4e7,
+                "净利润-同比增长": 8.0,
+                "净利润-季度环比增长": 1.0,
+                "每股净资产": 3.5,
+                "净资产收益率": 9.0,
+                "每股经营现金流量": 0.5,
+                "销售毛利率": 28.0,
+                "所处行业": "煤炭",
+            }
+        ]
+    ).to_parquet(yjbb_dir / "20241231.parquet", index=False)
+
+    pd.DataFrame(
+        [
+            {
+                "股票代码": "600001",
+                "最新公告日期": "2025-10-20",
+                "每股收益": 0.6,
+                "营业总收入-营业总收入": 6e8,
+                "营业总收入-同比增长": 15.0,
+                "营业总收入-季度环比增长": 4.0,
+                "净利润-净利润": 6e7,
+                "净利润-同比增长": 18.0,
+                "净利润-季度环比增长": 3.0,
+                "每股净资产": 4.2,
+                "净资产收益率": 12.0,
+                "每股经营现金流量": 0.7,
+                "销售毛利率": 35.0,
+                "所处行业": "半导体",
+            },
+            {
+                "股票代码": "600002",
+                "最新公告日期": "2025-12-20",
+                "每股收益": 0.3,
+                "营业总收入-营业总收入": 3e8,
+                "营业总收入-同比增长": 4.0,
+                "营业总收入-季度环比增长": 1.0,
+                "净利润-净利润": 3e7,
+                "净利润-同比增长": 5.0,
+                "净利润-季度环比增长": 1.0,
+                "每股净资产": 3.0,
+                "净资产收益率": 7.0,
+                "每股经营现金流量": 0.4,
+                "销售毛利率": 25.0,
+                "所处行业": "未来行业",
+            },
+        ]
+    ).to_parquet(yjbb_dir / "20250930.parquet", index=False)
+
+    cal = pd.bdate_range("2025-04-10", "2025-11-05")
+    codes = ["SH600001", "SH600002"]
+    px = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
+    mv = pd.DataFrame(2e9, index=cal, columns=codes, dtype="float32")
+    ld = pd.DataFrame(1500, index=cal, columns=codes, dtype="int32")
+
+    _, _, ind_panel, id_to_name, _, _, _ = build_pit_fundamental_and_industry_panels(
+        cal=cal,
+        codes=codes,
+        yjbb_dir=yjbb_dir,
+        raw_close=px,
+        adj_close=px,
+        circ_mv=mv,
+        listed_days=ld,
+        seed_static_industry=True,
+    )
+    name_to_id = {v: k for k, v in id_to_name.items()}
+    # Pre-first-filing gap & before 2025-10-21 stay "煤炭" (earliest, NEVER "半导体"!)
+    assert int(ind_panel.loc[pd.Timestamp("2025-04-10"), "SH600001"]) == name_to_id["煤炭"]
+    assert int(ind_panel.loc[pd.Timestamp("2025-10-20"), "SH600001"]) == name_to_id["煤炭"]
+    # Strictly on 2025-10-21 (notice_date=2025-10-20 < trade_date): switches to "半导体"
+    assert int(ind_panel.loc[pd.Timestamp("2025-10-21"), "SH600001"]) == name_to_id["半导体"]
+    # SH600002 has only post-window 2025-12-20 filing -> must remain -1 (zero backward future leak!)
+    assert (ind_panel["SH600002"] == -1).all()
