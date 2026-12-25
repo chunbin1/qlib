@@ -19,7 +19,10 @@ from us_supercore.fundamental_demand import (
 )
 from us_supercore.score_single_ticker import score_single_ticker
 from us_supercore.supply_chain_graph import (
+    AI_REGIME_VALID_FROM,
+    MSTR_BTC_TREASURY_VALID_FROM,
     build_supply_chain_map,
+    resolve_ecosystem_edges_as_of,
     resolve_symbol_ecosystem,
 )
 
@@ -422,4 +425,104 @@ def test_reused_ticker_date_bounded_cik_isolation(tmp_path: Path) -> None:
     # 2025-05-06 gets Company A (+0.50), 2025-11-11 gets Company B (+1.50)
     assert panel.iloc[0]["pit_rev_yoy"] == pytest.approx(0.50, abs=1e-4)
     assert panel.iloc[1]["pit_rev_yoy"] == pytest.approx(1.50, abs=1e-4)
+
+
+def test_h5_ai_supply_chain_regime_date_gate_prevents_pre2023_leak_and_blowoff_exemption() -> None:
+    """[H-5] Adversarial regression: pre-2023-06-01 backtests MUST NOT see 2023-2026 AI power/HBM/800G cross-bindings
+    or MSTR-in-SaaS, and MUST NOT falsely exempt pre-2023 utility blowoffs via future AI cloud/HVAC expansion.
+    """
+    sc_map = build_supply_chain_map()
+    assert sc_map["ai_regime_valid_from"] == AI_REGIME_VALID_FROM == "2023-06-01"
+
+    # 1. MSTR PIT ecosystem gate: SaaS before 2020-08-11, Fintech/Crypto from 2020-08-11 onward
+    ek_mstr_2019, _ = resolve_symbol_ecosystem("MSTR", sc_map=sc_map, as_of_date="2019-06-15")
+    ek_mstr_2021, _ = resolve_symbol_ecosystem("MSTR", sc_map=sc_map, as_of_date="2021-06-15")
+    ek_mstr_now, _ = resolve_symbol_ecosystem("MSTR", sc_map=sc_map)
+    assert ek_mstr_2019 == "enterprise_saas"
+    assert ek_mstr_2021 == "fintech_payments"
+    assert ek_mstr_now == "fintech_payments"
+    assert MSTR_BTC_TREASURY_VALID_FROM == "2020-08-11"
+
+    # 2. HVAC / electrical equipment (VRT, FIX, EME, ETN) are industrial_automation before 2023-06-01
+    for hvac_sym in ("VRT", "FIX", "EME", "ETN"):
+        ek_pre, _ = resolve_symbol_ecosystem(hvac_sym, sc_map=sc_map, as_of_date="2021-06-15")
+        ek_post, _ = resolve_symbol_ecosystem(hvac_sym, sc_map=sc_map, as_of_date="2024-06-17")
+        assert ek_pre == "industrial_automation", f"{hvac_sym} leaked into {ek_pre} pre-2023!"
+        assert ek_post == "power_grid_nuclear"
+
+    # 3. Direct edge gating checks on power_grid_nuclear, memory_storage, networking_optical, hyperscale_cloud
+    pg_2021 = resolve_ecosystem_edges_as_of("power_grid_nuclear", "2021-06-15", sc_map=sc_map)
+    pg_2024 = resolve_ecosystem_edges_as_of("power_grid_nuclear", "2024-06-17", sc_map=sc_map)
+    for cloud_s in ("MSFT", "AMZN", "GOOGL", "META", "ORCL", "EQIX", "DLR", "CRWV"):
+        assert cloud_s not in pg_2021["downstream"]
+    for cloud_s in ("MSFT", "AMZN", "GOOGL", "META", "ORCL", "EQIX", "DLR"):
+        assert cloud_s in pg_2024["downstream"]
+    # CRWV IPO'd 2025-03-28 -> still excluded in 2024-06-17, active in 2025-06-17!
+    assert "CRWV" not in pg_2024["downstream"]
+    assert "CRWV" in resolve_ecosystem_edges_as_of("power_grid_nuclear", "2025-06-17", sc_map=sc_map)["downstream"]
+
+    mem_2021 = resolve_ecosystem_edges_as_of("memory_storage", "2021-06-15", sc_map=sc_map)
+    for ai_dn in ("NVDA", "AVGO", "SMCI", "ORCL"):
+        assert ai_dn not in mem_2021["downstream"]
+    opt_2021 = resolve_ecosystem_edges_as_of("networking_optical", "2021-06-15", sc_map=sc_map)
+    assert "NVDA" not in opt_2021["upstream"] and "ALAB" not in opt_2021["upstream"]
+    assert "CRWV" not in opt_2021["downstream"] and "ORCL" not in opt_2021["downstream"]
+
+    # 4. End-to-end resonance & blowoff exemption invariance to hyperscale cloud CapEx prior to 2023-06-01
+    def _build_cross_section(dt_str: str, cloud_capex: float) -> pd.DataFrame:
+        d_ts = pd.Timestamp(dt_str)
+        rows = [
+            # Target utility CEG in blowoff pullback shape (mom_252_21 > 0.50, idio < 0, hi252 < 0.75)
+            {"date": d_ts, "symbol": "CEG", "idio_mom_120d": -0.25, "anal_fb_60d": 0.4, "mom_252_21": 0.90, "high_252_ratio": 0.68, "log_dv_20d": 20.5, "z_rule_35": 0.2, "pit_inv_tightness": 0.6, "pit_gm_qoq_delta": 0.04, "pit_rev_accel": 0.15, "pit_rev_yoy": 0.25, "pit_backlog_yoy": 0.30, "pit_capex_yoy": 0.2},
+            # Traditional utilities weak on this date
+            {"date": d_ts, "symbol": "SO", "idio_mom_120d": -0.6, "anal_fb_60d": -0.5, "mom_252_21": 0.05, "high_252_ratio": 0.85, "log_dv_20d": 19.8, "z_rule_35": -0.5, "pit_gm_qoq_delta": -0.02, "pit_rev_accel": -0.05, "pit_capex_yoy": -0.1},
+            {"date": d_ts, "symbol": "DUK", "idio_mom_120d": -0.4, "anal_fb_60d": -0.4, "mom_252_21": 0.04, "high_252_ratio": 0.84, "log_dv_20d": 19.7, "z_rule_35": -0.4, "pit_gm_qoq_delta": -0.01, "pit_rev_accel": -0.04, "pit_capex_yoy": -0.1},
+            {"date": d_ts, "symbol": "NEE", "idio_mom_120d": -0.5, "anal_fb_60d": -0.3, "mom_252_21": 0.06, "high_252_ratio": 0.82, "log_dv_20d": 20.1, "z_rule_35": -0.3, "pit_gm_qoq_delta": -0.01, "pit_rev_accel": -0.03, "pit_capex_yoy": -0.05},
+            # HVAC / electrical contractors booming
+            {"date": d_ts, "symbol": "VRT", "idio_mom_120d": 1.8, "anal_fb_60d": 2.5, "mom_252_21": 0.80, "high_252_ratio": 0.96, "log_dv_20d": 21.0, "z_rule_35": 1.4, "pit_inv_tightness": 0.5, "pit_gm_qoq_delta": 0.05, "pit_capex_yoy": 0.5},
+            {"date": d_ts, "symbol": "ETN", "idio_mom_120d": 1.5, "anal_fb_60d": 2.0, "mom_252_21": 0.50, "high_252_ratio": 0.95, "log_dv_20d": 21.2, "z_rule_35": 1.2, "pit_inv_tightness": 0.4, "pit_gm_qoq_delta": 0.03, "pit_capex_yoy": 0.4},
+            {"date": d_ts, "symbol": "FIX", "idio_mom_120d": 1.6, "anal_fb_60d": 1.9, "mom_252_21": 0.60, "high_252_ratio": 0.94, "log_dv_20d": 20.4, "z_rule_35": 1.3, "pit_inv_tightness": 0.4, "pit_gm_qoq_delta": 0.04, "pit_capex_yoy": 0.45},
+            {"date": d_ts, "symbol": "EME", "idio_mom_120d": 1.4, "anal_fb_60d": 1.7, "mom_252_21": 0.45, "high_252_ratio": 0.93, "log_dv_20d": 20.3, "z_rule_35": 1.1, "pit_inv_tightness": 0.3, "pit_gm_qoq_delta": 0.03, "pit_capex_yoy": 0.35},
+            # Hyperscale cloud CapEx shock
+            {"date": d_ts, "symbol": "MSFT", "idio_mom_120d": 1.2, "anal_fb_60d": 3.0, "mom_252_21": 0.35, "high_252_ratio": 0.95, "log_dv_20d": 23.0, "z_rule_35": 1.1, "pit_gm_qoq_delta": 0.02, "pit_rev_accel": 0.08, "pit_capex_yoy": cloud_capex},
+            {"date": d_ts, "symbol": "AMZN", "idio_mom_120d": 1.1, "anal_fb_60d": 2.8, "mom_252_21": 0.30, "high_252_ratio": 0.94, "log_dv_20d": 23.1, "z_rule_35": 1.0, "pit_gm_qoq_delta": 0.02, "pit_rev_accel": 0.07, "pit_capex_yoy": cloud_capex},
+            {"date": d_ts, "symbol": "GOOGL", "idio_mom_120d": 1.0, "anal_fb_60d": 2.5, "mom_252_21": 0.28, "high_252_ratio": 0.93, "log_dv_20d": 22.9, "z_rule_35": 0.9, "pit_gm_qoq_delta": 0.01, "pit_rev_accel": 0.06, "pit_capex_yoy": cloud_capex},
+            {"date": d_ts, "symbol": "META", "idio_mom_120d": 1.3, "anal_fb_60d": 2.9, "mom_252_21": 0.40, "high_252_ratio": 0.96, "log_dv_20d": 22.8, "z_rule_35": 1.2, "pit_gm_qoq_delta": 0.03, "pit_rev_accel": 0.09, "pit_capex_yoy": cloud_capex},
+            # Traditional industrial/commercial downstream & upstream
+            {"date": d_ts, "symbol": "CAT", "idio_mom_120d": 0.9, "anal_fb_60d": -1.2, "mom_252_21": 0.10, "high_252_ratio": 0.85, "log_dv_20d": 21.1, "z_rule_35": 0.1, "pit_inv_tightness": -0.2, "pit_capex_yoy": -0.35},
+            {"date": d_ts, "symbol": "DOW", "idio_mom_120d": -0.8, "anal_fb_60d": -1.5, "mom_252_21": -0.10, "high_252_ratio": 0.72, "log_dv_20d": 20.0, "z_rule_35": -0.9, "pit_inv_tightness": -0.3, "pit_capex_yoy": -0.40},
+            {"date": d_ts, "symbol": "NUE", "idio_mom_120d": 0.7, "anal_fb_60d": -1.0, "mom_252_21": 0.08, "high_252_ratio": 0.83, "log_dv_20d": 20.2, "z_rule_35": 0.0, "pit_inv_tightness": -0.1, "pit_capex_yoy": -0.30},
+            {"date": d_ts, "symbol": "XOM", "idio_mom_120d": 0.8, "anal_fb_60d": 1.2, "mom_252_21": 0.20, "high_252_ratio": 0.90, "log_dv_20d": 22.0, "z_rule_35": 0.7, "pit_inv_tightness": 0.2, "pit_capex_yoy": 0.10},
+            # Pre-IPO / unlisted inactive row (`in_univ = 0`) MUST be completely ignored even if carrying extreme values
+            {"date": d_ts, "symbol": "CRWV", "in_univ": 0, "close": np.nan, "idio_mom_120d": 9.9, "anal_fb_60d": 9.9, "mom_252_21": 2.0, "high_252_ratio": 1.0, "log_dv_20d": 25.0, "z_rule_35": 5.0, "pit_capex_yoy": 9.9},
+        ]
+        return pd.DataFrame(rows)
+
+    res_2021 = compute_supply_chain_resonance(_build_cross_section("2021-06-15", +2.5), sc_map=sc_map).set_index("symbol")
+    # In 2021 (< 2023-06-01): CEG peer breadth only looks at traditional utilities (SO, DUK, NEE -> 0/3 = 0.0, NOT VRT/ETN/FIX/EME!),
+    # downstream pull is negative (CAT/DOW/NUE contracting, NOT MSFT/AMZN/GOOGL/META booming), and blowoff reversal is NOT exempted!
+    assert res_2021.loc["CEG", "sc_peer_breadth"] == pytest.approx(0.0, abs=1e-6)
+    assert float(res_2021.loc["CEG", "sc_customer_capex_pull"]) < 0.0
+    assert bool(res_2021.loc["CEG", "is_blowoff_reversal"]) is True
+    assert res_2021.loc["VRT", "sc_ecosystem"] == "industrial_automation"
+
+    # In 2024 (>= 2023-06-01): AI regime activates -> VRT/ETN/FIX/EME join power_grid_nuclear (4/7 > 0.57 peer breadth)
+    # and hyperscale cloud CapEx drives positive sc_customer_capex_pull for CEG!
+    res_2024 = compute_supply_chain_resonance(_build_cross_section("2024-06-17", +2.5), sc_map=sc_map).set_index("symbol")
+    assert res_2024.loc["VRT", "sc_ecosystem"] == "power_grid_nuclear"
+    assert float(res_2024.loc["CEG", "sc_peer_breadth"]) == pytest.approx(4.0 / 7.0, abs=1e-6)
+    assert float(res_2024.loc["CEG", "sc_customer_capex_pull"]) > 0.5
+
+    # Mixed multi-date panel invariance: running 2021 + 2024 together yields exact same 2021 row as 2021-only!
+    both_df = pd.concat([_build_cross_section("2021-06-15", +2.5), _build_cross_section("2024-06-17", +2.5)], ignore_index=True)
+    res_both = compute_supply_chain_resonance(both_df, sc_map=sc_map)
+    r21_from_both = res_both[res_both["date"] == pd.Timestamp("2021-06-15")].set_index("symbol")
+    for col in ("sc_customer_capex_pull", "sc_upstream_confirm", "sc_peer_breadth", "z_demand_fund"):
+        np.testing.assert_allclose(
+            res_2021[col].to_numpy(dtype=np.float64),
+            r21_from_both.loc[res_2021.index, col].to_numpy(dtype=np.float64),
+            equal_nan=True,
+            atol=1e-6,
+        )
+
 

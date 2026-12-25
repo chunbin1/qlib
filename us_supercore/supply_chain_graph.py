@@ -27,7 +27,56 @@ from us_data_hub.v1.hub import (
     SUPERCORE_FILE_MAP,
 )
 
-SCHEMA_VERSION = "us_supercore.supply_chain_map.v1"
+SCHEMA_VERSION = "us_supercore.supply_chain_map.v2"
+
+# Explicit PIT effective-date gate for Generative-AI cross-industry supply-chain bindings
+# (post-NVDA May 2023 Q1 FY24 data-center CapEx inflection; prevents 2023-2026 AI power/HBM/800G
+# cross-sector bindings from leaking backward into 2018-2022 historical backtests).
+AI_REGIME_VALID_FROM = "2023-06-01"
+PRE_AI_REGIME_VALID_TO = "2023-05-31"
+MSTR_BTC_TREASURY_VALID_FROM = "2020-08-11"
+
+# Post-2022 IPO / spin-off listing floor dates for curated nodes (prevents pre-listing phantom edges)
+SYMBOL_LISTED_FROM: dict[str, str] = {
+    "GEHC": "2023-01-04",
+    "KVUE": "2023-05-04",
+    "ARM": "2023-09-14",
+    "VLTO": "2023-10-02",
+    "ALAB": "2024-03-20",
+    "RDDT": "2024-03-21",
+    "SOLV": "2024-04-01",
+    "GEV": "2024-04-02",
+    "NBIS": "2024-10-21",
+    "CRWV": "2025-03-28",
+}
+
+# PIT date-bounded symbol -> ecosystem regime transitions:
+# - MSTR pivoted from traditional BI enterprise software to Bitcoin leveraged treasury on 2020-08-11.
+# - Commercial/industrial HVAC, electrical equipment & engineering contractors belonged to traditional
+#   GICS Industrials (`industrial_automation`) prior to 2023-06-01, before converging with utilities/nuclear
+#   into the AI data-center power & liquid-cooling ecosystem (`power_grid_nuclear`).
+_AI_POWER_INDUSTRIAL_CONVERGENCE_SYMS: tuple[str, ...] = (
+    "VRT", "ETN", "PWR", "EME", "FIX", "HUBB", "GNRC",
+    "TT", "CARR", "LII", "JCI", "EMR", "AYI", "VNT",
+)
+
+SYMBOL_ECOSYSTEM_HISTORY: dict[str, tuple[tuple[str | None, str | None, str], ...]] = {
+    "MSTR": (
+        (None, "2020-08-10", "enterprise_saas"),
+        (MSTR_BTC_TREASURY_VALID_FROM, None, "fintech_payments"),
+    ),
+    **{
+        _s: (
+            (None, PRE_AI_REGIME_VALID_TO, "industrial_automation"),
+            (AI_REGIME_VALID_FROM, None, "power_grid_nuclear"),
+        )
+        for _s in _AI_POWER_INDUSTRIAL_CONVERGENCE_SYMS
+    },
+    "GEV": (
+        (None, PRE_AI_REGIME_VALID_TO, "industrial_automation"),
+        ("2024-04-02", None, "power_grid_nuclear"),
+    ),
+}
 
 # ---------------------------------------------------------------------------
 # 22 Fine-Grained Supply Chain Ecosystems (+ 1 ETF fallback ecosystem)
@@ -36,18 +85,45 @@ SCHEMA_VERSION = "us_supercore.supply_chain_map.v1"
 ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     "memory_storage": {
         "label": "存储芯片与数据中心存储",
+        "pre_ai_label": "存储芯片与企业级存储",
         "demand_focus": "AI 服务器 HBM / 企业级 SSD / 近线硬盘需求、DRAM/NAND 合约与现货价周期、云厂 CapEx 拉动",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["LRCX", "AMAT", "KLAC", "ASML", "TER", "SNPS"],
         "downstream": ["MSFT", "GOOGL", "AMZN", "META", "NVDA", "AVGO", "DELL", "ORCL", "SMCI", "AAPL"],
+        "pre_ai_downstream": ["HPQ", "HPE", "CSCO"],
+        "edge_valid_from": {
+            "downstream": {
+                "NVDA": AI_REGIME_VALID_FROM,
+                "AVGO": AI_REGIME_VALID_FROM,
+                "SMCI": AI_REGIME_VALID_FROM,
+                "ORCL": AI_REGIME_VALID_FROM,
+            },
+        },
         "peers": [
             "MU", "WDC", "STX", "SNDK", "NTAP", "PSTG",
         ],
     },
     "ai_compute_logic": {
         "label": "AI 算力芯片、逻辑芯片与 EDA",
+        "pre_ai_label": "逻辑芯片、模拟芯片与 EDA",
         "demand_focus": "AI GPU/ASIC 算力部署、晶圆代工与先进封装产能、超大规模云厂资本开支与推理渗透率",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["ASML", "LRCX", "AMAT", "KLAC", "SNPS", "CDNS", "TER", "MU"],
         "downstream": ["MSFT", "GOOGL", "AMZN", "META", "ORCL", "DELL", "SMCI", "TSLA", "AAPL", "CRWV", "NBIS"],
+        "pre_ai_downstream": ["HPQ", "HPE", "CSCO"],
+        "edge_valid_from": {
+            "upstream": {"MU": AI_REGIME_VALID_FROM},
+            "downstream": {
+                "ORCL": AI_REGIME_VALID_FROM,
+                "SMCI": AI_REGIME_VALID_FROM,
+                "CRWV": SYMBOL_LISTED_FROM["CRWV"],
+                "NBIS": SYMBOL_LISTED_FROM["NBIS"],
+            },
+            "peers": {
+                "ARM": SYMBOL_LISTED_FROM["ARM"],
+                "ALAB": SYMBOL_LISTED_FROM["ALAB"],
+            },
+        },
         "peers": [
             "NVDA", "AMD", "AVGO", "INTC", "QCOM", "ARM", "MRVL", "TXN", "ADI",
             "NXPI", "MCHP", "ON", "MPWR", "SWKS", "ALAB", "SNPS", "CDNS", "Q",
@@ -67,9 +143,24 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     },
     "networking_optical": {
         "label": "光通信、AI 服务器与高速互联",
+        "pre_ai_label": "通信设备、光器件与企业服务器",
         "demand_focus": "800G/1.6T 光模块、AI 集群以太网交换机、高速连接器与 AI 服务器整机交付节奏",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["AVGO", "NVDA", "MRVL", "MU", "ALAB", "TXN", "ADI", "LRCX"],
         "downstream": ["MSFT", "GOOGL", "AMZN", "META", "ORCL", "TMUS", "VZ", "T", "CRWV"],
+        "pre_ai_upstream": ["INTC"],
+        "pre_ai_downstream": ["CMCSA"],
+        "edge_valid_from": {
+            "upstream": {
+                "NVDA": AI_REGIME_VALID_FROM,
+                "MU": AI_REGIME_VALID_FROM,
+                "ALAB": SYMBOL_LISTED_FROM["ALAB"],
+            },
+            "downstream": {
+                "ORCL": AI_REGIME_VALID_FROM,
+                "CRWV": SYMBOL_LISTED_FROM["CRWV"],
+            },
+        },
         "peers": [
             "ANET", "CSCO", "APH", "GLW", "COHR", "LITE", "CIEN", "DELL", "SMCI",
             "HPE", "HPQ", "AAPL", "JBL", "FLEX", "TEL", "FFIV", "CDW", "MSI",
@@ -79,9 +170,31 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     },
     "hyperscale_cloud": {
         "label": "超大规模云与 AI 算力基建",
+        "pre_ai_label": "云计算基础设施与数据中心 REITs",
         "demand_focus": "AI 云工作负载增速、数据中心 CapEx 资本回报率、算力集群与电力机柜上架率",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["NVDA", "AVGO", "MU", "ANET", "VRT", "CEG", "VST", "GEV", "ETN"],
+        "pre_ai_upstream": ["INTC", "AMD", "CSCO", "DELL"],
         "downstream": ["NOW", "CRM", "PLTR", "CRWD", "DDOG", "PANW", "SHOP", "UBER", "NFLX", "APP"],
+        "edge_valid_from": {
+            "upstream": {
+                "NVDA": AI_REGIME_VALID_FROM,
+                "MU": AI_REGIME_VALID_FROM,
+                "VRT": AI_REGIME_VALID_FROM,
+                "CEG": AI_REGIME_VALID_FROM,
+                "VST": AI_REGIME_VALID_FROM,
+                "GEV": SYMBOL_LISTED_FROM["GEV"],
+                "ETN": AI_REGIME_VALID_FROM,
+            },
+            "downstream": {
+                "PLTR": AI_REGIME_VALID_FROM,
+                "APP": AI_REGIME_VALID_FROM,
+            },
+            "peers": {
+                "CRWV": SYMBOL_LISTED_FROM["CRWV"],
+                "NBIS": SYMBOL_LISTED_FROM["NBIS"],
+            },
+        },
         "peers": [
             "MSFT", "GOOGL", "GOOG", "AMZN", "META", "ORCL", "CRWV", "NBIS",
             "EQIX", "DLR", "IRM", "AMT", "CCI", "SBAC",
@@ -90,7 +203,11 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     "cybersecurity": {
         "label": "网络安全与零信任安全",
         "demand_focus": "企业安全预算占 IT 支出比重、合同负债/RPO 订单增速与平台整合留存率",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["MSFT", "AMZN", "GOOGL", "NVDA", "ANET", "CSCO"],
+        "edge_valid_from": {
+            "upstream": {"NVDA": AI_REGIME_VALID_FROM},
+        },
         "downstream": ["JPM", "BAC", "UNH", "WMT", "ACN", "IBM", "LMT", "V"],
         "peers": [
             "PANW", "CRWD", "FTNT", "GEN", "LDOS", "AXON",
@@ -99,13 +216,18 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     },
     "enterprise_saas": {
         "label": "企业软件、AI 应用与 IT 服务",
+        "pre_ai_label": "企业软件、SaaS 与 IT 咨询服务",
         "demand_focus": "企业软件席位与 AI Agent 变现、递延收入/合同负债增速、IT 咨询订单转化",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["MSFT", "AMZN", "GOOGL", "ORCL", "NVDA", "DDOG"],
+        "edge_valid_from": {
+            "upstream": {"NVDA": AI_REGIME_VALID_FROM},
+        },
         "downstream": ["JPM", "WMT", "UNH", "HD", "PG", "CAT", "BAC", "COST"],
         "peers": [
             "CRM", "NOW", "ADBE", "INTU", "PLTR", "DDOG", "WDAY", "ADSK", "PTC",
             "TYL", "FICO", "VEEV", "ROP", "GDDY", "ACN", "IBM", "CTSH", "IT",
-            "ADP", "PAYX", "BR", "CSGP", "TRI", "VRSK", "EFX", "FDS", "MSTR", "TRMB",
+            "ADP", "PAYX", "BR", "CSGP", "TRI", "VRSK", "EFX", "FDS", "TRMB",
             "SNOW", "MDB", "TEAM", "DOCU", "ZM", "EPAM", "PAYC", "DAY", "CDAY",
             "DXC", "CTXS", "SPLK", "RHT", "CERN", "CA", "RHI", "HRB", "NLSN",
         ],
@@ -113,7 +235,12 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     "consumer_internet_media": {
         "label": "互联网平台、电商、数字广告与流媒体",
         "demand_focus": "数字广告投放 ROI、平台 GMV 与订单增速、订阅 ARPU 及流媒体盈利拐点",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["AMZN", "GOOGL", "MSFT", "META", "NVDA", "V", "MA"],
+        "edge_valid_from": {
+            "upstream": {"NVDA": AI_REGIME_VALID_FROM},
+            "peers": {"RDDT": SYMBOL_LISTED_FROM["RDDT"]},
+        },
         "downstream": ["WMT", "PG", "KO", "NKE", "MCD", "COST", "SBUX"],
         "peers": [
             "NFLX", "DIS", "UBER", "DASH", "ABNB", "BKNG", "EXPE", "SHOP", "EBAY",
@@ -128,9 +255,30 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     },
     "power_grid_nuclear": {
         "label": "电力电网、核电、液冷与数据中心能源",
+        "pre_ai_label": "传统公用事业与电力燃气网络",
         "demand_focus": "AI 数据中心电力缺口、变压器/液冷/燃机积压订单、长期核电 PPA 与电网 CapEx",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["FCX", "NUE", "STLD", "CAT", "HON", "ROK", "APH"],
+        "pre_ai_upstream": ["XOM", "CVX", "EQT", "BKR", "GE"],
         "downstream": ["MSFT", "AMZN", "GOOGL", "META", "ORCL", "EQIX", "DLR", "CRWV"],
+        "pre_ai_downstream": ["CAT", "DE", "DOW", "NUE", "WMT", "HD", "PLD"],
+        "edge_valid_from": {
+            "upstream": {"APH": AI_REGIME_VALID_FROM},
+            "downstream": {
+                "MSFT": AI_REGIME_VALID_FROM,
+                "AMZN": AI_REGIME_VALID_FROM,
+                "GOOGL": AI_REGIME_VALID_FROM,
+                "META": AI_REGIME_VALID_FROM,
+                "ORCL": AI_REGIME_VALID_FROM,
+                "EQIX": AI_REGIME_VALID_FROM,
+                "DLR": AI_REGIME_VALID_FROM,
+                "CRWV": SYMBOL_LISTED_FROM["CRWV"],
+            },
+            "peers": {
+                **{_s: AI_REGIME_VALID_FROM for _s in _AI_POWER_INDUSTRIAL_CONVERGENCE_SYMS},
+                "GEV": SYMBOL_LISTED_FROM["GEV"],
+            },
+        },
         "peers": [
             "VRT", "GEV", "ETN", "CEG", "VST", "NRG", "NEE", "PWR", "EME", "FIX",
             "HUBB", "GNRC", "FSLR", "TT", "CARR", "LII", "JCI", "EMR", "SO", "DUK",
@@ -169,8 +317,15 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     "oil_gas": {
         "label": "油气开采、炼化、中游管道与油服",
         "demand_focus": "原油与天然气供需紧平衡、炼厂裂解价差、LNG 出口与中游管输负荷",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["SLB", "HAL", "BKR", "CAT", "NUE", "LIN", "APD"],
         "downstream": ["DAL", "UAL", "DOW", "LYB", "UPS", "FDX", "CEG", "VST"],
+        "edge_valid_from": {
+            "downstream": {
+                "CEG": AI_REGIME_VALID_FROM,
+                "VST": AI_REGIME_VALID_FROM,
+            },
+        },
         "peers": [
             "XOM", "CVX", "COP", "EOG", "OXY", "DVN", "FANG", "APA", "EQT", "EXE",
             "TPL", "SLB", "HAL", "BKR", "MPC", "VLO", "PSX", "KMI", "WMB", "OKE", "TRGP",
@@ -181,8 +336,12 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
     "materials_chemicals": {
         "label": "基础材料、特种化工、金属与包装",
         "demand_focus": "铜/锂/工业气体景气周期、化工装置开工率与价差、下游制造与建筑补库",
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
         "upstream": ["XOM", "CVX", "EQT", "SLB", "CAT", "UNP", "NSC"],
         "downstream": ["CAT", "DE", "TSLA", "GM", "F", "DHI", "PG", "KO", "ETN"],
+        "edge_valid_from": {
+            "downstream": {"ETN": AI_REGIME_VALID_FROM},
+        },
         "peers": [
             "LIN", "APD", "ECL", "SHW", "PPG", "DD", "DOW", "LYB", "CF", "MOS",
             "CTVA", "ALB", "FCX", "NEM", "NUE", "STLD", "IFF", "AVY", "BALL",
@@ -195,9 +354,12 @@ ECOSYSTEM_DEFS: dict[str, dict[str, Any]] = {
         "demand_focus": "跨境与消费支付交易量(TPV)、资本市场成交活跃度、金融数据订阅增速",
         "upstream": ["MSFT", "AMZN", "IBM", "ACN", "PANW", "CRWD"],
         "downstream": ["WMT", "AMZN", "COST", "HD", "BKNG", "UBER", "JPM", "BLK"],
+        "edge_valid_from": {
+            "peers": {"MSTR": MSTR_BTC_TREASURY_VALID_FROM},
+        },
         "peers": [
             "V", "MA", "AXP", "PYPL", "XYZ", "FI", "FISV", "FIS", "GPN", "CPAY",
-            "JKHY", "COIN", "HOOD", "IBKR", "CME", "ICE", "NDAQ", "CBOE", "SPGI",
+            "JKHY", "COIN", "HOOD", "MSTR", "IBKR", "CME", "ICE", "NDAQ", "CBOE", "SPGI",
             "MCO", "MSCI", "SCHW",
             "SOFI", "AFRM", "MKTX", "WU", "DFS", "ADS", "TSS", "ETFC", "NAVI",
         ],
@@ -363,71 +525,279 @@ def _sym_variants(sym: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _norm_as_of_iso(as_of_date: Any) -> str | None:
+    """Normalize optional `as_of_date` (`str` / `date` / `pd.Timestamp`) to `'YYYY-MM-DD'`."""
+    if as_of_date is None:
+        return None
+    if isinstance(as_of_date, pd.Timestamp):
+        return as_of_date.strftime("%Y-%m-%d")
+    if isinstance(as_of_date, dt.date):
+        return as_of_date.isoformat()
+    s = str(as_of_date).strip()
+    if not s:
+        return None
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s[:10]
+
+
+def _compile_eco_edge_tables(cfg: dict[str, Any]) -> tuple[
+    dict[str, list[str]],
+    dict[str, dict[str, str]],
+    dict[str, dict[str, str]],
+]:
+    """Compile full `(all_nodes, valid_from_by_bucket, valid_to_by_bucket)` for an ecosystem config."""
+    all_nodes: dict[str, list[str]] = {}
+    vf_out: dict[str, dict[str, str]] = {}
+    vt_out: dict[str, dict[str, str]] = {}
+
+    raw_vf = cfg.get("edge_valid_from") or {}
+    raw_vt = cfg.get("edge_valid_to") or {}
+
+    for bucket, pre_key, all_key in (
+        ("upstream", "pre_ai_upstream", "all_upstream"),
+        ("downstream", "pre_ai_downstream", "all_downstream"),
+        ("peers", "pre_ai_peers", "all_peers"),
+    ):
+        base_list = [_norm_sym(s) for s in (cfg.get(all_key) or cfg.get(bucket) or []) if _norm_sym(s)]
+        pre_list = [_norm_sym(s) for s in (cfg.get(pre_key) or []) if _norm_sym(s)]
+        merged = list(dict.fromkeys(base_list + pre_list))
+        b_vf: dict[str, str] = {
+            _norm_sym(k): str(v)[:10]
+            for k, v in (raw_vf.get(bucket) or {}).items()
+            if _norm_sym(k) and v
+        }
+        b_vt: dict[str, str] = {
+            _norm_sym(k): str(v)[:10]
+            for k, v in (raw_vt.get(bucket) or {}).items()
+            if _norm_sym(k) and v
+        }
+        # Any node present ONLY in `pre_ai_<bucket>` expires at PRE_AI_REGIME_VALID_TO
+        base_curr_set = {_norm_sym(s) for s in (cfg.get(bucket) or []) if _norm_sym(s)}
+        for ps in pre_list:
+            if ps not in base_curr_set and ps not in b_vt:
+                b_vt[ps] = PRE_AI_REGIME_VALID_TO
+        # Enforce symbol listing floor dates automatically on all edges
+        for s in merged:
+            lf = SYMBOL_LISTED_FROM.get(s)
+            if lf:
+                prev_vf = b_vf.get(s)
+                b_vf[s] = max(prev_vf, lf) if prev_vf else lf
+
+        all_nodes[bucket] = merged
+        vf_out[bucket] = b_vf
+        vt_out[bucket] = b_vt
+
+    return all_nodes, vf_out, vt_out
+
+
+def is_edge_valid_on_date(
+    symbol: str,
+    as_of_iso: str | None,
+    valid_from_map: dict[str, str] | None = None,
+    valid_to_map: dict[str, str] | None = None,
+) -> bool:
+    """Check whether supply-chain node `symbol` is active on `as_of_iso` (`None` => current/latest regime)."""
+    s = _norm_sym(symbol)
+    vf = (valid_from_map or {}).get(s) or SYMBOL_LISTED_FROM.get(s)
+    vt = (valid_to_map or {}).get(s)
+    if as_of_iso is None:
+        return vt is None
+    if vf is not None and as_of_iso < vf:
+        return False
+    if vt is not None and as_of_iso > vt:
+        return False
+    return True
+
+
+def resolve_ecosystem_edges_as_of(
+    eco_key: str,
+    as_of_date: Any = None,
+    *,
+    sc_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return ecosystem metadata & `(upstream, downstream, peers)` strictly gated at `as_of_date`."""
+    as_of_iso = _norm_as_of_iso(as_of_date)
+    ecosystems = (sc_map or {}).get("ecosystems") or ECOSYSTEM_DEFS
+    base_cfg = ECOSYSTEM_DEFS.get(eco_key, {})
+    cfg = ecosystems.get(eco_key) or base_cfg
+    if not cfg:
+        return {"label": eco_key, "demand_focus": "", "upstream": [], "downstream": [], "peers": []}
+
+    # Merge curated date gates if caller supplied an older persisted v1 sc_map lacking edge_valid_from
+    merged_cfg = dict(base_cfg)
+    merged_cfg.update(cfg)
+    if "edge_valid_from" not in cfg and "edge_valid_from" in base_cfg:
+        merged_cfg["edge_valid_from"] = base_cfg["edge_valid_from"]
+    if "edge_valid_to" not in cfg and "edge_valid_to" in base_cfg:
+        merged_cfg["edge_valid_to"] = base_cfg["edge_valid_to"]
+    for pre_k in ("pre_ai_upstream", "pre_ai_downstream", "pre_ai_peers", "pre_ai_label", "ai_regime_valid_from"):
+        if pre_k not in cfg and pre_k in base_cfg:
+            merged_cfg[pre_k] = base_cfg[pre_k]
+
+    all_nodes, vf_map, vt_map = _compile_eco_edge_tables(merged_cfg)
+    ai_cut = str(merged_cfg.get("ai_regime_valid_from") or AI_REGIME_VALID_FROM)[:10]
+    label = str(merged_cfg.get("label", eco_key))
+    if as_of_iso is not None and as_of_iso < ai_cut and merged_cfg.get("pre_ai_label"):
+        label = str(merged_cfg["pre_ai_label"])
+
+    out: dict[str, Any] = {
+        "label": label,
+        "demand_focus": str(merged_cfg.get("demand_focus", "")),
+        "ai_regime_valid_from": ai_cut,
+    }
+    for bucket in ("upstream", "downstream", "peers"):
+        out[bucket] = [
+            s
+            for s in all_nodes[bucket]
+            if is_edge_valid_on_date(s, as_of_iso, vf_map[bucket], vt_map[bucket])
+        ]
+    # Also include pre-AI converged industrial members in industrial_automation peers when as_of_iso < AI_REGIME_VALID_FROM
+    if eco_key == "industrial_automation" and as_of_iso is not None and as_of_iso < AI_REGIME_VALID_FROM:
+        extra_ind = [
+            s for s in _AI_POWER_INDUSTRIAL_CONVERGENCE_SYMS
+            if s not in out["peers"] and is_edge_valid_on_date(s, as_of_iso)
+        ]
+        out["peers"] = out["peers"] + extra_ind
+    elif eco_key == "enterprise_saas" and as_of_iso is not None and as_of_iso < MSTR_BTC_TREASURY_VALID_FROM:
+        if "MSTR" not in out["peers"]:
+            out["peers"] = out["peers"] + ["MSTR"]
+    return out
+
+
+def _resolve_symbol_history_eco(
+    sym_variants: Sequence[str],
+    as_of_iso: str | None,
+    sc_map: dict[str, Any] | None = None,
+) -> str | None:
+    raw_hist = (sc_map or {}).get("symbol_ecosystem_history")
+    for v in sym_variants:
+        if isinstance(raw_hist, dict) and v in raw_hist:
+            ivs = raw_hist[v]
+            for item in ivs:
+                vf = item.get("valid_from") if isinstance(item, dict) else item[0]
+                vt = item.get("valid_to") if isinstance(item, dict) else item[1]
+                ek = item.get("ecosystem") if isinstance(item, dict) else item[2]
+                if as_of_iso is None:
+                    if vt is None:
+                        return str(ek)
+                else:
+                    if (vf is None or as_of_iso >= str(vf)[:10]) and (vt is None or as_of_iso <= str(vt)[:10]):
+                        return str(ek)
+        if v in SYMBOL_ECOSYSTEM_HISTORY:
+            for vf, vt, ek in SYMBOL_ECOSYSTEM_HISTORY[v]:
+                if as_of_iso is None:
+                    if vt is None:
+                        return ek
+                else:
+                    if (vf is None or as_of_iso >= vf) and (vt is None or as_of_iso <= vt):
+                        return ek
+    return None
+
+
+def collect_supply_chain_regime_boundaries(sc_map: dict[str, Any] | None = None) -> list[str]:
+    """Return sorted `'YYYY-MM-DD'` regime transition start dates across all edges and symbol histories."""
+    bounds: set[str] = {AI_REGIME_VALID_FROM, MSTR_BTC_TREASURY_VALID_FROM, *SYMBOL_LISTED_FROM.values()}
+    ecosystems = (sc_map or {}).get("ecosystems") or ECOSYSTEM_DEFS
+
+    def _add_vt_next_day(vt_str: str | None) -> None:
+        if not vt_str:
+            return
+        try:
+            nxt = (pd.Timestamp(str(vt_str)[:10]) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            bounds.add(nxt)
+        except Exception:
+            pass
+
+    for eco_key in set(ECOSYSTEM_DEFS.keys()) | set(ecosystems.keys()):
+        merged_cfg = dict(ECOSYSTEM_DEFS.get(eco_key, {}))
+        merged_cfg.update(ecosystems.get(eco_key) or {})
+        if merged_cfg.get("ai_regime_valid_from"):
+            bounds.add(str(merged_cfg["ai_regime_valid_from"])[:10])
+        _, vf_m, vt_m = _compile_eco_edge_tables(merged_cfg)
+        for b in ("upstream", "downstream", "peers"):
+            for d_s in vf_m[b].values():
+                if d_s:
+                    bounds.add(str(d_s)[:10])
+            for d_s in vt_m[b].values():
+                _add_vt_next_day(d_s)
+
+    for ivs in SYMBOL_ECOSYSTEM_HISTORY.values():
+        for vf, vt, _ek in ivs:
+            if vf:
+                bounds.add(vf)
+            _add_vt_next_day(vt)
+    raw_hist = (sc_map or {}).get("symbol_ecosystem_history")
+    if isinstance(raw_hist, dict):
+        for ivs in raw_hist.values():
+            for item in ivs or []:
+                vf = item.get("valid_from") if isinstance(item, dict) else item[0]
+                vt = item.get("valid_to") if isinstance(item, dict) else item[1]
+                if vf:
+                    bounds.add(str(vf)[:10])
+                _add_vt_next_day(vt)
+    return sorted(b for b in bounds if b)
+
+
 def resolve_symbol_ecosystem(
     symbol: str,
     *,
     company_name: str = "",
     is_etf: bool = False,
     sc_map: dict[str, Any] | None = None,
+    as_of_date: Any = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Resolve any US ticker (in-pool or 14,300+ out-of-pool) to `(ecosystem_key, ecosystem_meta)`.
+    """Resolve any US ticker (in-pool or 14,300+ out-of-pool) to PIT `(ecosystem_key, ecosystem_meta)`.
 
-    Priority:
-      1. Explicit `sc_map["symbol_to_ecosystem"]` if supplied.
-      2. Curated `_CURATED_SYMBOL_TO_ECO` (covers 100% of 514 active + 192 historical pool stocks).
-      3. ETF flag / ETF company-name pattern -> `"etf_broad_sector"` (unless a sector-specific ETF keyword matches).
-      4. Company-name keyword matching across the 22 supply-chain ecosystems.
-      5. Graceful default `"industrial_automation"` / `"enterprise_saas"` -> `"industrial_automation"` if physical, else `"enterprise_saas"`.
+    When `as_of_date` is supplied (`<= 2023-05-31`, etc.), strictly enforces `SYMBOL_ECOSYSTEM_HISTORY`
+    and `edge_valid_from` / `edge_valid_to` so post-2023 AI cross-sector bindings never leak backward.
     """
+    as_of_iso = _norm_as_of_iso(as_of_date)
     ecosystems = (sc_map or {}).get("ecosystems") or ECOSYSTEM_DEFS
     sym_to_eco = (sc_map or {}).get("symbol_to_ecosystem") or _CURATED_SYMBOL_TO_ECO
+    variants = _sym_variants(symbol)
 
-    for v in _sym_variants(symbol):
+    hist_eco = _resolve_symbol_history_eco(variants, as_of_iso, sc_map=sc_map)
+    if hist_eco and (hist_eco in ecosystems or hist_eco in ECOSYSTEM_DEFS):
+        return hist_eco, resolve_ecosystem_edges_as_of(hist_eco, as_of_date=as_of_iso, sc_map=sc_map)
+
+    for v in variants:
         eco_key = sym_to_eco.get(v) or _CURATED_SYMBOL_TO_ECO.get(v)
-        if eco_key and eco_key in ecosystems:
-            return eco_key, ecosystems[eco_key]
+        if eco_key and (eco_key in ecosystems or eco_key in ECOSYSTEM_DEFS):
+            return eco_key, resolve_ecosystem_edges_as_of(eco_key, as_of_date=as_of_iso, sc_map=sc_map)
 
     cname = str(company_name or "").strip()
     cname_l = cname.lower()
 
     if is_etf or (cname and _ETF_NAME_RE.search(cname)):
-        # Sector-specific semi/cloud/energy ETFs can still show broad ETF label cleanly
-        return "etf_broad_sector", ecosystems.get("etf_broad_sector", ECOSYSTEM_DEFS["etf_broad_sector"])
+        return "etf_broad_sector", resolve_ecosystem_edges_as_of("etf_broad_sector", as_of_date=as_of_iso, sc_map=sc_map)
 
     if cname_l:
+        pre_ai_cooling = (
+            as_of_iso is not None
+            and as_of_iso < AI_REGIME_VALID_FROM
+            and any(kw in cname_l for kw in ("cooling", "thermal", "vertiv", "hvac"))
+            and not any(kw in cname_l for kw in ("utility", "utilities", "electric power"))
+        )
+        if pre_ai_cooling:
+            return "industrial_automation", resolve_ecosystem_edges_as_of("industrial_automation", as_of_date=as_of_iso, sc_map=sc_map)
         for eco_key, kws in _KEYWORD_RULES:
             if any(kw in cname_l for kw in kws):
-                if eco_key in ecosystems:
-                    return eco_key, ecosystems[eco_key]
+                if eco_key in ecosystems or eco_key in ECOSYSTEM_DEFS:
+                    return eco_key, resolve_ecosystem_edges_as_of(eco_key, as_of_date=as_of_iso, sc_map=sc_map)
 
     fallback_key = "enterprise_saas"
-    return fallback_key, ecosystems.get(fallback_key, ECOSYSTEM_DEFS[fallback_key])
+    return fallback_key, resolve_ecosystem_edges_as_of(fallback_key, as_of_date=as_of_iso, sc_map=sc_map)
 
 
 def build_supply_chain_map(
     *,
     pool_symbols: Sequence[str] | None = None,
     profile_path: Path | None = None,
+    as_of_date: Any = None,
 ) -> dict[str, Any]:
-    """Build canonical supply-chain graph JSON covering all pool symbols + curated ecosystems.
-
-    Output schema (frozen contract):
-      {
-        "schema_version": "us_supercore.supply_chain_map.v1",
-        "generated_at_utc": "...",
-        "ecosystems": {
-          eco_key: {
-            "label": str,
-            "demand_focus": str,
-            "upstream": list[str],
-            "downstream": list[str],
-            "peers": list[str],
-          },
-          ...
-        },
-        "symbol_to_ecosystem": {sym: eco_key, ...},
-      }
-    """
+    """Build canonical supply-chain graph JSON covering all pool symbols + PIT date-gated ecosystems."""
+    as_of_iso = _norm_as_of_iso(as_of_date)
     profile_map: dict[str, tuple[str, bool]] = {}
     if profile_path is not None and profile_path.is_file():
         try:
@@ -443,18 +813,45 @@ def build_supply_chain_map(
     symbol_to_ecosystem: dict[str, str] = {}
 
     for eco_key, cfg in ECOSYSTEM_DEFS.items():
-        peers_clean = list(dict.fromkeys(_norm_sym(s) for s in cfg["peers"] if _norm_sym(s)))
-        up_clean = list(dict.fromkeys(_norm_sym(s) for s in cfg["upstream"] if _norm_sym(s)))
-        dn_clean = list(dict.fromkeys(_norm_sym(s) for s in cfg["downstream"] if _norm_sym(s)))
-        ecosystems[eco_key] = {
-            "label": str(cfg["label"]),
+        all_nodes, vf_m, vt_m = _compile_eco_edge_tables(cfg)
+        resolved_now = resolve_ecosystem_edges_as_of(eco_key, as_of_date=as_of_iso)
+        eco_entry: dict[str, Any] = {
+            "label": resolved_now["label"],
             "demand_focus": str(cfg["demand_focus"]),
-            "upstream": up_clean,
-            "downstream": dn_clean,
-            "peers": peers_clean,
+            "ai_regime_valid_from": str(cfg.get("ai_regime_valid_from") or AI_REGIME_VALID_FROM),
+            "upstream": resolved_now["upstream"],
+            "downstream": resolved_now["downstream"],
+            "peers": resolved_now["peers"],
+            "all_upstream": all_nodes["upstream"],
+            "all_downstream": all_nodes["downstream"],
+            "all_peers": all_nodes["peers"],
+            "edge_valid_from": {k: v for k, v in vf_m.items() if v},
+            "edge_valid_to": {k: v for k, v in vt_m.items() if v},
         }
-        for s in peers_clean:
-            symbol_to_ecosystem.setdefault(s, eco_key)
+        if cfg.get("pre_ai_label"):
+            eco_entry["pre_ai_label"] = str(cfg["pre_ai_label"])
+        ecosystems[eco_key] = eco_entry
+
+    # Populate symbol_to_ecosystem strictly honoring SYMBOL_ECOSYSTEM_HISTORY as of `as_of_iso`
+    all_curated_syms: set[str] = set()
+    for eco_key, eco_entry in ecosystems.items():
+        for s in eco_entry["peers"]:
+            all_curated_syms.add(s)
+    all_curated_syms.update(SYMBOL_ECOSYSTEM_HISTORY.keys())
+
+    for s in sorted(all_curated_syms):
+        if not is_edge_valid_on_date(s, as_of_iso):
+            continue
+        hist_ek = _resolve_symbol_history_eco([s], as_of_iso)
+        if hist_ek and hist_ek in ecosystems:
+            symbol_to_ecosystem[s] = hist_ek
+            if s not in ecosystems[hist_ek]["peers"]:
+                ecosystems[hist_ek]["peers"].append(s)
+            continue
+        for eco_key, eco_entry in ecosystems.items():
+            if s in eco_entry["peers"]:
+                symbol_to_ecosystem.setdefault(s, eco_key)
+                break
 
     if pool_symbols is not None:
         for raw_sym in pool_symbols:
@@ -462,16 +859,29 @@ def build_supply_chain_map(
             if not s or s in symbol_to_ecosystem:
                 continue
             cname, is_etf = profile_map.get(s, ("", False))
-            eco_key, _ = resolve_symbol_ecosystem(s, company_name=cname, is_etf=is_etf)
+            eco_key, _ = resolve_symbol_ecosystem(s, company_name=cname, is_etf=is_etf, as_of_date=as_of_iso)
             symbol_to_ecosystem[s] = eco_key
             if s not in ecosystems[eco_key]["peers"]:
                 ecosystems[eco_key]["peers"].append(s)
+            if s not in ecosystems[eco_key]["all_peers"]:
+                ecosystems[eco_key]["all_peers"].append(s)
+
+    hist_json = {
+        sym: [
+            {"valid_from": vf, "valid_to": vt, "ecosystem": ek}
+            for vf, vt, ek in ivs
+        ]
+        for sym, ivs in sorted(SYMBOL_ECOSYSTEM_HISTORY.items())
+    }
 
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "ai_regime_valid_from": AI_REGIME_VALID_FROM,
+        "as_of_date": as_of_iso,
         "ecosystems": ecosystems,
         "symbol_to_ecosystem": dict(sorted(symbol_to_ecosystem.items())),
+        "symbol_ecosystem_history": hist_json,
     }
 
 

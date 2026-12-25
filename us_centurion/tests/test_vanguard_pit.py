@@ -667,11 +667,11 @@ def test_daily_refresh_dual_fails_closed_when_long_gate_has_nan_weights(tmp_path
     lgb.LGBMRegressor(n_estimators=4, num_leaves=4, min_child_samples=5, verbose=-1).fit(X_s, y).booster_.save_model(
         str(tmp_models / "vanguard_short_lgb.txt")
     )
-    CatBoostRegressor(iterations=4, depth=2, verbose=0).fit(X_s, y).save_model(str(tmp_models / "vanguard_short_cat.cbm"))
+    CatBoostRegressor(iterations=4, depth=2, verbose=0, allow_writing_files=False).fit(X_s, y).save_model(str(tmp_models / "vanguard_short_cat.cbm"))
     lgb.LGBMRegressor(n_estimators=4, num_leaves=4, min_child_samples=5, verbose=-1).fit(X_l, y).booster_.save_model(
         str(tmp_models / "vanguard_long_lgb.txt")
     )
-    CatBoostRegressor(iterations=4, depth=2, verbose=0).fit(X_l, y).save_model(str(tmp_models / "vanguard_long_cat.cbm"))
+    CatBoostRegressor(iterations=4, depth=2, verbose=0, allow_writing_files=False).fit(X_l, y).save_model(str(tmp_models / "vanguard_long_cat.cbm"))
 
     net_s = tmod.CenturionEventGateNet(len(feats_short), len(mkt_cols), d_model=32, nhead=4, dropout=0.25)
     torch.save({"d_feat": len(feats_short), "d_mkt": len(mkt_cols), "states": [net_s.state_dict()]}, tmp_models / "vanguard_short_gate_5s.pt")
@@ -738,3 +738,69 @@ def test_daily_refresh_dual_fails_closed_when_long_gate_has_nan_weights(tmp_path
             )
     finally:
         rmod.CACHE_DIR, rmod.MODELS_DIR = orig_cache, orig_models
+
+
+def test_vanguard_04_same_bar_arm_intrabar_reversal_and_luld_enrichment(tmp_path: Path) -> None:
+    """[M-5] & [H-7] regression for `04_build_and_train_vanguard.py` & `daily_refresh.py`:
+    1. `simulate_bar_by_bar_stop_and_trail` catches same-bar arm + intra-bar bounce/pullback sweep.
+    2. `enrich_event_panel_with_5m_vwap_grid` & `enrich_event_panel_with_5m_trail_grid` handle LULD 09:45 resumption & unfilled.
+    3. `daily_refresh._resolve_bar_end_0935_entry_px` computes `open_1d * (1 + b1_ret)` when `open_0940` is omitted.
+    """
+    vmod = _load_mod("vanguard_04_m5", US_CENTURION_DIR / "04_build_and_train_vanguard.py")
+    rmod = _load_mod("centurion_dr_m5", US_CENTURION_DIR / "daily_refresh.py")
+
+    # 1. SHORT same-bar arm + green bounce sweep (`bc > bo & bh >= trail_px`):
+    # Entry O=100; Bar 1 O=98.2, L=96.0 (+4% >= 2% arm, giveback=0.5 -> trail_px=98.0), bounces to H=98.8 (>=98.0!),
+    # closes C=98.4? No, test C=98.5 is >=98.0; to test the missed-by-close case, use arm=0.04, giveback=0.25 -> locked=3% -> trail_px=97.0:
+    # Bar 1: O=96.2, L=96.0 (+4% -> trail_px=97.0), rips to H=97.4 (>=97.0!), fades to C=96.6 (bc=96.6 > bo=96.2, bc < 97.0), Bar 2 drops to 88.0!
+    ret_s = vmod.simulate_bar_by_bar_stop_and_trail(
+        np.array([100.0, 96.2, 96.5]),
+        np.array([100.5, 97.4, 96.6]),
+        np.array([96.5, 96.0, 87.5]),
+        np.array([96.8, 96.6, 88.0]),
+        start_idx=0, stop_pct=0.04, trail_arm_pct=0.04, trail_giveback=0.25, side="SHORT",
+    )
+    assert pytest.approx(ret_s, abs=1e-9) == 0.03
+
+    # LONG symmetry: Bar 1 O=103.8, H=104.0 (+4% -> trail_px=103.0), dips to L=102.6 (<=103.0!), closes C=103.4 (bc < bo, bc > 103.0), Bar 2 rallies to 112.0!
+    ret_l = vmod.simulate_bar_by_bar_stop_and_trail(
+        np.array([100.0, 103.8, 103.5]),
+        np.array([103.5, 104.0, 112.5]),
+        np.array([99.5, 102.6, 103.2]),
+        np.array([103.2, 103.4, 112.0]),
+        start_idx=0, stop_pct=0.04, trail_arm_pct=0.04, trail_giveback=0.25, side="LONG",
+    )
+    assert pytest.approx(ret_l, abs=1e-9) == 0.03
+
+    # 2. LULD 09:40 missing -> 09:45 deferred fill vs unfilled in `enrich_event_panel_with_5m_vwap_grid` & `trail_grid`
+    ib_dir = tmp_path / "ib"
+    ib_dir.mkdir()
+    pd.DataFrame([
+        {"date": "20260501 09:35", "open": 100.0, "high": 108.0, "low": 99.8, "close": 108.0, "volume": 50000.0},
+        {"date": "20260501 09:45", "open": 110.0, "high": 110.5, "low": 104.0, "close": 105.0, "volume": 40000.0},
+        {"date": "20260501 15:55", "open": 105.0, "high": 105.2, "low": 104.0, "close": 104.5, "volume": 40000.0},
+    ]).to_csv(ib_dir / "LULD1_5m_raw.csv", index=False)
+    pd.DataFrame([
+        {"date": "20260501 09:35", "open": 100.0, "high": 112.0, "low": 99.8, "close": 112.0, "volume": 50000.0},
+        {"date": "20260501 10:20", "open": 120.0, "high": 121.0, "low": 115.0, "close": 116.0, "volume": 40000.0},
+        {"date": "20260501 15:55", "open": 116.0, "high": 116.5, "low": 114.0, "close": 115.0, "volume": 40000.0},
+    ]).to_csv(ib_dir / "LULD2_5m_raw.csv", index=False)
+
+    ev_in = pd.DataFrame([
+        {"d": "20260501", "sym": "LULD1", "open_0940": 108.0, "vol20": 0.02, "gap_z": 3.2, "rvol5": 2.5, "pre_cnt": 0.0, "is_event_0940": True},
+        {"d": "20260501", "sym": "LULD2", "open_0940": 112.0, "vol20": 0.02, "gap_z": 3.8, "rvol5": 3.0, "pre_cnt": 0.0, "is_event_0940": True},
+    ])
+    enr_vwap = vmod.enrich_event_panel_with_5m_vwap_grid(ev_in, ib_dir, vwap_grid=((0.0, "09:40"),), max_workers=1).set_index("sym")
+    enr_trail = vmod.enrich_event_panel_with_5m_trail_grid(ev_in, ib_dir, trail_grid=((0.0, 0.0),), max_workers=1).set_index("sym")
+    for enr, col in ((enr_vwap, "ret_sh_vwap_0"), (enr_trail, "ret_sh_trail_0")):
+        assert enr.loc["LULD1", "entry_status"] == "filled_0945_luld"
+        assert pytest.approx(float(enr.loc["LULD1", "open_0940"]), abs=1e-6) == 110.0
+        assert pytest.approx(float(enr.loc["LULD1", col]), abs=1e-5) == (1.0 - 104.5 / 110.0)
+        assert enr.loc["LULD2", "entry_status"] == "unfilled"
+        assert bool(enr.loc["LULD2", "is_unfilled"]) is True
+        assert float(enr.loc["LULD2", col]) == 0.0
+
+    # 3. [H-7] Bar-End 09:35 entry price resolution when `open_0940` is omitted in live 09:35 payload
+    px_live = rmod._resolve_bar_end_0935_entry_px({"open_1d": 200.0, "b1_ret": -0.025})
+    assert pytest.approx(px_live, abs=1e-6) == 195.0
+

@@ -261,6 +261,106 @@ def _load_symbol_5m_day(
     return sub
 
 
+def _resolve_bar_end_0935_entry_px(row: pd.Series | dict[str, Any]) -> float:
+    """Resolve `09:35:00 ET` Bar-End entry reference price (`[H-7]`).
+
+    Note: Right-closed 5m bar `"09:35"` spans `[09:30, 09:35) ET`, and `"09:40"` spans `[09:35, 09:40) ET`,
+    so `open_0940` is the `09:35:00 ET` first trade. When live `09:35:05 ET` bars omit `open_0940`,
+    derive `09:35:00 ET` close as `open_1d * (1 + b1_ret)` rather than falling back to stale `09:30` `open_1d`.
+    """
+    for k in ("open_0940", "entry_open_0935", "close_0935"):
+        v = row.get(k)
+        if v is not None and pd.notna(v):
+            fv = float(v)
+            if np.isfinite(fv) and fv > 0.0:
+                return fv
+    op1 = row.get("open_1d")
+    if op1 is not None and pd.notna(op1):
+        fop = float(op1)
+        if np.isfinite(fop) and fop > 0.0:
+            b1 = float(row.get("b1_ret") or 0.0) if pd.notna(row.get("b1_ret")) else 0.0
+            return fop * (1.0 + (b1 if np.isfinite(b1) else 0.0))
+    return 0.0
+
+
+def _reconcile_pool_mkt_b1(
+    day_df: pd.DataFrame,
+    *,
+    target_ymd: str | None = None,
+    apex_cache: Path | None = None,
+    ib_dir: Path | None = None,
+    alpaca_dir: Path | None = None,
+) -> pd.DataFrame:
+    """Align `mkt_b1` & `rel_b1` to active-pool equal-weight `"09:35"` Bar-End `b1_ret` mean (`[H-7]`).
+
+    Matches `01_build_centurion_dataset.py:357` (`ev.groupby("d")["b1_ret"].transform("mean")`).
+    Falls back to `SPY` `09:35` `b1_ret` (or pre-supplied `day_df["mkt_b1"]`) ONLY when valid pool count `< 20`.
+    """
+    if day_df.empty:
+        return day_df
+    out = day_df.copy()
+
+    # 1) Check if caller passed full active-pool 09:35 rows (>= 20 valid symbols) in `day_df`
+    b1_pool_vals: list[float] = []
+    if "b1_ret" in out.columns and "sym" in out.columns:
+        dedup_b1 = out[["sym", "b1_ret"]].drop_duplicates("sym", keep="last")
+        b1_num = pd.to_numeric(dedup_b1["b1_ret"], errors="coerce")
+        valid_b1 = b1_num[np.isfinite(b1_num) & (b1_num.abs() < 0.25)]
+        if len(valid_b1) >= 20:
+            b1_pool_vals = valid_b1.astype(float).tolist()
+
+    # 2) Otherwise, if 5m directories & wide_univ_mask are available (post_close), scan active pool 09:35 bars
+    if len(b1_pool_vals) < 20 and target_ymd and ib_dir is not None and alpaca_dir is not None:
+        mask_cands = []
+        if apex_cache is not None:
+            mask_cands.append(Path(apex_cache) / "wide_univ_mask.parquet")
+        mask_cands.append(US_HUB_V1_DIR / "silver" / "bars_wide" / "wide_univ_mask.parquet")
+        mask_p = next((p for p in mask_cands if p.is_file()), None)
+        if mask_p is not None:
+            try:
+                wm = pd.read_parquet(mask_p)
+                dts_iso = f"{target_ymd[:4]}-{target_ymd[4:6]}-{target_ymd[6:8]}"
+                idx_str = pd.to_datetime(wm.index).strftime("%Y-%m-%d")
+                hits_d = np.where(idx_str == dts_iso)[0]
+                if len(hits_d) > 0:
+                    row_m = wm.iloc[int(hits_d[-1])]
+                    act_syms = [str(s) for s, val in row_m.items() if pd.notna(val) and float(val) > 0]
+                    scanned: list[float] = []
+                    for s in act_syms:
+                        sub5 = _load_symbol_5m_day(s, target_ymd, ib_dir, alpaca_dir)
+                        if sub5 is None or sub5.empty or str(sub5["t"].iloc[0]) != "09:35":
+                            continue
+                        o0 = float(sub5["open"].iloc[0])
+                        c0 = float(sub5["close"].iloc[0])
+                        if np.isfinite(o0) and o0 >= 5.0 and np.isfinite(c0) and c0 > 0.0:
+                            r_b1 = c0 / o0 - 1.0
+                            if np.isfinite(r_b1) and abs(r_b1) < 0.25:
+                                scanned.append(float(r_b1))
+                    if len(scanned) >= 20:
+                        b1_pool_vals = scanned
+            except Exception:
+                pass
+
+    eff_mkt_b1: float | None = None
+    if len(b1_pool_vals) >= 20:
+        eff_mkt_b1 = float(np.mean(b1_pool_vals))
+    elif target_ymd and ib_dir is not None and alpaca_dir is not None:
+        spy5 = _load_symbol_5m_day("SPY", target_ymd, ib_dir, alpaca_dir)
+        if spy5 is not None and not spy5.empty and str(spy5["t"].iloc[0]) == "09:35":
+            so0 = float(spy5["open"].iloc[0])
+            sc0 = float(spy5["close"].iloc[0])
+            if np.isfinite(so0) and so0 > 0.0 and np.isfinite(sc0):
+                eff_mkt_b1 = float(sc0 / so0 - 1.0)
+
+    if eff_mkt_b1 is not None:
+        out["mkt_b1"] = np.float32(eff_mkt_b1)
+        if "b1_ret" in out.columns:
+            b1_s = pd.to_numeric(out["b1_ret"], errors="coerce").fillna(0.0)
+            b60_s = pd.to_numeric(out["beta60"], errors="coerce").fillna(1.0) if "beta60" in out.columns else 1.0
+            out["rel_b1"] = (b1_s - b60_s * eff_mkt_b1).astype(np.float32)
+    return out
+
+
 def _prepare_morning_derived_features(day_df: pd.DataFrame) -> pd.DataFrame:
     df = day_df.copy()
     vol20_s = pd.to_numeric(df["vol20"], errors="coerce").fillna(0.02) if "vol20" in df.columns else pd.Series(0.02, index=df.index)
@@ -446,6 +546,9 @@ def archive_post_close_intraday_signals(
 
         day_df = pd.DataFrame(raw_rows)
         day_df["d"] = dv
+        day_df = _reconcile_pool_mkt_b1(
+            day_df, target_ymd=dv, apex_cache=apex_cache, ib_dir=eff_ib, alpaca_dir=eff_alp
+        )
         day_df = _prepare_morning_derived_features(day_df)
         if "is_event_0940" in day_df.columns:
             ev_df = day_df[day_df["is_event_0940"].fillna(False).astype(bool)].copy()
@@ -474,47 +577,78 @@ def archive_post_close_intraday_signals(
         lg_trail_arm = float(v_meta.get("long_trail_arm_pct", 0.0))
         lg_trail_gb = float(v_meta.get("long_trail_giveback", 0.0))
 
-        m5_metrics: dict[str, dict[str, float]] = {}
+        # 检查当日整体 5m K 线是否已收盘补齐（用于区分“全市场盘中残缺 5m”与“单只标的早盘 LULD 熔断全天停牌”）
+        spy5_chk = _load_symbol_5m_day("SPY", dv, eff_ib, eff_alp)
+        day_session_closed = bool(spy5_chk is not None and not spy5_chk.empty and str(spy5_chk["t"].iloc[-1]) >= min_close_t)
+        sub5_cache: dict[str, pd.DataFrame | None] = {}
         for _, r in ev_df.iterrows():
             sym = str(r["sym"])
-            sub5 = _load_symbol_5m_day(sym, dv, eff_ib, eff_alp)
-            if sub5 is None or len(sub5) < 2:
+            s5 = _load_symbol_5m_day(sym, dv, eff_ib, eff_alp)
+            sub5_cache[sym] = s5
+            if s5 is not None and not s5.empty and str(s5["t"].iloc[-1]) >= min_close_t:
+                day_session_closed = True
+
+        m5_metrics: dict[str, dict[str, Any]] = {}
+        for _, r in ev_df.iterrows():
+            sym = str(r["sym"])
+            sub5 = sub5_cache.get(sym)
+            if sub5 is None or sub5.empty:
                 continue
             ts_arr = sub5["t"].to_numpy()
-            if ts_arr[-1] < min_close_t:
-                continue
-            t_map = {str(tv): idx for idx, tv in enumerate(ts_arr)}
-            if "09:40" not in t_map:
-                continue
-            i940 = t_map["09:40"]
             o_a = sub5["open"].to_numpy(dtype=np.float64)
             h_a = sub5["high"].to_numpy(dtype=np.float64)
             l_a = sub5["low"].to_numpy(dtype=np.float64)
             c_a = sub5["close"].to_numpy(dtype=np.float64)
             v_a = sub5["volume"].to_numpy(dtype=np.float64)
-            if not (np.isfinite(o_a[i940]) and o_a[i940] > 0.0 and np.isfinite(c_a[-1]) and c_a[-1] > 0.0):
+
+            ent_res = b01_mod.resolve_0935_entry_bar(ts_arr, o_a, c_a)
+            if ent_res is None:
+                continue
+            i_ent, ent_px, ent_status = ent_res
+
+            if ent_status == "unfilled" or i_ent < 0:
+                if not day_session_closed or not (np.isfinite(ent_px) and ent_px > 0.0):
+                    continue
+                m5_metrics[sym] = {
+                    "open_0940_m5": float(ent_px),
+                    "entry_status": "unfilled",
+                    "is_unfilled": True,
+                    "raw_0940": 0.0,
+                    "sh_0940_15": 0.0,
+                    "sh_0940_20": 0.0,
+                    "lg_0940_20": 0.0,
+                    "ret_sh_exec": 0.0,
+                    "ret_lg_exec": 0.0,
+                }
+                continue
+
+            if len(sub5) < 2 or ts_arr[-1] < min_close_t:
+                continue
+            if not (np.isfinite(o_a[i_ent]) and o_a[i_ent] > 0.0 and np.isfinite(c_a[-1]) and c_a[-1] > 0.0):
                 continue
             v20 = float(r.get("vol20") if pd.notna(r.get("vol20")) else 0.02)
             stp_15 = max(0.025, 1.5 * v20)
             stp_20 = max(0.025, 2.0 * v20)
-            raw_0940 = float(c_a[-1] / o_a[i940] - 1.0)
-            sh_15 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_15, "short"))
-            sh_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_20, "short"))
-            lg_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_20, "long"))
+            raw_0940 = float(c_a[-1] / o_a[i_ent] - 1.0)
+            sh_15 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_15, "short"))
+            sh_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "short"))
+            lg_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "long"))
             if sh_vwap_arm > 0.0:
-                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i940, stp_20, sh_vwap_arm, sh_vwap_t, "SHORT"))
+                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i_ent, stp_20, sh_vwap_arm, sh_vwap_t, "SHORT"))
             elif sh_trail_arm > 0.0:
-                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i940, stp_20, sh_trail_arm, sh_trail_gb, "SHORT"))
+                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i_ent, stp_20, sh_trail_arm, sh_trail_gb, "SHORT"))
             else:
                 ret_sh_exec = sh_20
             if lg_vwap_arm > 0.0:
-                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i940, stp_20, lg_vwap_arm, lg_vwap_t, "LONG"))
+                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i_ent, stp_20, lg_vwap_arm, lg_vwap_t, "LONG"))
             elif lg_trail_arm > 0.0:
-                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i940, stp_20, lg_trail_arm, lg_trail_gb, "LONG"))
+                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i_ent, stp_20, lg_trail_arm, lg_trail_gb, "LONG"))
             else:
                 ret_lg_exec = lg_20
             m5_metrics[sym] = {
-                "open_0940_m5": float(o_a[i940]),
+                "open_0940_m5": float(o_a[i_ent]),
+                "entry_status": str(ent_status),
+                "is_unfilled": False,
                 "raw_0940": raw_0940,
                 "sh_0940_15": sh_15,
                 "sh_0940_20": sh_20,
@@ -537,6 +671,8 @@ def archive_post_close_intraday_signals(
         for col_k in ("raw_0940", "sh_0940_15", "sh_0940_20", "lg_0940_20", "ret_sh_exec", "ret_lg_exec"):
             ev_done[col_k] = ev_done["sym"].map(lambda s, k=col_k: m5_metrics[s][k]).astype(np.float64)
         ev_done["open_0940"] = ev_done["sym"].map(lambda s: m5_metrics[s]["open_0940_m5"]).astype(np.float64)
+        ev_done["entry_status"] = ev_done["sym"].map(lambda s: str(m5_metrics[s]["entry_status"]))
+        ev_done["is_unfilled"] = ev_done["sym"].map(lambda s: bool(m5_metrics[s]["is_unfilled"]))
 
         # 1) 增量追加 centurion_intraday_signals.parquet
         c_meta_p = m_dir / "centurion_live_meta.json"
@@ -1217,6 +1353,7 @@ def run_morning_0935(
             if "prev_feature_date" not in day_df.columns or day_df["prev_feature_date"].isna().any():
                 raise ValueError("bars_json 缺少 prev_feature_date，无法确认 T-1 日线特征完整")
         day_df["d"] = target_d
+        day_df = _reconcile_pool_mkt_b1(day_df)
     else:
         ev_all = pd.read_parquet(ev_p)
         avail_dates = sorted(ev_all["d"].astype(str).unique())
@@ -1348,9 +1485,7 @@ def run_morning_0935(
 
             trig = day_df[day_df["c_s1"] | day_df["c_s2"] | day_df["c_s3"]].sort_values("prio", ascending=False)
             for _, r in trig.iterrows():
-                px = float(r.get("open_0940") or r.get("open_1d") or 0.0)
-                if px <= 0 and "open_1d" in r:
-                    px = float(r["open_1d"]) * (1.0 + float(r.get("b1_ret") or 0.0))
+                px = _resolve_bar_end_0935_entry_px(r)
                 stop_pct = round(max(2.5, 200.0 * float(r["vol20"])), 2)
                 legs = "+".join(
                     t
@@ -1450,9 +1585,7 @@ def run_morning_0935(
             raw_items: list[dict[str, Any]] = []
             m_sh = masks["c_short"] & (day_df["ml_z_short"] >= ml_thr_sh)
             for idx, r in day_df.loc[m_sh].iterrows():
-                px = float(r.get("open_0940") or r.get("open_1d") or 0.0)
-                if px <= 0 and "open_1d" in r:
-                    px = float(r["open_1d"]) * (1.0 + float(r.get("b1_ret") or 0.0))
+                px = _resolve_bar_end_0935_entry_px(r)
                 stop_pct = round(max(2.5, 200.0 * float(r["vol20"])), 2)
                 mz = float(r["ml_z_short"])
                 pr = float(abs(r["gap_z"]) * (1.0 + min(1.0, max(0.0, -float(r.get("pre_qmin", 0.0))))) * (1.0 + 0.4 * min(3.0, max(-1.0, mz))))
@@ -1495,9 +1628,7 @@ def run_morning_0935(
                 is_catrev = long_mode == "s_long_catrev"
                 m_lg = masks["c_s_long" if is_catrev else "c_l_dip"] & (day_df["ml_z_long"] >= ml_thr_lg)
                 for idx, r in day_df.loc[m_lg].iterrows():
-                    px = float(r.get("open_0940") or r.get("open_1d") or 0.0)
-                    if px <= 0 and "open_1d" in r:
-                        px = float(r["open_1d"]) * (1.0 + float(r.get("b1_ret") or 0.0))
+                    px = _resolve_bar_end_0935_entry_px(r)
                     stop_pct = round(max(2.5, 200.0 * float(r["vol20"])), 2)
                     mz = float(r["ml_z_long"])
                     b1_v = max(0.0, min(0.10, float(r.get("b1_ret", 0.0))))

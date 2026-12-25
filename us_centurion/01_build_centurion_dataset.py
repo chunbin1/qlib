@@ -51,6 +51,35 @@ LAGGED_PANEL_COLS = [
 ]
 
 
+def resolve_0935_entry_bar(
+    t_arr: list[str] | np.ndarray,
+    o_arr: np.ndarray,
+    c_arr: np.ndarray,
+) -> tuple[int, float, str] | None:
+    """Resolve post-09:35 entry bar index & price under Bar-End 5m semantics (`[H-7]` / `[M-5]`).
+
+    - `"09:40"` (`[09:35, 09:40) ET`) present -> `09:35:00 ET` fill (`"filled_0940"`).
+    - `"09:35"` present & `"09:40"` absent (5m LULD pause) -> if `"09:45"` (`[09:40, 09:45) ET`) resumes,
+      defer fill to `"09:45"` open (`"filled_0945_luld"`); else mark cancelled `"unfilled"`.
+    """
+    t_idx = {str(tv): idx for idx, tv in enumerate(t_arr)}
+    if "09:40" in t_idx:
+        i40 = t_idx["09:40"]
+        px40 = float(o_arr[i40])
+        if np.isfinite(px40) and px40 > 0.0:
+            return i40, px40, "filled_0940"
+    if "09:35" not in t_idx:
+        return None
+    if "09:45" in t_idx:
+        i45 = t_idx["09:45"]
+        px45 = float(o_arr[i45])
+        if np.isfinite(px45) and px45 > 0.0:
+            return i45, px45, "filled_0945_luld"
+    i35 = t_idx["09:35"]
+    px_ref = float(c_arr[i35]) if (np.isfinite(c_arr[i35]) and float(c_arr[i35]) > 0.0) else float(o_arr[i35])
+    return -1, px_ref, "unfilled"
+
+
 def simulate_bar_by_bar_stop(
     o_arr: np.ndarray,
     h_arr: np.ndarray,
@@ -346,7 +375,7 @@ def main() -> None:
                 continue
 
             ts = grp["t"].values
-            if len(ts) < 2 or ts[0] != "09:35":
+            if len(ts) < 1 or ts[0] != "09:35":
                 continue
             o_a = grp["open"].values
             h_a = grp["high"].values
@@ -356,18 +385,26 @@ def main() -> None:
             if o_a[0] < 5.0:
                 continue
 
-            t_idx = {t_val: idx for idx, t_val in enumerate(ts)}
-            if "09:40" not in t_idx:
+            ent_res = resolve_0935_entry_bar(ts, o_a, c_a)
+            if ent_res is None:
                 continue
-            i940 = t_idx["09:40"]
-            i945 = t_idx.get("09:45", i940)
-            i950 = t_idx.get("09:50", i945)
-            i1000 = t_idx.get("10:00", i950)
-            i1005 = t_idx.get("10:05", i1000)
+            i_ent, ent_px, ent_status = ent_res
+
+            def _last_idx_le(cutoff_t: str) -> int:
+                hits_le = np.where(ts <= cutoff_t)[0]
+                return int(hits_le[-1]) if len(hits_le) > 0 else 0
+
+            t_idx = {t_val: idx for idx, t_val in enumerate(ts)}
+            i945 = t_idx.get("09:45", _last_idx_le("09:45"))
+            i950 = t_idx.get("09:50", _last_idx_le("09:50"))
+            i1000 = t_idx.get("10:00", _last_idx_le("10:00"))
+            i1005 = t_idx.get("10:05", _last_idx_le("10:05"))
 
             av5 = v5_avg_map.get(dv, np.nan)
             rvol5 = float(v_a[0] / av5) if (np.isfinite(av5) and av5 > 0) else 1.0
             b1_ret = float(c_a[0] / o_a[0] - 1.0)
+            if abs(b1_ret) >= 0.25:
+                continue
             cloc5 = float((c_a[0] - l_a[0]) / (h_a[0] - l_a[0] + 1e-9))
 
             h15 = float(np.max(h_a[: i945 + 1]))
@@ -381,24 +418,31 @@ def main() -> None:
             b6_ret = float(c_a[i1000] / o_a[0] - 1.0)
             cloc30 = float((c_a[i1000] - l30) / (h30 - l30 + 1e-9))
 
-            raw_0940 = float(c_a[-1] / o_a[i940] - 1.0)
-            raw_0950 = float(c_a[-1] / o_a[i950] - 1.0)
-            raw_1005 = float(c_a[-1] / o_a[i1005] - 1.0)
-            if abs(b1_ret) >= 0.25:
-                continue
-
             stp_15 = max(0.025, 1.5 * float(v20))
             stp_20 = max(0.025, 2.0 * float(v20))
-            sh_0940_15 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_15, "short")
-            sh_0940_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_20, "short")
-            lg_0940_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i940, stp_20, "long")
-            sh_0950_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i950, stp_20, "short")
-            lg_0950_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i950, stp_20, "long")
-            sh_1005_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i1005, stp_20, "short")
-            lg_1005_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i1005, stp_20, "long")
+            if ent_status == "unfilled" or i_ent < 0:
+                raw_0940 = 0.0
+                sh_0940_15 = 0.0
+                sh_0940_20 = 0.0
+                lg_0940_20 = 0.0
+            else:
+                raw_0940 = float(c_a[-1] / o_a[i_ent] - 1.0)
+                sh_0940_15 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_15, "short")
+                sh_0940_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "short")
+                lg_0940_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "long")
+
+            has_0950 = "09:50" in t_idx
+            has_1005 = "10:05" in t_idx
+            raw_0950 = float(c_a[-1] / o_a[i950] - 1.0) if has_0950 else 0.0
+            raw_1005 = float(c_a[-1] / o_a[i1005] - 1.0) if has_1005 else 0.0
+            sh_0950_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i950, stp_20, "short") if has_0950 else 0.0
+            lg_0950_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i950, stp_20, "long") if has_0950 else 0.0
+            sh_1005_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i1005, stp_20, "short") if has_1005 else 0.0
+            lg_1005_20 = simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i1005, stp_20, "long") if has_1005 else 0.0
 
             out.append((
-                dv, sym, float(op), float(o_a[i940]), float(pc), float(gap), float(v20), float(a14 if np.isfinite(a14) else v20),
+                dv, sym, float(op), float(ent_px), ent_status, bool(ent_status == "unfilled"),
+                float(pc), float(gap), float(v20), float(a14 if np.isfinite(a14) else v20),
                 float(d20), float(b60 if np.isfinite(b60) else 1.0),
                 rvol5, cloc5, b1_ret, cloc15, rng15, b3_ret, cloc30, b6_ret,
                 raw_0940, raw_0950, raw_1005,
@@ -411,7 +455,8 @@ def main() -> None:
         all_rows = [r for sub in ex.map(_scan_5m_symbol, pit_syms) for r in sub]
 
     cols = [
-        "d", "sym", "open_1d", "open_0940", "prev_c", "gap", "vol20", "atr14", "dv20", "beta60",
+        "d", "sym", "open_1d", "open_0940", "entry_status", "is_unfilled",
+        "prev_c", "gap", "vol20", "atr14", "dv20", "beta60",
         "rvol5", "cloc5", "b1_ret", "cloc15", "rng15", "b3_ret", "cloc30", "b6_ret",
         "raw_0940", "raw_0950", "raw_1005",
         "sh_0940_15", "sh_0940_20", "lg_0940_20", "sh_0950_20", "lg_0950_20", "sh_1005_20", "lg_1005_20",
@@ -448,7 +493,11 @@ def main() -> None:
     ev["rel_b1"] = (ev["b1_ret"] - ev["beta60"] * ev["mkt_b1"]).astype(np.float32)
     ev["rel_b3"] = (ev["b3_ret"] - ev["beta60"] * ev["mkt_b3"]).astype(np.float32)
     ev["rel_b6"] = (ev["b6_ret"] - ev["beta60"] * ev["mkt_b6"]).astype(np.float32)
-    ev["y_ex_0940"] = (ev["raw_0940"] - ev["beta60"] * ev["mkt_0940"]).astype(np.float32)
+    ev["y_ex_0940"] = np.where(
+        ev["is_unfilled"],
+        0.0,
+        ev["raw_0940"] - ev["beta60"] * ev["mkt_0940"],
+    ).astype(np.float32)
     ev["y_ex_0950"] = (ev["raw_0950"] - ev["beta60"] * ev["mkt_0950"]).astype(np.float32)
     ev["y_ex_1005"] = (ev["raw_1005"] - ev["beta60"] * ev["mkt_1005"]).astype(np.float32)
 

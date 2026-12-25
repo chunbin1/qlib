@@ -29,6 +29,7 @@ from us_supercore.experiments.stage5_supercore_colab import (
     build_expanding_folds,
     resolve_stage5_feature_specs_is_only,
     shift_stock_panel_d1_for_intraday,
+    split_purged_inner_train_val,
 )
 
 
@@ -200,4 +201,37 @@ def test_run_remote_stage5_training_synthetic_smoke(tmp_path: Path, monkeypatch:
         for sd in ck["state_dicts"]:
             for v in sd.values():
                 assert torch.isfinite(v).all()
+
+
+def test_h2_inner_purge_never_falls_back_to_zero_days() -> None:
+    """[H-2] Adversarial regression: inner train/val split MUST NEVER degrade to 0-day purge (`all_tr_t[:-n_val]`)."""
+    # 1. Under-sized fold (< emb_td + 80): e.g. 120 or 121 days for H=40 (emb_td=42, min required = 122)
+    assert split_purged_inner_train_val(list(range(121)), EMBARGO_H40_TD) is None
+    assert split_purged_inner_train_val(list(range(101)), EMBARGO_H20_TD) is None
+
+    # 2. Exact tight regime that previously hit `else: all_tr_t[:-n_val]` 0-day purge fallback!
+    # For N=125, emb_td=42: raw n_val = max(30, int(125*0.15)) = 30 -> 125 - 30 - 42 = 53 < 60!
+    # Fixed helper adaptively shrinks n_val to 23 (125 - 42 - 60) while keeping va_t[0] - tr_t[-1] == 43 > 42!
+    res_tight = split_purged_inner_train_val(list(range(125)), EMBARGO_H40_TD)
+    assert res_tight is not None
+    tr_t, va_t = res_tight
+    assert len(tr_t) == 60
+    assert len(va_t) == 23
+    assert int(va_t[0]) - int(tr_t[-1]) == EMBARGO_H40_TD + 1 > EMBARGO_H40_TD
+
+    # 3. Minimum boundary N = emb_td + 80 (122 for H=40, 102 for H=20)
+    for emb in (EMBARGO_H20_TD, EMBARGO_H40_TD):
+        res_min = split_purged_inner_train_val(list(range(emb + 80)), emb)
+        assert res_min is not None
+        tr_m, va_m = res_min
+        assert len(tr_m) == 60 and len(va_m) == 20
+        assert int(va_m[0]) - int(tr_m[-1]) > emb
+
+    # 4. Sparse / non-contiguous valid trading days only widen the trading-day purge gap
+    sparse_days = [t * 2 for t in range(130)]
+    res_sp = split_purged_inner_train_val(sparse_days, EMBARGO_H40_TD)
+    assert res_sp is not None
+    tr_sp, va_sp = res_sp
+    assert int(va_sp[0]) - int(tr_sp[-1]) > EMBARGO_H40_TD
+
 

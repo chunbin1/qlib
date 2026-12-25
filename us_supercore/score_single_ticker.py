@@ -254,6 +254,7 @@ def _build_live_fundamental_block(
         company_name=profile.get("company_name", ""),
         is_etf=bool(profile.get("is_etf", False)),
         sc_map=sc_map,
+        as_of_date=eff_iso,
     )
 
     # Read peer PIT SEC demand raw metrics strictly on valid_target_ts (read-only!)
@@ -377,12 +378,15 @@ def _build_live_fundamental_block(
     cname_lookup = _lookup_profiles_batch(raw_dir, rel_syms_all)
 
     supply_chain: dict[str, list[dict[str, Any]]] = {"downstream": [], "upstream": [], "peers": []}
+    filter_to_listed_pool = len(eff_feat_map) >= 20
     for bucket in ("downstream", "upstream", "peers"):
         nodes: list[dict[str, Any]] = []
         seen: set[str] = set()
         for raw_s in eco_meta.get(bucket) or []:
             s = str(raw_s).strip().upper()
             if not s or s == sym or s in seen:
+                continue
+            if filter_to_listed_pool and s not in eff_sc_map and s not in eff_feat_map:
                 continue
             seen.add(s)
             sc_i = eff_sc_map.get(s) or {}

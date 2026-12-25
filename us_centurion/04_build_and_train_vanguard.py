@@ -209,6 +209,35 @@ def cost_aware_topk_loss(
     return -(mean_r / std_r) - 2.0 * mean_r - 0.5 * ic_mean
 
 
+def resolve_0935_entry_bar(
+    t_arr: Sequence[str] | np.ndarray,
+    o_arr: np.ndarray,
+    c_arr: np.ndarray,
+) -> tuple[int, float, str] | None:
+    """Resolve post-09:35 entry bar index & price under right-closed (Bar-End) 5m semantics and LULD pauses.
+
+    - `"09:40"` Bar-End (`[09:35, 09:40) ET`) present -> normal `09:35:00 ET` fill (`"filled_0940"`).
+    - `"09:35"` present & `"09:40"` missing (5m LULD pause) -> if `"09:45"` (`[09:40, 09:45) ET`) resumes,
+      defer fill to `"09:45"` open (`"filled_0945_luld"`); else mark cancelled `"unfilled"` (`entry_idx = -1`).
+    """
+    t_idx = {str(tv): idx for idx, tv in enumerate(t_arr)}
+    if "09:40" in t_idx:
+        i40 = t_idx["09:40"]
+        px40 = float(o_arr[i40])
+        if np.isfinite(px40) and px40 > 0.0:
+            return i40, px40, "filled_0940"
+    if "09:35" not in t_idx:
+        return None
+    if "09:45" in t_idx:
+        i45 = t_idx["09:45"]
+        px45 = float(o_arr[i45])
+        if np.isfinite(px45) and px45 > 0.0:
+            return i45, px45, "filled_0945_luld"
+    i35 = t_idx["09:35"]
+    px_ref = float(c_arr[i35]) if (np.isfinite(c_arr[i35]) and float(c_arr[i35]) > 0.0) else float(o_arr[i35])
+    return -1, px_ref, "unfilled"
+
+
 def simulate_bar_by_bar_stop_and_trail(
     o_arr: np.ndarray,
     h_arr: np.ndarray,
@@ -260,10 +289,15 @@ def simulate_bar_by_bar_stop_and_trail(
                 if peak_gain >= float(trail_arm_pct):
                     armed = True
                     locked_gain = peak_gain * (1.0 - float(trail_giveback))
-                    trail_px = ent * (1.0 - locked_gain)
-                    if bc >= trail_px:
-                        ex = bc
-                        break
+                    cand_trail = ent * (1.0 - locked_gain)
+                    if cand_trail < trail_px:
+                        trail_px = cand_trail
+                        if bc >= trail_px:
+                            ex = bc
+                            break
+                        if bc > bo and bh >= trail_px:
+                            ex = trail_px
+                            break
         return -(ex / ent - 1.0)
 
     stop_px = ent * (1.0 - float(stop_pct))
@@ -289,10 +323,15 @@ def simulate_bar_by_bar_stop_and_trail(
             if peak_gain >= float(trail_arm_pct):
                 armed = True
                 locked_gain = peak_gain * (1.0 - float(trail_giveback))
-                trail_px = ent * (1.0 + locked_gain)
-                if bc <= trail_px:
-                    ex = bc
-                    break
+                cand_trail = ent * (1.0 + locked_gain)
+                if cand_trail > trail_px:
+                    trail_px = cand_trail
+                    if bc <= trail_px:
+                        ex = bc
+                        break
+                    if bc < bo and bl <= trail_px:
+                        ex = trail_px
+                        break
     return ex / ent - 1.0
 
 
@@ -522,6 +561,17 @@ def enrich_event_panel_with_5m_vwap_grid(
     sh_cols = {k: sh_base.copy() for k in range(len(vwap_grid))}
     lg_cols = {k: lg_base.copy() for k in range(len(vwap_grid))}
 
+    open_0940_base = (
+        ev["open_0940"].to_numpy(dtype=np.float64).copy()
+        if "open_0940" in ev.columns
+        else np.full(len(ev), np.nan, dtype=np.float64)
+    )
+    entry_status_col = (
+        ev["entry_status"].astype(str).to_numpy(dtype=object).copy()
+        if "entry_status" in ev.columns
+        else np.full(len(ev), "filled_0940", dtype=object)
+    )
+
     sym_groups: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
     for sym, grp in ev.groupby("sym", sort=False):
         sym_groups.append(
@@ -535,7 +585,7 @@ def enrich_event_panel_with_5m_vwap_grid(
 
     alp_dir = alpaca_5m_dir if alpaca_5m_dir is not None else (ib_5m_dir.parent / "alpaca")
 
-    def _scan_one(item: tuple[str, np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    def _scan_one(item: tuple[str, np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
         sym, row_idxs, d_arr, stp_arr = item
         p = ib_5m_dir / f"{sym}_5m_raw.csv"
         if not p.is_file():
@@ -563,20 +613,25 @@ def enrich_event_panel_with_5m_vwap_grid(
         bdf["d"] = bdf["date"].str.slice(0, 8)
         bdf["t"] = bdf["date"].str.slice(9, 14)
 
-        bars_by_d: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = {}
+        bars_by_d: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, str]] = {}
         for dv, g in bdf.groupby("d", sort=False):
             t_a = g["t"].to_numpy()
-            i940_hits = np.where(t_a == "09:40")[0]
-            if len(i940_hits) == 0:
+            oa_g = g["open"].to_numpy(dtype=np.float64)
+            ca_g = g["close"].to_numpy(dtype=np.float64)
+            ent_res = resolve_0935_entry_bar(t_a, oa_g, ca_g)
+            if ent_res is None:
                 continue
+            i_ent, ent_px, ent_st = ent_res
             bars_by_d[str(dv)] = (
-                g["open"].to_numpy(dtype=np.float64),
+                oa_g,
                 g["high"].to_numpy(dtype=np.float64),
                 g["low"].to_numpy(dtype=np.float64),
-                g["close"].to_numpy(dtype=np.float64),
+                ca_g,
                 g["volume"].to_numpy(dtype=np.float64),
                 t_a,
-                int(i940_hits[0]),
+                int(i_ent),
+                float(ent_px),
+                str(ent_st),
             )
         if not bars_by_d:
             return None
@@ -584,21 +639,35 @@ def enrich_event_panel_with_5m_vwap_grid(
         n_g = len(vwap_grid)
         sh_mat = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
         lg_mat = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
+        ent_px_arr = np.full(len(row_idxs), np.nan, dtype=np.float64)
+        ent_st_arr = np.full(len(row_idxs), "", dtype=object)
         for loc_i, (dv, stp) in enumerate(zip(d_arr, stp_arr)):
             ohlcv = bars_by_d.get(str(dv))
             if ohlcv is None:
                 continue
-            oa, ha, la, ca, va, ta, i940 = ohlcv
-            for gk, (arm, min_t) in enumerate(vwap_grid):
-                sh_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_vwap(oa, ha, la, ca, va, ta, i940, float(stp), arm, min_t, "SHORT")
-                lg_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_vwap(oa, ha, la, ca, va, ta, i940, float(stp), arm, min_t, "LONG")
-        return row_idxs, sh_mat, lg_mat
+            oa, ha, la, ca, va, ta, i_ent, ent_px, ent_st = ohlcv
+            ent_px_arr[loc_i] = ent_px
+            ent_st_arr[loc_i] = ent_st
+            if ent_st == "unfilled" or i_ent < 0:
+                sh_mat[loc_i, :] = 0.0
+                lg_mat[loc_i, :] = 0.0
+            else:
+                for gk, (arm, min_t) in enumerate(vwap_grid):
+                    sh_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_vwap(oa, ha, la, ca, va, ta, i_ent, float(stp), arm, min_t, "SHORT")
+                    lg_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_vwap(oa, ha, la, ca, va, ta, i_ent, float(stp), arm, min_t, "LONG")
+        return row_idxs, sh_mat, lg_mat, ent_px_arr, ent_st_arr
 
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
         for res in pool.map(_scan_one, sym_groups):
             if res is None:
                 continue
-            r_idx, sh_m, lg_m = res
+            r_idx, sh_m, lg_m, ent_px_arr, ent_st_arr = res
+            ok_px = np.isfinite(ent_px_arr)
+            if ok_px.any():
+                open_0940_base[r_idx[ok_px]] = ent_px_arr[ok_px]
+            for k_loc, st_v in enumerate(ent_st_arr):
+                if st_v:
+                    entry_status_col[r_idx[k_loc]] = st_v
             for gk in range(len(vwap_grid)):
                 v_sh = sh_m[:, gk]
                 ok_sh = np.isfinite(v_sh)
@@ -608,6 +677,11 @@ def enrich_event_panel_with_5m_vwap_grid(
                 ok_lg = np.isfinite(v_lg)
                 if ok_lg.any():
                     lg_cols[gk][r_idx[ok_lg]] = v_lg[ok_lg]
+
+    if "open_0940" in ev.columns or np.isfinite(open_0940_base).any():
+        ev["open_0940"] = open_0940_base
+    ev["entry_status"] = entry_status_col.astype(str)
+    ev["is_unfilled"] = (ev["entry_status"] == "unfilled")
 
     for gk in range(len(vwap_grid)):
         ev[f"ret_sh_vwap_{gk}"] = sh_cols[gk]
@@ -652,6 +726,17 @@ def enrich_event_panel_with_5m_trail_grid(
     sh_cols = {k: sh_base.copy() for k in range(len(trail_grid))}
     lg_cols = {k: lg_base.copy() for k in range(len(trail_grid))}
 
+    open_0940_base = (
+        ev["open_0940"].to_numpy(dtype=np.float64).copy()
+        if "open_0940" in ev.columns
+        else np.full(len(ev), np.nan, dtype=np.float64)
+    )
+    entry_status_col = (
+        ev["entry_status"].astype(str).to_numpy(dtype=object).copy()
+        if "entry_status" in ev.columns
+        else np.full(len(ev), "filled_0940", dtype=object)
+    )
+
     sym_groups: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
     for sym, grp in ev.groupby("sym", sort=False):
         sym_groups.append(
@@ -665,7 +750,7 @@ def enrich_event_panel_with_5m_trail_grid(
 
     alp_dir = alpaca_5m_dir if alpaca_5m_dir is not None else (ib_5m_dir.parent / "alpaca")
 
-    def _scan_one(item: tuple[str, np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    def _scan_one(item: tuple[str, np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
         sym, row_idxs, d_arr, stp_arr = item
         p = ib_5m_dir / f"{sym}_5m_raw.csv"
         if not p.is_file():
@@ -685,21 +770,30 @@ def enrich_event_panel_with_5m_trail_grid(
             return None
         bdf = bdf.loc[m_d].copy()
         t_s = bdf["date"].str.slice(9, 14)
-        m_t = (t_s >= "09:40") & (t_s <= "15:55")
+        m_t = (t_s >= "09:35") & (t_s <= "15:55")
         if not m_t.any():
             return None
         bdf = bdf.loc[m_t].copy()
         bdf["d"] = bdf["date"].str.slice(0, 8)
+        bdf["t"] = bdf["date"].str.slice(9, 14)
 
-        bars_by_d: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        bars_by_d: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, str]] = {}
         for dv, g in bdf.groupby("d", sort=False):
-            if str(g["date"].iloc[0])[9:14] != "09:40":
+            t_a = g["t"].to_numpy()
+            oa_g = g["open"].to_numpy(dtype=np.float64)
+            ca_g = g["close"].to_numpy(dtype=np.float64)
+            ent_res = resolve_0935_entry_bar(t_a, oa_g, ca_g)
+            if ent_res is None:
                 continue
+            i_ent, ent_px, ent_st = ent_res
             bars_by_d[str(dv)] = (
-                g["open"].to_numpy(dtype=np.float64),
+                oa_g,
                 g["high"].to_numpy(dtype=np.float64),
                 g["low"].to_numpy(dtype=np.float64),
-                g["close"].to_numpy(dtype=np.float64),
+                ca_g,
+                int(i_ent),
+                float(ent_px),
+                str(ent_st),
             )
         if not bars_by_d:
             return None
@@ -707,21 +801,35 @@ def enrich_event_panel_with_5m_trail_grid(
         n_g = len(trail_grid)
         sh_mat = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
         lg_mat = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
+        ent_px_arr = np.full(len(row_idxs), np.nan, dtype=np.float64)
+        ent_st_arr = np.full(len(row_idxs), "", dtype=object)
         for loc_i, (dv, stp) in enumerate(zip(d_arr, stp_arr)):
             ohlc = bars_by_d.get(str(dv))
             if ohlc is None:
                 continue
-            oa, ha, la, ca = ohlc
-            for gk, (arm, gb) in enumerate(trail_grid):
-                sh_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_trail(oa, ha, la, ca, 0, float(stp), arm, gb, "SHORT")
-                lg_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_trail(oa, ha, la, ca, 0, float(stp), arm, gb, "LONG")
-        return row_idxs, sh_mat, lg_mat
+            oa, ha, la, ca, i_ent, ent_px, ent_st = ohlc
+            ent_px_arr[loc_i] = ent_px
+            ent_st_arr[loc_i] = ent_st
+            if ent_st == "unfilled" or i_ent < 0:
+                sh_mat[loc_i, :] = 0.0
+                lg_mat[loc_i, :] = 0.0
+            else:
+                for gk, (arm, gb) in enumerate(trail_grid):
+                    sh_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_trail(oa, ha, la, ca, i_ent, float(stp), arm, gb, "SHORT")
+                    lg_mat[loc_i, gk] = simulate_bar_by_bar_stop_and_trail(oa, ha, la, ca, i_ent, float(stp), arm, gb, "LONG")
+        return row_idxs, sh_mat, lg_mat, ent_px_arr, ent_st_arr
 
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
         for res in pool.map(_scan_one, sym_groups):
             if res is None:
                 continue
-            r_idx, sh_m, lg_m = res
+            r_idx, sh_m, lg_m, ent_px_arr, ent_st_arr = res
+            ok_px = np.isfinite(ent_px_arr)
+            if ok_px.any():
+                open_0940_base[r_idx[ok_px]] = ent_px_arr[ok_px]
+            for k_loc, st_v in enumerate(ent_st_arr):
+                if st_v:
+                    entry_status_col[r_idx[k_loc]] = st_v
             for gk in range(len(trail_grid)):
                 v_sh = sh_m[:, gk]
                 ok_sh = np.isfinite(v_sh)
@@ -731,6 +839,11 @@ def enrich_event_panel_with_5m_trail_grid(
                 ok_lg = np.isfinite(v_lg)
                 if ok_lg.any():
                     lg_cols[gk][r_idx[ok_lg]] = v_lg[ok_lg]
+
+    if "open_0940" in ev.columns or np.isfinite(open_0940_base).any():
+        ev["open_0940"] = open_0940_base
+    ev["entry_status"] = entry_status_col.astype(str)
+    ev["is_unfilled"] = (ev["entry_status"] == "unfilled")
 
     for gk in range(len(trail_grid)):
         ev[f"ret_sh_trail_{gk}"] = sh_cols[gk]
@@ -753,7 +866,14 @@ def enrich_event_panel_with_5m_trail_grid(
 def _daily_net_sharpe(df: pd.DataFrame, ret_col: str, slip_rt: float = SLIP_RT_2X) -> tuple[float, float, int]:
     if df.empty or ret_col not in df.columns:
         return -999.0, 0.0, 0
-    net = df[ret_col].to_numpy(dtype=np.float64) - float(slip_rt)
+    if "is_unfilled" in df.columns:
+        unfilled = df["is_unfilled"].fillna(False).astype(bool).to_numpy()
+    elif "entry_status" in df.columns:
+        unfilled = (df["entry_status"].astype(str) == "unfilled").to_numpy()
+    else:
+        unfilled = np.zeros(len(df), dtype=bool)
+    slip_vec = np.where(unfilled, 0.0, float(slip_rt))
+    net = df[ret_col].to_numpy(dtype=np.float64) - slip_vec
     by_d = pd.Series(net).groupby(df["d"].to_numpy()).mean()
     if len(by_d) < 10:
         return -999.0, float(np.mean(net)) if len(net) else 0.0, int(len(df))

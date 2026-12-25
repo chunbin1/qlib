@@ -371,6 +371,40 @@ def cost_aware_topk_loss_v25(
 # =============================================================================
 
 
+def resolve_0935_entry_bar(
+    t_arr: Sequence[str] | np.ndarray,
+    o_arr: np.ndarray,
+    c_arr: np.ndarray,
+) -> tuple[int, float, str] | None:
+    """Resolve post-09:35 entry bar index & price under right-closed (Bar-End) 5m semantics and LULD pauses.
+
+    Bar-End timestamp contract (`[H-7]` / `[M-5]`):
+      - `"09:35"` = `[09:30:00, 09:35:00) ET` (signal bar).
+      - `"09:40"` = `[09:35:00, 09:40:00) ET`; `o_arr[t_idx["09:40"]]` is the `09:35:00 ET` entry open
+        (stored in legacy column `open_0940` for downstream schema compatibility).
+      - If `"09:35"` traded and `"09:40"` is missing due to a 5-minute LULD volatility halt:
+        * If `"09:45"` (`[09:40:00, 09:45:00) ET`, within `[09:40, 09:45]` limit-order validity window)
+          resumes with a valid open price, defer execution to `t_idx["09:45"]` (`"filled_0945_luld"`).
+        * Otherwise mark order cancelled/unexecuted (`entry_idx = -1`, `"unfilled"`).
+    """
+    t_idx = {str(tv): idx for idx, tv in enumerate(t_arr)}
+    if "09:40" in t_idx:
+        i40 = t_idx["09:40"]
+        px40 = float(o_arr[i40])
+        if np.isfinite(px40) and px40 > 0.0:
+            return i40, px40, "filled_0940"
+    if "09:35" not in t_idx:
+        return None
+    if "09:45" in t_idx:
+        i45 = t_idx["09:45"]
+        px45 = float(o_arr[i45])
+        if np.isfinite(px45) and px45 > 0.0:
+            return i45, px45, "filled_0945_luld"
+    i35 = t_idx["09:35"]
+    px_ref = float(c_arr[i35]) if (np.isfinite(c_arr[i35]) and float(c_arr[i35]) > 0.0) else float(o_arr[i35])
+    return -1, px_ref, "unfilled"
+
+
 def simulate_bar_by_bar_ib_exit(
     o_arr: np.ndarray,
     h_arr: np.ndarray,
@@ -497,11 +531,14 @@ def simulate_bar_by_bar_ib_exit(
                     cand = trough * (1.0 + p2)
                     if cand < new_stop:
                         new_stop = cand
-            # Step 3: Pessimistic intra-bar reversal check against close
+            # Step 3: Pessimistic intra-bar reversal check against close AND intra-bar bounce sweep
             if new_stop < eff_stop:
                 eff_stop = new_stop
                 if bc >= eff_stop:
                     ex = bc
+                    break
+                if bc > bo and bh >= eff_stop:
+                    ex = eff_stop
                     break
         return -(ex / ent - 1.0)
 
@@ -542,11 +579,14 @@ def simulate_bar_by_bar_ib_exit(
                 cand = peak * (1.0 - p2)
                 if cand > new_stop:
                     new_stop = cand
-        # Step 3: Pessimistic intra-bar reversal check against close
+        # Step 3: Pessimistic intra-bar reversal check against close AND intra-bar pullback sweep
         if new_stop > eff_stop:
             eff_stop = new_stop
             if bc <= eff_stop:
                 ex = bc
+                break
+            if bc < bo and bl <= eff_stop:
+                ex = eff_stop
                 break
     return ex / ent - 1.0
 
@@ -898,6 +938,17 @@ def enrich_event_panel_v25(
     sh_cols = {k: sh_base.copy() for k in range(len(exit_grid))}
     lg_cols = {k: lg_base.copy() for k in range(len(exit_grid))}
 
+    open_0940_base = (
+        ev["open_0940"].to_numpy(dtype=np.float64).copy()
+        if "open_0940" in ev.columns
+        else np.full(len(ev), np.nan, dtype=np.float64)
+    )
+    entry_status_col = (
+        ev["entry_status"].astype(str).to_numpy(dtype=object).copy()
+        if "entry_status" in ev.columns
+        else np.full(len(ev), "filled_0940", dtype=object)
+    )
+
     sym_groups = [
         (str(sym), grp.index.to_numpy(dtype=np.int64), grp["d"].to_numpy(), grp["stop_pct_dec"].to_numpy(dtype=np.float64))
         for sym, grp in ev.groupby("sym", sort=False)
@@ -933,17 +984,22 @@ def enrich_event_panel_v25(
         bars_by_d = {}
         for dv, g in bdf.groupby("d", sort=False):
             t_a = g["t"].to_numpy()
-            hits = np.where(t_a == "09:40")[0]
-            if len(hits) == 0:
+            oa_g = g["open"].to_numpy(dtype=np.float64)
+            ca_g = g["close"].to_numpy(dtype=np.float64)
+            ent_res = resolve_0935_entry_bar(t_a, oa_g, ca_g)
+            if ent_res is None:
                 continue
+            i_ent, ent_px, ent_st = ent_res
             bars_by_d[str(dv)] = (
-                g["open"].to_numpy(dtype=np.float64),
+                oa_g,
                 g["high"].to_numpy(dtype=np.float64),
                 g["low"].to_numpy(dtype=np.float64),
-                g["close"].to_numpy(dtype=np.float64),
+                ca_g,
                 g["volume"].to_numpy(dtype=np.float64),
                 t_a,
-                int(hits[0]),
+                int(i_ent),
+                float(ent_px),
+                str(ent_st),
             )
         if not bars_by_d:
             return None
@@ -951,21 +1007,35 @@ def enrich_event_panel_v25(
         n_g = len(exit_grid)
         sh_m = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
         lg_m = np.full((len(row_idxs), n_g), np.nan, dtype=np.float32)
+        ent_px_arr = np.full(len(row_idxs), np.nan, dtype=np.float64)
+        ent_st_arr = np.full(len(row_idxs), "", dtype=object)
         for loc_i, (dv, stp) in enumerate(zip(d_arr, stp_arr)):
             ohlcv = bars_by_d.get(str(dv))
             if ohlcv is None:
                 continue
-            oa, ha, la, ca, va, ta, i940 = ohlcv
-            for gk, spec in enumerate(exit_grid):
-                sh_m[loc_i, gk] = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i940, float(stp), spec, "SHORT")
-                lg_m[loc_i, gk] = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i940, float(stp), spec, "LONG")
-        return row_idxs, sh_m, lg_m
+            oa, ha, la, ca, va, ta, i_ent, ent_px, ent_st = ohlcv
+            ent_px_arr[loc_i] = ent_px
+            ent_st_arr[loc_i] = ent_st
+            if ent_st == "unfilled" or i_ent < 0:
+                sh_m[loc_i, :] = 0.0
+                lg_m[loc_i, :] = 0.0
+            else:
+                for gk, spec in enumerate(exit_grid):
+                    sh_m[loc_i, gk] = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i_ent, float(stp), spec, "SHORT")
+                    lg_m[loc_i, gk] = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i_ent, float(stp), spec, "LONG")
+        return row_idxs, sh_m, lg_m, ent_px_arr, ent_st_arr
 
     with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
         for res in pool.map(_scan_one, sym_groups):
             if res is None:
                 continue
-            r_idx, sh_m, lg_m = res
+            r_idx, sh_m, lg_m, ent_px_arr, ent_st_arr = res
+            ok_px = np.isfinite(ent_px_arr)
+            if ok_px.any():
+                open_0940_base[r_idx[ok_px]] = ent_px_arr[ok_px]
+            for k_loc, st_v in enumerate(ent_st_arr):
+                if st_v:
+                    entry_status_col[r_idx[k_loc]] = st_v
             for gk in range(len(exit_grid)):
                 v_sh = sh_m[:, gk]
                 ok_sh = np.isfinite(v_sh)
@@ -975,6 +1045,11 @@ def enrich_event_panel_v25(
                 ok_lg = np.isfinite(v_lg)
                 if ok_lg.any():
                     lg_cols[gk][r_idx[ok_lg]] = v_lg[ok_lg]
+
+    if "open_0940" in ev.columns or np.isfinite(open_0940_base).any():
+        ev["open_0940"] = open_0940_base
+    ev["entry_status"] = entry_status_col.astype(str)
+    ev["is_unfilled"] = (ev["entry_status"] == "unfilled")
 
     for gk, spec in enumerate(exit_grid):
         ev[f"ret_sh_ib_{spec.name}"] = sh_cols[gk]
@@ -1006,7 +1081,14 @@ def _daily_net_sharpe(df: pd.DataFrame, ret_col: str, slip_rt: float = SLIP_RT_2
     ok = np.isfinite(vals)
     if ok.sum() < 10:
         return -999.0, 0.0, int(ok.sum())
-    net = vals[ok] - float(slip_rt)
+    if "is_unfilled" in df.columns:
+        unfilled = df["is_unfilled"].fillna(False).astype(bool).to_numpy()[ok]
+    elif "entry_status" in df.columns:
+        unfilled = (df["entry_status"].astype(str) == "unfilled").to_numpy()[ok]
+    else:
+        unfilled = np.zeros(int(ok.sum()), dtype=bool)
+    slip_vec = np.where(unfilled, 0.0, float(slip_rt))
+    net = vals[ok] - slip_vec
     by_d = pd.Series(net).groupby(df["d"].to_numpy()[ok]).mean()
     if len(by_d) < 10:
         return -999.0, float(np.mean(net)), int(ok.sum())
@@ -1615,7 +1697,7 @@ def run_v25_training_pipeline(
         lgb_sh.fit(x_short_all[m_tr], y_sh)
         cat_sh = CatBoostRegressor(
             iterations=300, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
-            random_seed=42 + fi, verbose=0, task_type=cat_task,
+            random_seed=42 + fi, verbose=0, task_type=cat_task, allow_writing_files=False,
         )
         cat_sh.fit(x_short_all[m_tr], y_sh)
         gate_sh = train_5seed_gate_v25(
@@ -1637,7 +1719,7 @@ def run_v25_training_pipeline(
         lgb_lg.fit(x_long_all[m_tr_lg], y_lg)
         cat_lg = CatBoostRegressor(
             iterations=280, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
-            random_seed=542 + fi, verbose=0, task_type=cat_task,
+            random_seed=542 + fi, verbose=0, task_type=cat_task, allow_writing_files=False,
         )
         cat_lg.fit(x_long_all[m_tr_lg], y_lg)
         gate_lg = train_5seed_gate_v25(
@@ -1735,7 +1817,7 @@ def run_v25_training_pipeline(
     lgb_live_sh.fit(x_short_all[m_live_sh], y_live_sh)
     cat_live_sh = CatBoostRegressor(
         iterations=300, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
-        random_seed=901, verbose=0, task_type=cat_task,
+        random_seed=901, verbose=0, task_type=cat_task, allow_writing_files=False,
     )
     cat_live_sh.fit(x_short_all[m_live_sh], y_live_sh)
     train_5seed_gate_v25(
@@ -1760,7 +1842,7 @@ def run_v25_training_pipeline(
     lgb_live_lg.fit(x_long_all[m_live_lg], y_live_lg)
     cat_live_lg = CatBoostRegressor(
         iterations=280, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
-        random_seed=902, verbose=0, task_type=cat_task,
+        random_seed=902, verbose=0, task_type=cat_task, allow_writing_files=False,
     )
     cat_live_lg.fit(x_long_all[m_live_lg], y_live_lg)
     train_5seed_gate_v25(
@@ -1971,7 +2053,7 @@ def run_v25_short_clean_training(
 
         cat_sh = CatBoostRegressor(
             iterations=300, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
-            random_seed=42 + fi, verbose=0, task_type=cat_task,
+            random_seed=42 + fi, verbose=0, task_type=cat_task, allow_writing_files=False,
         )
         cat_sh.fit(x_short_all[m_tr], y_sh)
         cat_imp_acc += np.asarray(cat_sh.get_feature_importance(), dtype=np.float64)
@@ -2079,7 +2161,7 @@ def run_v25_short_clean_training(
     lgb_live.fit(x_short_all[m_live], y_live)
     cat_live = CatBoostRegressor(
         iterations=300, learning_rate=0.04, depth=5, l2_leaf_reg=12.0,
-        random_seed=901, verbose=0, task_type=cat_task,
+        random_seed=901, verbose=0, task_type=cat_task, allow_writing_files=False,
     )
     cat_live.fit(x_short_all[m_live], y_live)
     gate_path = models_dir / "vanguard_v25_short_gate_5s.pt"
@@ -2309,7 +2391,10 @@ def build_post_close_day_events(
                     }
 
     # Scan 5m bars for active symbols on target_d (+ prior 20 days for lagged v5_avg!)
+    # `[H-7]` Compute full active-pool equal-weight `mkt_b1` (matching `01_build_centurion_dataset.py:357`),
+    # falling back to `spy_b1` ONLY when valid active-pool 09:35 symbol count < 20.
     rows: list[dict[str, Any]] = []
+    pool_b1_rets: list[float] = []
     spy_b1 = 0.0
     for spy_sym in ("SPY",):
         sp = ib_5m_dir / f"{spy_sym}_5m_raw.csv"
@@ -2354,22 +2439,24 @@ def build_post_close_day_events(
         v5_avg = float(b1_hist["volume"].mean()) if len(b1_hist) >= 10 else float("nan")
 
         day_b = bdf[(d_s == td) & (t_s >= "09:35") & (t_s <= "15:55")].copy()
-        if len(day_b) < 2:
+        if day_b.empty:
             continue
         ta = day_b["date"].str.slice(9, 14).to_numpy()
         if ta[0] != "09:35":
             continue
-        i940_hits = np.where(ta == "09:40")[0]
-        if len(i940_hits) == 0:
-            continue
-        i940 = int(i940_hits[0])
         oa = day_b["open"].to_numpy(dtype=np.float64)
         ha = day_b["high"].to_numpy(dtype=np.float64)
         la = day_b["low"].to_numpy(dtype=np.float64)
         ca = day_b["close"].to_numpy(dtype=np.float64)
         va = day_b["volume"].to_numpy(dtype=np.float64)
+        if not (np.isfinite(oa[0]) and oa[0] >= 5.0):
+            continue
 
         b1_ret = ca[0] / oa[0] - 1.0 if oa[0] > 0 else 0.0
+        if not np.isfinite(b1_ret) or abs(b1_ret) >= 0.25:
+            continue
+        pool_b1_rets.append(float(b1_ret))
+
         cloc5 = (ca[0] - la[0]) / (ha[0] - la[0] + 1e-9)
         rvol5 = (va[0] / (v5_avg + 1e-9)) if np.isfinite(v5_avg) and v5_avg > 0 else 1.0
         gap_z = gap / (v20 + 1e-6)
@@ -2382,16 +2469,28 @@ def build_post_close_day_events(
         if not is_ev:
             continue
 
-        ret_sh_hold = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i940, stp, EXIT_SPEC_BY_NAME["hold_1555"], "SHORT")
-        ret_lg_hold = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i940, stp, EXIT_SPEC_BY_NAME["hold_1555"], "LONG")
-        ret_sh_sel = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i940, stp, short_exit, "SHORT")
-        ret_lg_sel = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i940, stp, long_exit, "LONG")
+        ent_res = resolve_0935_entry_bar(ta, oa, ca)
+        if ent_res is None:
+            continue
+        i_ent, ent_px, ent_status = ent_res
+        if ent_status == "unfilled" or i_ent < 0:
+            ret_sh_hold = 0.0
+            ret_lg_hold = 0.0
+            ret_sh_sel = 0.0
+            ret_lg_sel = 0.0
+        else:
+            ret_sh_hold = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i_ent, stp, EXIT_SPEC_BY_NAME["hold_1555"], "SHORT")
+            ret_lg_hold = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i_ent, stp, EXIT_SPEC_BY_NAME["hold_1555"], "LONG")
+            ret_sh_sel = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i_ent, stp, short_exit, "SHORT")
+            ret_lg_sel = simulate_bar_by_bar_ib_exit(oa, ha, la, ca, va, ta, i_ent, stp, long_exit, "LONG")
 
         rows.append({
             "d": td,
             "sym": sym,
             "open_1d": float(op),
-            "open_0940": float(oa[i940]),
+            "open_0940": float(ent_px),
+            "entry_status": str(ent_status),
+            "is_unfilled": bool(ent_status == "unfilled"),
             "prev_c": float(pc),
             "gap": float(gap),
             "gap_z": float(gap_z),
@@ -2403,8 +2502,8 @@ def build_post_close_day_events(
             "cloc5": float(cloc5),
             "b1_ret": float(b1_ret),
             "b1_z": float(b1_z),
-            "rel_b1": float(b1_ret - (b60 if np.isfinite(b60) else 1.0) * spy_b1),
-            "mkt_b1": float(spy_b1),
+            "rel_b1": 0.0,
+            "mkt_b1": 0.0,
             "pre_cnt": pre_cnt,
             "pre_qm": float(nw.get("pre_qm", 0.0)),
             "pre_qmin": float(nw.get("pre_qmin", 0.0)),
@@ -2424,7 +2523,10 @@ def build_post_close_day_events(
 
     if not rows:
         return pd.DataFrame()
+    eff_mkt_b1 = float(np.mean(pool_b1_rets)) if len(pool_b1_rets) >= 20 else float(spy_b1)
     day_df = pd.DataFrame(rows).sort_values("sym").reset_index(drop=True)
+    day_df["mkt_b1"] = float(eff_mkt_b1)
+    day_df["rel_b1"] = (day_df["b1_ret"] - day_df["beta60"] * float(eff_mkt_b1)).astype(np.float64)
 
     # Strictly D-1 lagged daily features from us_apex_panel.parquet (`date == prev_td`)
     apex_p = hub_dir / "gold/us_apex/us_apex_panel.parquet"

@@ -512,3 +512,192 @@ def test_morning_0935_v25_short_and_fail_closed(tmp_path: Path, monkeypatch) -> 
     )
     with pytest.raises(dr.StaleSignalError, match="20261223"):
         dr.run_morning_0935(as_of="2026-12-23", bars_json=str(bars_p), live_strict=True, use_v25_short=True)
+
+
+def test_m5_be_a50_f10_same_bar_arm_then_intrabar_bounce_sweep() -> None:
+    """[M-5] Adversarial regression: when a 5m bar arms/tightens `eff_stop` AND bounces intraday across `eff_stop`
+    on a reversal candle (SHORT green `bc > bo & bh >= eff_stop`, LONG red `bc < bo & bl <= eff_stop`),
+    it MUST pessimistically exit at `eff_stop` rather than riding subsequent bars!
+    """
+    m = _load_v25()
+    spec_be = m.EXIT_SPEC_BY_NAME["be_a50_f10"]  # arm1=0.05 (+5%), param1=0.01 (+1% lock)
+    t_arr = np.array(["09:40", "09:45", "09:50"])
+    v_arr = np.array([1000.0, 1000.0, 1000.0])
+
+    # SHORT: Bar 0 enters at 100.0 -> drops to 96.5 (+3.5% < 5%, not armed yet).
+    # Bar 1 opens 96.8, plunges to L=94.5 (+5.5% >= 5% -> arms eff_stop=99.0), bounces intraday to H=99.4 (>=99.0!)
+    # and closes at C=97.5 (green bounce candle bc=97.5 > bo=96.8, but bc < 99.0). Bar 2 crashes to 85.0!
+    # Old code missed H=99.4 and returned +15.0%; fixed code MUST exit at eff_stop=99.0 (+1.0%)!
+    ret_sh = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 96.8, 97.0]),
+        np.array([100.5, 99.4, 97.2]),
+        np.array([96.5, 94.5, 84.0]),
+        np.array([97.0, 97.5, 85.0]),
+        v_arr, t_arr, start_idx=0, stop_pct=0.04, spec=spec_be, side="SHORT",
+    )
+    assert pytest.approx(ret_sh, abs=1e-9) == 0.01
+
+    # LONG symmetry: Bar 0 enters at 100.0 -> rallies to 103.5 (+3.5% < 5%).
+    # Bar 1 opens 103.2, spikes to H=105.5 (+5.5% >= 5% -> arms eff_stop=101.0), dumps intraday to L=100.6 (<=101.0!)
+    # and closes at C=102.5 (red pullback candle bc=102.5 < bo=103.2, bc > 101.0). Bar 2 rips to 115.0!
+    # Fixed code MUST exit at eff_stop=101.0 (+1.0%), NEVER +15.0%!
+    ret_lg = m.simulate_bar_by_bar_ib_exit(
+        np.array([100.0, 103.2, 103.0]),
+        np.array([103.5, 105.5, 116.0]),
+        np.array([99.5, 100.6, 102.8]),
+        np.array([103.0, 102.5, 115.0]),
+        v_arr, t_arr, start_idx=0, stop_pct=0.04, spec=spec_be, side="LONG",
+    )
+    assert pytest.approx(ret_lg, abs=1e-9) == 0.01
+
+
+def test_h7_and_m5_post_close_pool_mkt_b1_and_luld_0945_or_unfilled(tmp_path: Path) -> None:
+    """[H-7] & [M-5] Adversarial regression on `build_post_close_day_events` and `enrich_event_panel_v25`:
+    1. `mkt_b1` uses full active-pool equal-weight `09:35` `b1_ret` mean when valid pool symbols >= 20
+       (and falls back to `spy_b1` ONLY when < 20).
+    2. LULD halt at `09:40` (`"09:35"` present, `"09:40"` missing):
+       - If `"09:45"` resumes, evaluates execution from `"09:45"` open (`entry_status == "filled_0945_luld"`).
+       - If still halted through `"09:45"`, preserves event as `entry_status == "unfilled"` with `0.0` PnL & `0.0` slippage.
+    """
+    m = _load_v25()
+    hub_dir = tmp_path / "hub"
+    bars_wide = hub_dir / "silver" / "bars_wide"
+    ib_dir = tmp_path / "ib_5m"
+    alp_dir = tmp_path / "alp_5m"
+    for d in (bars_wide, ib_dir, alp_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    cal_dt = pd.bdate_range("2026-10-01", periods=30)
+    td_ymd = cal_dt[-1].strftime("%Y%m%d")
+
+    # 22 active pool stocks + SPY:
+    # - S00: normal event (`09:35` + `09:40` + `15:55`), gap=+6%
+    # - S01: LULD 5m pause at `09:40`, resumes at `09:45` open=108.0 -> `15:55` close=102.6 (+5.0% short!)
+    # - S02: extended LULD halt (`09:35` only, neither `09:40` nor `09:45`, resumes `10:30`) -> `unfilled` (`0.0`)!
+    # - S03..S21 (19 background active non-event pool stocks): all have `09:35` `b1_ret = +0.010` (+1.0%)
+    # Meanwhile SPY has `09:35` `b1_ret = -0.008` (-0.8%) -> strongly distinct from pool mean!
+    pool_syms = [f"S{i:02d}" for i in range(22)]
+    all_cols = ["SPY", *pool_syms]
+
+    w_close = pd.DataFrame(100.0, index=cal_dt, columns=all_cols)
+    # Introduce small daily drift so rolling vol20 >= 0.004 is finite and positive
+    for r_i in range(len(cal_dt) - 1):
+        mult = 1.0 + (0.012 if r_i % 2 == 0 else -0.011)
+        w_close.iloc[r_i] = 100.0 * mult
+    w_close.iloc[-2] = 100.0  # prev_c = 100.0 on target_d
+    w_open = w_close.copy()
+    w_open.loc[cal_dt[-1], "S00"] = 106.0
+    w_open.loc[cal_dt[-1], "S01"] = 106.0
+    w_open.loc[cal_dt[-1], "S02"] = 106.0
+    w_high = np.maximum(w_open, w_close) * 1.01
+    w_low = np.minimum(w_open, w_close) * 0.99
+    w_vol = pd.DataFrame(1_000_000.0, index=cal_dt, columns=all_cols)  # dv20 ~ 1e8 >= 3e7
+    w_mask = pd.DataFrame(1, index=cal_dt, columns=pool_syms)
+
+    w_open.to_parquet(bars_wide / "wide_open.parquet")
+    w_close.to_parquet(bars_wide / "wide_close.parquet")
+    w_high.to_parquet(bars_wide / "wide_high.parquet")
+    w_low.to_parquet(bars_wide / "wide_low.parquet")
+    w_vol.to_parquet(bars_wide / "wide_vol.parquet")
+    w_mask.to_parquet(bars_wide / "wide_univ_mask.parquet")
+
+    def _hist_0935_rows() -> list[dict[str, Any]]:
+        return [
+            {"date": f"{d.strftime('%Y%m%d')} 09:35", "open": 100.0, "high": 101.0, "low": 99.5, "close": 100.5, "volume": 50000.0}
+            for d in cal_dt[:-1]
+        ]
+
+    # SPY 09:35 b1_ret = -0.008 (-0.8%)
+    pd.DataFrame([
+        *_hist_0935_rows(),
+        {"date": f"{td_ymd} 09:35", "open": 100.0, "high": 100.1, "low": 99.0, "close": 99.2, "volume": 100000.0},
+        {"date": f"{td_ymd} 09:40", "open": 99.2, "high": 99.5, "low": 99.0, "close": 99.3, "volume": 80000.0},
+        {"date": f"{td_ymd} 15:55", "open": 99.3, "high": 99.6, "low": 99.1, "close": 99.4, "volume": 90000.0},
+    ]).to_csv(ib_dir / "SPY_5m_raw.csv", index=False)
+
+    # S00: normal 09:40 entry at 105.0 -> 15:55 close 102.9 (+2.0% short), b1_ret = 105.0/106.0 - 1
+    pd.DataFrame([
+        *_hist_0935_rows(),
+        {"date": f"{td_ymd} 09:35", "open": 106.0, "high": 106.5, "low": 104.8, "close": 105.0, "volume": 120000.0},
+        {"date": f"{td_ymd} 09:40", "open": 105.0, "high": 105.2, "low": 103.5, "close": 104.0, "volume": 60000.0},
+        {"date": f"{td_ymd} 15:55", "open": 104.0, "high": 104.1, "low": 102.5, "close": 102.9, "volume": 60000.0},
+    ]).to_csv(ib_dir / "S00_5m_raw.csv", index=False)
+
+    # S01: LULD halt during 09:40 (NO 09:40 bar!), resumes 09:45 open=108.0 -> 15:55 close=102.6 (+5.0% short!)
+    pd.DataFrame([
+        *_hist_0935_rows(),
+        {"date": f"{td_ymd} 09:35", "open": 106.0, "high": 108.2, "low": 105.5, "close": 108.0, "volume": 150000.0},
+        {"date": f"{td_ymd} 09:45", "open": 108.0, "high": 108.5, "low": 104.0, "close": 104.5, "volume": 70000.0},
+        {"date": f"{td_ymd} 15:55", "open": 104.5, "high": 104.8, "low": 102.4, "close": 102.6, "volume": 70000.0},
+    ]).to_csv(ib_dir / "S01_5m_raw.csv", index=False)
+
+    # S02: extended LULD halt (NO 09:40 AND NO 09:45 bar, resumes at 10:30) -> must be marked unfilled with 0.0 ret!
+    pd.DataFrame([
+        *_hist_0935_rows(),
+        {"date": f"{td_ymd} 09:35", "open": 106.0, "high": 110.0, "low": 105.8, "close": 110.0, "volume": 180000.0},
+        {"date": f"{td_ymd} 10:30", "open": 118.0, "high": 120.0, "low": 115.0, "close": 116.0, "volume": 90000.0},
+        {"date": f"{td_ymd} 15:55", "open": 116.0, "high": 117.0, "low": 114.0, "close": 115.0, "volume": 80000.0},
+    ]).to_csv(ib_dir / "S02_5m_raw.csv", index=False)
+
+    # S03..S21: 19 non-event active pool stocks with gap=0%, rvol5=1.0, b1_ret = +0.010 (+1.0%)
+    for k in range(3, 22):
+        pd.DataFrame([
+            *_hist_0935_rows(),
+            {"date": f"{td_ymd} 09:35", "open": 100.0, "high": 101.2, "low": 99.9, "close": 101.0, "volume": 40000.0},
+            {"date": f"{td_ymd} 09:40", "open": 101.0, "high": 101.3, "low": 100.8, "close": 101.1, "volume": 40000.0},
+            {"date": f"{td_ymd} 15:55", "open": 101.1, "high": 101.4, "low": 100.9, "close": 101.2, "volume": 40000.0},
+        ]).to_csv(ib_dir / f"S{k:02d}_5m_raw.csv", index=False)
+
+    day_ev = m.build_post_close_day_events(
+        td_ymd,
+        hub_dir=hub_dir,
+        ib_5m_dir=ib_dir,
+        alpaca_5m_dir=alp_dir,
+        opt_iv_path=None,
+        market_opt_iv_path=None,
+        short_exit=m.EXIT_SPEC_BY_NAME["be_a50_f10"],
+    ).set_index("sym")
+
+    # All 3 event stocks (including LULD S01 and extended-halt S02) MUST be present!
+    assert set(day_ev.index) == {"S00", "S01", "S02"}
+
+    # [H-7] Verify mkt_b1 == exact equal-weight mean across all 22 active pool stocks (NOT SPY's -0.008!)
+    expected_pool_b1 = np.mean([
+        105.0 / 106.0 - 1.0,
+        108.0 / 106.0 - 1.0,
+        110.0 / 106.0 - 1.0,
+        *([0.010] * 19),
+    ])
+    assert pytest.approx(float(day_ev.loc["S00", "mkt_b1"]), abs=1e-7) == expected_pool_b1
+    assert float(day_ev.loc["S00", "mkt_b1"]) > 0.008  # SPY was -0.008!
+    assert pytest.approx(float(day_ev.loc["S00", "rel_b1"]), abs=1e-6) == float(
+        day_ev.loc["S00", "b1_ret"] - day_ev.loc["S00", "beta60"] * expected_pool_b1
+    )
+
+    # [M-5] S01 resumed at 09:45 open=108.0 -> 15:55 close=102.6 (+5.0% short return)
+    assert day_ev.loc["S01", "entry_status"] == "filled_0945_luld"
+    assert bool(day_ev.loc["S01", "is_unfilled"]) is False
+    assert pytest.approx(float(day_ev.loc["S01", "open_0940"]), abs=1e-6) == 108.0
+    assert pytest.approx(float(day_ev.loc["S01", "ret_sh_ib_hold_1555"]), abs=1e-5) == (1.0 - 102.6 / 108.0)
+
+    # [M-5] S02 halted past [09:40, 09:45] -> marked unfilled with 0.0 realized return
+    assert day_ev.loc["S02", "entry_status"] == "unfilled"
+    assert bool(day_ev.loc["S02", "is_unfilled"]) is True
+    assert float(day_ev.loc["S02", "ret_sh_ib_be_a50_f10"]) == 0.0
+    assert float(day_ev.loc["S02", "ret_sh_ib_hold_1555"]) == 0.0
+
+    # [H-7] Fallback check: when active pool has < 20 valid 5m stocks, falls back cleanly to spy_b1 (-0.008)
+    w_mask_small = pd.DataFrame(0, index=cal_dt, columns=pool_syms)
+    for s_small in ("S00", "S01", "S02", "S03", "S04"):
+        w_mask_small[s_small] = 1
+    w_mask_small.to_parquet(bars_wide / "wide_univ_mask.parquet")
+    day_ev_small = m.build_post_close_day_events(
+        td_ymd,
+        hub_dir=hub_dir,
+        ib_5m_dir=ib_dir,
+        alpaca_5m_dir=alp_dir,
+        opt_iv_path=None,
+        market_opt_iv_path=None,
+    )
+    assert pytest.approx(float(day_ev_small["mkt_b1"].iloc[0]), abs=1e-6) == -0.008
+
