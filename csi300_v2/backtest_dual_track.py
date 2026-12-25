@@ -46,9 +46,11 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+import qlib as _compiled_qlib  # noqa: F401
+
 REPO_ROOT = Path(os.environ.get("QLIB_REPO_ROOT", str(Path(__file__).resolve().parent.parent)))
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 QLIB_DATA_DIR = Path(os.environ.get("QLIB_DATA_DIR", str(Path.home() / ".qlib" / "qlib_data" / "cn_data_csi300"))).expanduser()
 V1_ROLLING_DIR = Path(os.environ.get("QLIB_V1_ROLLING_DIR", str(Path.home() / ".qlib" / "models" / "rolling_2020_2026"))).expanduser()
 V2_CACHE_DIR = Path(os.environ.get("QLIB_V2_CACHE_DIR", str(Path.home() / ".qlib" / "csi300_v2_cache"))).expanduser()
