@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import gzip
+import inspect
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -75,19 +77,82 @@ def load_rename_map() -> dict[str, str]:
     return table
 
 
-def make_renamer(table: dict[str, str] | None = None) -> Callable[[str], str]:
-    mp = load_rename_map() if table is None else table
+_YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 
-    def rename(sym: str) -> str:
+
+class _Yaml12SafeLoader(yaml.SafeLoader):
+    """YAML SafeLoader using YAML 1.2 boolean rules so tickers like ON/OFF/YES/NO stay strings."""
+
+
+_Yaml12SafeLoader.yaml_implicit_resolvers = {}
+for _first_ch, _resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items():
+    _filtered = []
+    for _tag, _regexp in _resolvers:
+        if _tag == "tag:yaml.org,2002:bool":
+            if _first_ch in ("t", "T", "f", "F"):
+                _filtered.append((_tag, _YAML12_BOOL_RE))
+        else:
+            _filtered.append((_tag, _regexp))
+    if _filtered:
+        _Yaml12SafeLoader.yaml_implicit_resolvers[_first_ch] = _filtered
+
+
+def safe_load_yaml_tickers(text: str) -> dict:
+    """Safely parse universe YAML without YAML 1.1 boolean coercion of ON/OFF/YES/NO tickers."""
+    return yaml.load(text, Loader=_Yaml12SafeLoader) or {}
+
+
+def make_renamer(
+    table: dict[str, str | tuple[str, str | pd.Timestamp | None, str | pd.Timestamp | None]] | None = None,
+    *,
+    date_bounds: dict[str, tuple[str | pd.Timestamp | None, str | pd.Timestamp | None]] | None = None,
+) -> Callable[..., str]:
+    raw_mp = load_rename_map() if table is None else table
+    norm_mp: dict[str, tuple[str, pd.Timestamp | None, pd.Timestamp | None]] = {}
+    bounds_in = date_bounds or {}
+    for k_raw, v_raw in raw_mp.items():
+        k = str(k_raw).strip().upper()
+        if isinstance(v_raw, tuple):
+            tgt, vf, vt = v_raw
+        else:
+            tgt = v_raw
+            vf, vt = bounds_in.get(k, (None, None))
+        vf_ts = pd.Timestamp(vf) if vf is not None else None
+        vt_ts = pd.Timestamp(vt) if vt is not None else None
+        norm_mp[k] = (str(tgt).strip().upper(), vf_ts, vt_ts)
+
+    def rename(sym: str, as_of: str | pd.Timestamp | None = None) -> str:
         s = sym.strip().upper()
+        as_of_ts = pd.Timestamp(as_of) if as_of is not None else None
         for _ in range(RENAME_DEPTH):
-            nxt = mp.get(s)
+            entry = norm_mp.get(s)
+            if entry is None:
+                break
+            nxt, vf_ts, vt_ts = entry
             if not nxt or nxt == s:
                 break
+            if as_of_ts is not None:
+                if vf_ts is not None and as_of_ts < vf_ts:
+                    break
+                if vt_ts is not None and as_of_ts > vt_ts:
+                    break
             s = nxt
         return s
 
     return rename
+
+
+def _call_renamer(ren: Callable[..., str], sym: str, as_of: pd.Timestamp | None = None) -> str:
+    if as_of is not None:
+        try:
+            sig = inspect.signature(ren)
+            if "as_of" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return ren(sym, as_of=as_of)
+        except (TypeError, ValueError):
+            pass
+    return ren(sym)
 
 
 def _to_parquet_atomic(df: pd.DataFrame, path: Path, *, index: bool = False) -> None:
@@ -173,18 +238,20 @@ def load_ndx_snapshots(rename: Callable[[str], str] | None = None) -> tuple[list
         yr = int(yf.stem)
         if yr < 2014:
             continue
-        data = yaml.safe_load(yf.read_text(encoding="utf-8")) or {}
-        cur = {ren(str(t)) for t in (data.get("tickers_on_Jan_1") or []) if str(t).strip()}
+        data = safe_load_yaml_tickers(yf.read_text(encoding="utf-8"))
+        jan1_dt = pd.Timestamp(f"{yr}-01-01")
+        cur = {_call_renamer(ren, str(t), jan1_dt) for t in (data.get("tickers_on_Jan_1") or []) if str(t).strip()}
         all_ndx |= cur
-        snaps.append((pd.Timestamp(f"{yr}-01-01"), set(cur)))
+        snaps.append((jan1_dt, set(cur)))
         changes = data.get("changes") or {}
         for d_str in sorted(changes.keys()):
             ch = changes[d_str] or {}
-            diffs = {ren(str(t)) for t in (ch.get("difference") or []) if str(t).strip()}
-            unions = {ren(str(t)) for t in (ch.get("union") or []) if str(t).strip()}
+            ch_dt = pd.Timestamp(d_str)
+            diffs = {_call_renamer(ren, str(t), ch_dt) for t in (ch.get("difference") or []) if str(t).strip()}
+            unions = {_call_renamer(ren, str(t), ch_dt) for t in (ch.get("union") or []) if str(t).strip()}
             cur = (cur - diffs) | unions
             all_ndx |= cur
-            snaps.append((pd.Timestamp(d_str), set(cur)))
+            snaps.append((ch_dt, set(cur)))
     snaps.sort(key=lambda x: x[0])
     return snaps, all_ndx
 
@@ -205,9 +272,10 @@ def build_universe_and_daily(
     spx_snaps: list[tuple[pd.Timestamp, set[str]]] = []
     all_spx: set[str] = set()
     for _, row in rel_snaps.iterrows():
-        ts = {ren(t) for t in str(row["tickers"]).split(",") if t.strip()}
+        snap_dt = pd.Timestamp(row["date"])
+        ts = {_call_renamer(ren, t, snap_dt) for t in str(row["tickers"]).split(",") if t.strip()}
         all_spx |= ts
-        spx_snaps.append((row["date"], ts))
+        spx_snaps.append((snap_dt, ts))
 
     ndx_snaps, all_ndx = load_ndx_snapshots(ren)
     all_syms = all_spx | all_ndx | set(MACRO_ETFS)

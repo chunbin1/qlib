@@ -224,6 +224,52 @@ def train_trees_h40_custom(panel: pd.DataFrame, mono_spec: list[tuple[str, int]]
     return out
 
 
+def compute_causal_consistent_sign(
+    panel: pd.DataFrame,
+    col: str,
+    default_sign: int,
+    *,
+    cutoff_date: str | pd.Timestamp = "2018-01-01",
+    horizon_td: int = 40,
+    label_col: str = "fwd_open_40",
+    min_days_per_half: int = 20,
+) -> int:
+    """Strictly causal sign estimation using ONLY historical data strictly before `cutoff_date`
+    (with `horizon_td + 2` trading-day embargo so no label matures on or after `cutoff_date`).
+    """
+    cut_ts = pd.Timestamp(cutoff_date)
+    dates_pre = np.sort(pd.to_datetime(panel.loc[panel["date"] < cut_ts, "date"]).unique())
+    embargo_buf = int(horizon_td) + 2
+    if len(dates_pre) <= embargo_buf + 2 * int(min_days_per_half):
+        return int(default_sign)
+    safe_end = pd.Timestamp(dates_pre[-(embargo_buf + 1)])
+    hist = panel[pd.to_datetime(panel["date"]) <= safe_end][["date", col, label_col]].dropna()
+    u_dates = np.sort(hist["date"].unique())
+    if len(u_dates) < 2 * int(min_days_per_half):
+        return int(default_sign)
+
+    mid = len(u_dates) // 2
+    w1 = hist[hist["date"] < u_dates[mid]]
+    w2 = hist[hist["date"] >= u_dates[mid]]
+    ics: list[float] = []
+    for sub in (w1, w2):
+        s = sub.copy()
+        s["rf"] = s.groupby("date")[col].rank(pct=True)
+        s["rl"] = s.groupby("date")[label_col].rank(pct=True)
+        day_ics = s.groupby("date").apply(
+            lambda g: np.corrcoef(g["rf"], g["rl"])[0, 1]
+            if len(g) >= 20 and g["rf"].std() > 0 and g["rl"].std() > 0
+            else np.nan,
+            include_groups=False,
+        ).dropna()
+        if len(day_ics) < int(min_days_per_half):
+            return int(default_sign)
+        ics.append(float(day_ics.mean()))
+    if np.isfinite(ics[0]) and np.isfinite(ics[1]) and ics[0] * ics[1] > 0:
+        return 1 if ics[0] > 0 else -1
+    return int(default_sign)
+
+
 def main() -> None:
     t0 = time.time()
     EXP_B_DIR.mkdir(parents=True, exist_ok=True)
@@ -284,32 +330,19 @@ def main() -> None:
         ("m5_amihud_20d_fill", -1), ("ivol_60d", -1),
     ]
 
-    # 检查双窗口方向一致性（2018-2024 vs 2025-2026 H=40 IC）以动态确定单调符号或剔除翻转因子
-    def _consistent_sign(col: str, default_sign: int) -> int:
-        w1 = panel[(panel["date"] >= "2018-01-01") & (panel["date"] < "2025-01-01")][["date", col, "fwd_open_40"]].dropna()
-        w2 = panel[panel["date"] >= "2025-01-01"][["date", col, "fwd_open_40"]].dropna()
-        ics = []
-        for sub in (w1, w2):
-            s = sub.copy()
-            s["rf"] = s.groupby("date")[col].rank(pct=True)
-            s["rl"] = s.groupby("date")["fwd_open_40"].rank(pct=True)
-            ics.append(float(s.groupby("date").apply(lambda g: np.corrcoef(g["rf"], g["rl"])[0, 1], include_groups=False).mean()))
-        if ics[0] * ics[1] > 0:
-            return 1 if ics[0] > 0 else -1
-        return default_sign
-
+    # Strictly causal pre-2018 sign check (never reads 2018-2026 OOS fwd_open_40!)
     fb_news_spec = [
         ("log_news_cnt_20d", 1),
         ("fb_mean_20d", -1),
         ("fb_mean_5d", -1),
-        ("fb_sent_accel", _consistent_sign("fb_sent_accel", 1)),
+        ("fb_sent_accel", compute_causal_consistent_sign(panel, "fb_sent_accel", 1, cutoff_date="2018-01-01")),
     ]
     qw_news_spec = [
         ("log_news_cnt_20d", 1),
         ("qw_mean_20d", -1),
         ("qw_mean_5d", -1),
-        ("qw_sent_accel", _consistent_sign("qw_sent_accel", 1)),
-        ("qw_earn_pead", _consistent_sign("qw_earn_pead", 1)),
+        ("qw_sent_accel", compute_causal_consistent_sign(panel, "qw_sent_accel", 1, cutoff_date="2018-01-01")),
+        ("qw_earn_pead", compute_causal_consistent_sign(panel, "qw_earn_pead", 1, cutoff_date="2018-01-01")),
     ]
 
     print("\n=== Step 3a: Training Exp_B0_Decomp_FB (Trees + 5-Seed MASTER) ===", flush=True)

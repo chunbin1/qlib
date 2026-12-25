@@ -11,6 +11,26 @@ CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
 OUT_DIR = Path(__file__).resolve().parent
 
 
+def build_stock_ret1_open_matrix(
+    panel_ret1: pd.DataFrame,
+    wide_open: pd.DataFrame,
+    wide_close: pd.DataFrame,
+    oos_dates: pd.DatetimeIndex,
+) -> pd.DataFrame:
+    """Fill missing panel `fwd_open_1` (e.g. stocks removed from index mid-hold but still trading)
+    with true next-day open returns from `wide_open` / `wide_close`, rather than `.fillna(0.0)`.
+    """
+    wo_s1 = wide_open.shift(-1)
+    wo_s2 = wide_open.shift(-2)
+    wc_s1 = wide_close.shift(-1)
+    exit_open = wo_s2.where(wo_s2.notna(), wc_s1)
+    wide_ret1 = (exit_open / wo_s1.where(wo_s1 > 0.0) - 1.0).reindex(
+        index=oos_dates, columns=panel_ret1.columns
+    )
+    aligned_panel = panel_ret1.reindex(index=oos_dates, columns=panel_ret1.columns)
+    return aligned_panel.combine_first(wide_ret1).fillna(0.0)
+
+
 def run_apex_sim(
     score_m: pd.DataFrame,
     dv_m: pd.DataFrame,
@@ -246,7 +266,12 @@ def main() -> None:
     rule_m = df.pivot(index="date", columns="symbol", values="zero_ml_rule")
     dv_m = df.pivot(index="date", columns="symbol", values="raw_log_dv_20d").ffill().fillna(15.0)
     beta_m = df.pivot(index="date", columns="symbol", values="beta_spy_60").ffill().fillna(1.0)
-    ret1_m = df.pivot(index="date", columns="symbol", values="fwd_open_1").fillna(0.0)
+    ret1_m = build_stock_ret1_open_matrix(
+        df.pivot(index="date", columns="symbol", values="fwd_open_1"),
+        wide_open,
+        wide_close,
+        oos_dates,
+    )
     ret1_close_m = (wide_close.shift(-2) / wide_close.shift(-1) - 1.0)[ret1_m.columns].reindex(oos_dates).fillna(0.0)
 
     lines = []

@@ -14,15 +14,19 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-CBQ_SRC = Path("/Users/lee/.gemini/antigravity/worktrees/cb-quant/us_stock_strategy_optimization/src")
-if str(CBQ_SRC) not in sys.path:
-    sys.path.insert(0, str(CBQ_SRC))
+for _cand in (
+    Path(os.getenv("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser() / "src",
+    Path("/Users/lee/.gemini/antigravity/worktrees/cb-quant/us_stock_strategy_optimization/src"),
+):
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
 
 import numpy as np
 import pandas as pd
@@ -269,13 +273,21 @@ def execute_short_rev_whole_share(
     view_syms = [*syms, *etf_syms]
     n_total = len(view_syms)
     exec_mat = np.zeros((T + 1, n_total), dtype=np.float64)
+    suspended_mat = np.zeros((T + 1, n_total), dtype=bool)
+    bundle_susp = getattr(bundle, "suspended", None)
+    extra_susp = bundle_susp[sl] if bundle_susp is not None else None
 
     last_px = np.full(N, 100.0, dtype=np.float64)
     for k_i in range(T):
         v = np.isfinite(P_EXEC[k_i]) & (P_EXEC[k_i] > 0.0)
+        susp_row = ~v
+        if extra_susp is not None:
+            susp_row = susp_row | np.asarray(extra_susp[k_i], dtype=bool)
+        suspended_mat[k_i, :N] = susp_row
         last_px = np.where(v, P_EXEC[k_i], last_px)
         exec_mat[k_i, :N] = last_px
     exec_mat[T, :N] = exec_mat[T - 1, :N] * (1.0 + R1[T - 1])
+    suspended_mat[T, :N] = suspended_mat[T - 1, :N]
 
     for j, etf in enumerate(etf_syms):
         col = N + j
@@ -285,8 +297,11 @@ def execute_short_rev_whole_share(
             val = float(arr_e[k_i])
             if np.isfinite(val) and val > 0.0:
                 last_e = val
+            else:
+                suspended_mat[k_i, col] = True
             exec_mat[k_i, col] = last_e
         exec_mat[T, col] = exec_mat[T - 1, col] * (1.0 + float(etf_r_map[etf][sl][T - 1]))
+        suspended_mat[T, col] = suspended_mat[T - 1, col]
 
     asset_types = {s: "stock" for s in syms}
     for etf in etf_syms:
@@ -297,7 +312,7 @@ def execute_short_rev_whole_share(
         symbols=view_syms,
         open_px=exec_mat,
         close_px=exec_mat,
-        suspended=np.zeros((T + 1, n_total), dtype=bool),
+        suspended=suspended_mat,
         deal_price="open",
         asset_types=asset_types,
     )
@@ -366,10 +381,13 @@ def _combo_metrics(r_a: pd.Series, r_b: pd.Series, mode: str = "rp60", w_b: floa
     if mode == "fixed":
         comb = (1.0 - w_b) * df["a"] + w_b * df["b"]
     else:
-        # Strictly causal 60d inverse-volatility parity (shifted by 2 days to exclude t and t-1)
-        va = df["a"].rolling(60, min_periods=20).std().shift(2).bfill().clip(lower=1e-4)
-        vb = df["b"].rolling(60, min_periods=20).std().shift(2).bfill().clip(lower=1e-4)
-        wa = (1.0 / va) / (1.0 / va + 1.0 / vb)
+        # Strictly causal 60d inverse-volatility parity (shifted by 2 days to exclude t and t-1;
+        # no .bfill() lookahead: warm-up dates before min_periods use equal 50/50 prior weights)
+        va = df["a"].rolling(60, min_periods=20).std().shift(2).clip(lower=1e-4)
+        vb = df["b"].rolling(60, min_periods=20).std().shift(2).clip(lower=1e-4)
+        both_valid = va.notna() & vb.notna()
+        raw_wa = (1.0 / va) / (1.0 / va + 1.0 / vb)
+        wa = raw_wa.where(both_valid, 0.5)
         wb = 1.0 - wa
         comb = wa * df["a"] + wb * df["b"]
     eq = (1.0 + comb).cumprod()

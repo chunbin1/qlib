@@ -138,7 +138,7 @@ def train_master_multiseed(
     out = df.loc[oos_mask, ["date", "symbol", label_col]].copy()
 
     z_cols: list[str] = []
-    horizon = 10 if "10" in label_col else 40
+    horizon = 10 if "10" in label_col else (20 if "20" in label_col else 40)
     for seed in seeds:
         ts_seed = time.time()
         torch.manual_seed(seed)
@@ -157,9 +157,7 @@ def train_master_multiseed(
             if len(all_tr_t) < 120:
                 continue
 
-            n_val = max(30, int(len(all_tr_t) * 0.15))
-            tr_t = np.array(all_tr_t[:-n_val], dtype=np.int64)
-            va_t = np.array(all_tr_t[-n_val:], dtype=np.int64)
+            tr_t, va_t = m05.split_train_val_with_embargo(all_tr_t, embargo_td=embargo, horizon_td=horizon)
 
             model = m05.MASTERFactorGateNet(d_feat=len(feats), d_mkt=M_t.shape[1]).to(device)
             opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=2e-3)

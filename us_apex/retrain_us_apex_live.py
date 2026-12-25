@@ -48,6 +48,39 @@ DEFAULT_US_HUB_ROOT = Path(
 EMBARGO_TD = 42  # H=40 open-to-open forward label -> strict >= 42 trading-day embargo
 TRAIN_START_DATE = "2015-06-01"
 
+
+def split_train_val_with_embargo(
+    all_tr_t: Sequence[int] | np.ndarray,
+    embargo_td: int,
+    *,
+    horizon_td: int | None = None,
+    val_frac: float = 0.15,
+    min_val: int = 30,
+    min_train: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split sorted training day indices into `(tr_t, va_t)` with a strict embargo gap."""
+    arr = np.asarray(all_tr_t, dtype=np.int64)
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError("all_tr_t must be a non-empty 1D sequence of trading-day indices")
+    eff_embargo = max(int(embargo_td), int(horizon_td) if horizon_td is not None else 0)
+    if eff_embargo < 0:
+        raise ValueError(f"embargo_td must be non-negative, got {embargo_td}")
+    n_val = max(int(min_val), int(len(arr) * float(val_frac)))
+    n_tr = len(arr) - n_val - eff_embargo
+    if n_tr < int(min_train):
+        raise ValueError(
+            f"Insufficient training days after embargo: total={len(arr)}, n_val={n_val}, "
+            f"embargo_td={eff_embargo}, remaining_tr={n_tr}"
+        )
+    tr_t = arr[:n_tr]
+    va_t = arr[-n_val:]
+    eff_horizon = int(horizon_td) if horizon_td is not None else eff_embargo
+    if int(va_t[0]) - int(tr_t[-1]) <= eff_horizon:
+        raise AssertionError(
+            f"Embargo violation: va_t[0]={int(va_t[0])} - tr_t[-1]={int(tr_t[-1])} <= horizon={eff_horizon}"
+        )
+    return tr_t, va_t
+
 MONO_SPEC_16: list[tuple[str, int]] = [
     ("idio_mom_120d", 1),
     ("fip_cont_60d", 1),
@@ -293,9 +326,7 @@ def train_us_apex_live_fold_local(
     all_tr_t = [t for t in range(train_end_idx + 1) if int(V_grid[t].sum()) >= 50]
     if len(all_tr_t) < 120:
         raise ValueError(f"Insufficient valid MASTER-FactorGate training days ({len(all_tr_t)})")
-    n_val = max(30, int(len(all_tr_t) * 0.15))
-    tr_days = np.array(all_tr_t[:-n_val], dtype=np.int64)
-    va_days = np.array(all_tr_t[-n_val:], dtype=np.int64)
+    tr_days, va_days = split_train_val_with_embargo(all_tr_t, embargo_td=EMBARGO_TD, horizon_td=40)
 
     torch.manual_seed(42)
     np.random.seed(42)

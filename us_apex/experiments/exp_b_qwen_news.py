@@ -62,10 +62,25 @@ ANALYST_FIRMS = {
 }
 
 
-def build_ticker_company_map(news_df: pd.DataFrame) -> dict[str, list[str]]:
-    """从历史新闻标题中提取高置信 (ticker -> [company_names]) 脱敏词表。"""
+def build_ticker_company_map(
+    news_df: pd.DataFrame,
+    *,
+    cutoff_date: str | pd.Timestamp | None = None,
+    date_col: str = "trade_date",
+) -> dict[str, list[str]]:
+    """从历史新闻标题中提取高置信 (ticker -> [company_names]) 脱敏词表。
+
+    当指定 `cutoff_date` 时，仅使用 `news_df[date_col] <= cutoff_date` 的历史新闻统计词表，
+    严禁未来公司名或改名信息泄露至历史脱敏映射。
+    """
+    df = news_df
+    if cutoff_date is not None:
+        if date_col not in df.columns:
+            raise KeyError(f"cutoff_date specified but date column {date_col!r} not in news_df")
+        cut_ts = pd.Timestamp(cutoff_date)
+        df = df.loc[pd.to_datetime(df[date_col]) <= cut_ts]
     counts: dict[str, Counter[str]] = defaultdict(Counter)
-    for syms_str, hl in zip(news_df["symbols"], news_df["headline"].astype(str)):
+    for syms_str, hl in zip(df["symbols"], df["headline"].astype(str)):
         row_syms = set(str(syms_str).split("|"))
         for m in _PAREN_CO_RE.finditer(hl):
             raw_name = m.group(1).strip(" -:,.")
@@ -543,13 +558,18 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=["check", "b1", "b2"], required=True)
     parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--vocab-cutoff", type=str, default="2017-12-31")
     args = parser.parse_args()
 
     EXP_DIR.mkdir(parents=True, exist_ok=True)
     news = pd.read_parquet(CACHE_DIR / "clean_news_for_finbert.parquet")
     news["trade_date"] = pd.to_datetime(news["trade_date"])
-    co_map = build_ticker_company_map(news)
-    print(f"[Exp B] Loaded {len(news):,} news rows, built company anonymizer for {len(co_map):,} tickers.", flush=True)
+    co_map = build_ticker_company_map(news, cutoff_date=args.vocab_cutoff)
+    print(
+        f"[Exp B] Loaded {len(news):,} news rows, built company anonymizer (cutoff<={args.vocab_cutoff}) "
+        f"for {len(co_map):,} tickers.",
+        flush=True,
+    )
 
     if args.stage == "check":
         run_hard_check(news, co_map)

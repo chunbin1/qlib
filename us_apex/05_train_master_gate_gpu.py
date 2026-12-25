@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import os
 import time
 from datetime import datetime
@@ -65,6 +66,43 @@ class MASTERFactorGateNet(nn.Module):
         h_cross = self.inter_attn(h, src_key_padding_mask=pad_mask)
         res = 0.25 * torch.tanh(self.res_head(h_cross).squeeze(-1))
         return base_score + res
+
+
+def split_train_val_with_embargo(
+    all_tr_t: Sequence[int] | np.ndarray,
+    embargo_td: int,
+    *,
+    horizon_td: int | None = None,
+    val_frac: float = 0.15,
+    min_val: int = 30,
+    min_train: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split sorted training day indices into `(tr_t, va_t)` with a strict embargo gap.
+
+    Guarantees `int(va_t[0]) - int(tr_t[-1]) > eff_horizon` so that multi-horizon
+    labels at the end of `tr_t` never overlap with early-stopping validation `va_t`.
+    """
+    arr = np.asarray(all_tr_t, dtype=np.int64)
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError("all_tr_t must be a non-empty 1D sequence of trading-day indices")
+    eff_embargo = max(int(embargo_td), int(horizon_td) if horizon_td is not None else 0)
+    if eff_embargo < 0:
+        raise ValueError(f"embargo_td must be non-negative, got {embargo_td}")
+    n_val = max(int(min_val), int(len(arr) * float(val_frac)))
+    n_tr = len(arr) - n_val - eff_embargo
+    if n_tr < int(min_train):
+        raise ValueError(
+            f"Insufficient training days after embargo: total={len(arr)}, n_val={n_val}, "
+            f"embargo_td={eff_embargo}, remaining_tr={n_tr}"
+        )
+    tr_t = arr[:n_tr]
+    va_t = arr[-n_val:]
+    eff_horizon = int(horizon_td) if horizon_td is not None else eff_embargo
+    if int(va_t[0]) - int(tr_t[-1]) <= eff_horizon:
+        raise AssertionError(
+            f"Embargo violation: va_t[0]={int(va_t[0])} - tr_t[-1]={int(tr_t[-1])} <= horizon={eff_horizon}"
+        )
+    return tr_t, va_t
 
 
 def batched_topk_ic_loss(score: torch.Tensor, y_ex: torch.Tensor, valid_mask: torch.Tensor, temp: float = 0.15) -> torch.Tensor:
@@ -250,9 +288,7 @@ def main() -> None:
         if len(all_tr_t) < 120:
             continue
 
-        n_val = max(30, int(len(all_tr_t) * 0.15))
-        tr_t = np.array(all_tr_t[:-n_val], dtype=np.int64)
-        va_t = np.array(all_tr_t[-n_val:], dtype=np.int64)
+        tr_t, va_t = split_train_val_with_embargo(all_tr_t, embargo_td=embargo, horizon_td=40)
 
         model = MASTERFactorGateNet(d_feat=len(FEATS), d_mkt=M_t.shape[1]).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=2e-3)

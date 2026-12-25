@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import os
 import time
 from collections import Counter, defaultdict, deque
@@ -389,40 +390,9 @@ def main() -> None:
     mats["no_news_rev_5d"] = -mats["pca5_s_5"] * (fb_cnt_df.rolling(3, min_periods=1).sum() == 0).astype(np.float32)
     mats["news_mom_20d"] = mats["fb_sent_20d"] * np.sign(mats["mom_20d"])
 
-    # --- Forward tradable labels (open[t+1] -> open[t+1+H], with delisting settlement) ---
-    open_arr = open_s.to_numpy(dtype=np.float64)
-    close_arr = close_s.to_numpy(dtype=np.float64)
-    entry_open = np.full((T, N), np.nan)
-    entry_open[:-1] = open_arr[1:]
-    last_valid = np.full(N, -1, dtype=np.int64)
-    for j in range(N):
-        vr = np.where(~np.isnan(close_arr[:, j]))[0]
-        if len(vr) > 0:
-            last_valid[j] = vr[-1]
-
-    for H in HORIZONS:
-        exit_arr = np.full((T, N), np.nan)
-        for j in range(N):
-            lv = last_valid[j]
-            if lv < 0:
-                continue
-            for t in range(T - 1):
-                if np.isnan(entry_open[t, j]):
-                    continue
-                target = t + 1 + H
-                if target <= lv:
-                    px = open_arr[target, j]
-                    if np.isnan(px):
-                        sub = close_arr[t + 1 : target + 1, j]
-                        v = sub[~np.isnan(sub)]
-                        px = v[-1] if len(v) > 0 else np.nan
-                    exit_arr[t, j] = px
-                else:
-                    sub = close_arr[t + 1 : lv + 1, j]
-                    v = sub[~np.isnan(sub)]
-                    if len(v) > 0:
-                        exit_arr[t, j] = v[-1]
-        mats[f"fwd_open_{H}"] = pd.DataFrame(exit_arr / entry_open - 1.0, index=calendar, columns=stock_cols)
+    # --- Forward tradable labels (open[t+1] -> open[t+1+H], with active-tail NaN & distress delisting haircut) ---
+    fwd_labels = compute_forward_open_labels(open_s, close_s, horizons=HORIZONS)
+    mats.update(fwd_labels)
 
     # Stack active universe rows (2015-01-01 onward)
     keep = univ_s & (close_s.index.to_series().values[:, None] >= pd.Timestamp("2015-01-01"))
@@ -465,14 +435,129 @@ def main() -> None:
         print(f"[Audit] Skipped full historical IC audit (--skip-audit, total step elapsed {time.time() - t0:.1f}s)")
         return
 
-    # --- Factor Audit v2 (2018 ~ latest) ---
+    # --- Factor Audit v2 (2018 ~ latest, right-tail incomplete horizons filtered) ---
+    rep = format_factor_audit_v2(panel, len(feat_cols), calendar=calendar)
+    print("\n" + rep)
+    (CACHE_DIR / "factor_audit_v2.txt").write_text(rep, encoding="utf-8")
+
+
+def compute_forward_open_labels(
+    open_s: pd.DataFrame,
+    close_s: pd.DataFrame,
+    horizons: Sequence[int] = HORIZONS,
+    *,
+    active_tail_buffer: int = 5,
+    distress_haircut: float = 0.70,
+    distress_price_threshold: float = 2.0,
+    distress_drop_20d: float = -0.50,
+) -> dict[str, pd.DataFrame]:
+    """Compute forward open returns `open[t+1+H]/open[t+1] - 1` with PIT right-tail & distress delisting rules.
+
+    - Active stocks (`lv >= T - 1 - active_tail_buffer`): whenever `target = t + 1 + H > lv`
+      (including `target > T - 1`), `exit_arr[t, j]` is strictly `np.nan` so right-tail dates
+      never forge truncated 1..(H-1)-day returns.
+    - Truly delisted stocks (`lv < T - 1 - active_tail_buffer`): settled at `close[lv]` for
+      orderly/M&A delistings, or `close[lv] * distress_haircut` (0.70, CRSP/Shumway distress
+      haircut) when `close[lv] < $2.0` or pre-delisting 20-bar drop `<= -50%`.
+    """
+    open_arr = open_s.to_numpy(dtype=np.float64)
+    close_arr = close_s.to_numpy(dtype=np.float64)
+    T, N = open_arr.shape
+    entry_open = np.full((T, N), np.nan, dtype=np.float64)
+    if T > 1:
+        entry_open[:-1] = open_arr[1:]
+
+    last_valid = np.full(N, -1, dtype=np.int64)
+    is_active_tail = np.zeros(N, dtype=bool)
+    delist_settle_px = np.full(N, np.nan, dtype=np.float64)
+
+    for j in range(N):
+        vr = np.where(np.isfinite(close_arr[:, j]) & (close_arr[:, j] > 0.0))[0]
+        if len(vr) == 0:
+            continue
+        lv = int(vr[-1])
+        last_valid[j] = lv
+        if lv >= T - 1 - int(active_tail_buffer):
+            is_active_tail[j] = True
+            continue
+        last_c = float(close_arr[lv, j])
+        prev_idx = int(vr[max(0, len(vr) - 21)])
+        prev_c = float(close_arr[prev_idx, j])
+        drop_20d = (last_c / prev_c - 1.0) if (np.isfinite(prev_c) and prev_c > 0.0) else 0.0
+        is_distress = bool(
+            (np.isfinite(last_c) and last_c < float(distress_price_threshold))
+            or (drop_20d <= float(distress_drop_20d))
+        )
+        delist_settle_px[j] = last_c * (float(distress_haircut) if is_distress else 1.0)
+
+    out: dict[str, pd.DataFrame] = {}
+    for H in horizons:
+        exit_arr = np.full((T, N), np.nan, dtype=np.float64)
+        for j in range(N):
+            lv = int(last_valid[j])
+            if lv < 0:
+                continue
+            active_j = bool(is_active_tail[j])
+            settle_j = delist_settle_px[j]
+            for t in range(T - 1):
+                if not (np.isfinite(entry_open[t, j]) and entry_open[t, j] > 0.0):
+                    continue
+                target = t + 1 + int(H)
+                if target <= lv:
+                    px = open_arr[target, j]
+                    if np.isnan(px):
+                        sub = close_arr[t + 1 : target + 1, j]
+                        v = sub[np.isfinite(sub) & (sub > 0.0)]
+                        px = float(v[-1]) if len(v) > 0 else np.nan
+                    exit_arr[t, j] = px
+                elif active_j:
+                    # Right-tail active stock with incomplete horizon: strictly NaN (never forge short return)
+                    exit_arr[t, j] = np.nan
+                elif t + 1 <= lv:
+                    # Permanently delisted mid-sample while held: settle with distress haircut if applicable
+                    exit_arr[t, j] = settle_j
+        out[f"fwd_open_{H}"] = pd.DataFrame(
+            exit_arr / entry_open - 1.0,
+            index=open_s.index,
+            columns=open_s.columns,
+        )
+    return out
+
+
+def filter_mature_horizon_rows(
+    df: pd.DataFrame,
+    horizon: int,
+    calendar: pd.DatetimeIndex | Sequence[pd.Timestamp] | None = None,
+) -> pd.DataFrame:
+    """Drop right-tail dates that do not have a full `horizon` forward trading-day window (`t + 1 + H <= T - 1`)."""
+    if df.empty:
+        return df
+    cal = (
+        pd.DatetimeIndex(pd.to_datetime(calendar)).sort_values().unique()
+        if calendar is not None
+        else pd.DatetimeIndex(pd.to_datetime(df["date"]).sort_values().unique())
+    )
+    need_tail = int(horizon) + 1
+    if len(cal) <= need_tail:
+        return df.iloc[0:0].copy()
+    max_mature_date = cal[-(need_tail + 1)]
+    return df[pd.to_datetime(df["date"]) <= max_mature_date]
+
+
+def format_factor_audit_v2(
+    panel: pd.DataFrame,
+    n_feat_cols: int,
+    *,
+    calendar: pd.DatetimeIndex | None = None,
+    key_audit: Sequence[str] | None = None,
+) -> str:
     sub18 = panel[panel["date"] >= "2018-01-01"].copy()
     max_d_str = pd.to_datetime(sub18["date"]).max().strftime("%Y-%m") if len(sub18) else "N/A"
-    audit_lines = [f"=== US APEX FACTOR AUDIT v2 (2018-01 ~ {max_d_str}, {len(feat_cols)} features) ==="]
+    audit_lines = [f"=== US APEX FACTOR AUDIT v2 (2018-01 ~ {max_d_str}, {n_feat_cols} features) ==="]
     audit_lines.append(f"{'Feature':<26} | {'H=10 IC(t)':<15} | {'H=20 IC(t)':<15} | {'H=40 IC(t)':<15} | {'H=20 Top20-Bot20 Ann'}")
     audit_lines.append("-" * 98)
 
-    key_audit = [
+    feats_to_audit = list(key_audit) if key_audit is not None else [
         "mom_20d", "mom_60d", "mom_120d", "mom_252_21", "sharpe_mom_60d", "sharpe_mom_120d",
         "fip_cont_60d", "fip_cont_120d", "high_252_ratio", "slope_r2_60d", "slope_r2_120d",
         "idio_mom_60d", "idio_mom_120d", "max_ret_20d", "ivol_60d", "beta_spy_60", "pca5_s_5",
@@ -480,28 +565,38 @@ def main() -> None:
         "anal_fb_60d", "peer_ret_20d", "peer_fb_20d", "no_news_rev_5d", "news_mom_20d",
         "tug_5d", "m5_late_early_diff_20d_fill", "m5_amihud_20d_fill",
     ]
-    for fcol in key_audit:
+    mature_by_h = {H: filter_mature_horizon_rows(sub18, H, calendar=calendar) for H in (10, 20, 40)}
+    for fcol in feats_to_audit:
         cells = []
-        for H in [10, 20, 40]:
-            s = sub18[["date", fcol, f"fwd_open_{H}"]].dropna().copy()
+        for H in (10, 20, 40):
+            s = mature_by_h[H][["date", fcol, f"fwd_open_{H}"]].dropna().copy()
+            if s.empty:
+                cells.append("N/A")
+                continue
             s["rf"] = s.groupby("date")[fcol].rank(pct=True)
             s["rl"] = s.groupby("date")[f"fwd_open_{H}"].rank(pct=True)
-            ics = s.groupby("date").apply(lambda g: np.corrcoef(g["rf"], g["rl"])[0, 1] if len(g) >= 50 and g["rf"].std() > 0 else np.nan, include_groups=False).dropna()
+            ics = s.groupby("date").apply(
+                lambda g: np.corrcoef(g["rf"], g["rl"])[0, 1] if len(g) >= 50 and g["rf"].std() > 0 else np.nan,
+                include_groups=False,
+            ).dropna()
+            if len(ics) == 0:
+                cells.append("N/A")
+                continue
             m_ic = float(ics.mean())
             t_ic = float(m_ic / (ics.std() / np.sqrt(len(ics)) + 1e-12))
             cells.append(f"{m_ic:+.4f}({t_ic:+.1f})")
-        # H=20 Top20 - Bot20 spread (annualized approx: mean_20d * 252/20)
-        s20 = sub18[["date", fcol, "fwd_open_20"]].dropna().copy()
-        s20["rk"] = s20.groupby("date")[fcol].rank(ascending=False, method="first")
-        s20["rk_asc"] = s20.groupby("date")[fcol].rank(ascending=True, method="first")
-        top20 = s20[s20["rk"] <= 20].groupby("date")["fwd_open_20"].mean()
-        bot20 = s20[s20["rk_asc"] <= 20].groupby("date")["fwd_open_20"].mean()
-        spread_ann = float((top20 - bot20).mean() * (252.0 / 20.0) * 100)
+        s20 = mature_by_h[20][["date", fcol, "fwd_open_20"]].dropna().copy()
+        if s20.empty:
+            spread_ann = 0.0
+        else:
+            s20["rk"] = s20.groupby("date")[fcol].rank(ascending=False, method="first")
+            s20["rk_asc"] = s20.groupby("date")[fcol].rank(ascending=True, method="first")
+            top20 = s20[s20["rk"] <= 20].groupby("date")["fwd_open_20"].mean()
+            bot20 = s20[s20["rk_asc"] <= 20].groupby("date")["fwd_open_20"].mean()
+            spread_ann = float((top20 - bot20).mean() * (252.0 / 20.0) * 100)
         audit_lines.append(f"{fcol:<26} | {cells[0]:<15} | {cells[1]:<15} | {cells[2]:<15} | {spread_ann:+.2f}%")
 
-    rep = "\n".join(audit_lines)
-    print("\n" + rep)
-    (CACHE_DIR / "factor_audit_v2.txt").write_text(rep, encoding="utf-8")
+    return "\n".join(audit_lines)
 
 
 if __name__ == "__main__":

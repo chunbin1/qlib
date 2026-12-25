@@ -940,6 +940,7 @@ def build_shareholder_yield_fcf_features(
     symbols: list[str],
     *,
     treasury_macro_d1: pd.DataFrame | None = None,
+    wide_univ_mask: pd.DataFrame | None = None,
     cutoff_date: date | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Build strictly double-temporal PIT shareholder yield, FCF quality & veto v2 features.
@@ -1368,12 +1369,25 @@ def build_shareholder_yield_fcf_features(
     debt_to_assets_p = (debt_p / assets_p).clip(0.0, 1.5)
     lev_delta = debt_to_assets - debt_to_assets_p
 
-    # Cross-sectional percentile ranks per trading day (100% same-day PIT; inputs already filed+1td)
-    pct_fcf = pit_fcf_yield_v2.rank(axis=1, pct=True)
-    pct_opm = op_margin.rank(axis=1, pct=True)
-    pct_dil = pit_net_buyback_yield_shares.rank(axis=1, pct=True)
-    pct_lev = debt_to_assets.rank(axis=1, pct=True)
-    pct_noa = pit_sloan_noa_accruals.rank(axis=1, pct=True)
+    # Cross-sectional percentile ranks per trading day (100% same-day PIT; inputs already filed+1td).
+    # Mask with PIT dynamic constituent mask so future index entrants never contaminate historical ranks.
+    if wide_univ_mask is not None:
+        univ_mask = (
+            wide_univ_mask.reindex(index=cal_index, columns=symbols)
+            .fillna(False)
+            .astype(bool)
+        )
+        pct_fcf = pit_fcf_yield_v2.where(univ_mask).rank(axis=1, pct=True)
+        pct_opm = op_margin.where(univ_mask).rank(axis=1, pct=True)
+        pct_dil = pit_net_buyback_yield_shares.where(univ_mask).rank(axis=1, pct=True)
+        pct_lev = debt_to_assets.where(univ_mask).rank(axis=1, pct=True)
+        pct_noa = pit_sloan_noa_accruals.where(univ_mask).rank(axis=1, pct=True)
+    else:
+        pct_fcf = pit_fcf_yield_v2.rank(axis=1, pct=True)
+        pct_opm = op_margin.rank(axis=1, pct=True)
+        pct_dil = pit_net_buyback_yield_shares.rank(axis=1, pct=True)
+        pct_lev = debt_to_assets.rank(axis=1, pct=True)
+        pct_noa = pit_sloan_noa_accruals.rank(axis=1, pct=True)
 
     f1 = ((pct_fcf < 0.15) & (pit_fcf_yield_v2 < 0.0)).astype(np.float32)
     f2 = ((pct_opm < 0.15) & (op_margin < 0.0)).astype(np.float32)
@@ -1894,6 +1908,7 @@ def verify_dual_cutoff_truncation(
     calendar_dates: list[date],
     all_symbols: list[str],
     hourly_test_symbols: list[str],
+    wide_univ_mask: pd.DataFrame | None = None,
     cutoffs: tuple[date, ...] = DUAL_CUTOFF_DATES,
 ) -> dict[str, Any]:
     """Recompute all Stage 5 feature groups under each cutoff and assert `max_abs_diff == 0.0`.
@@ -1961,6 +1976,11 @@ def verify_dual_cutoff_truncation(
             cal_tr,
             all_symbols,
             treasury_macro_d1=reg_tr,
+            wide_univ_mask=(
+                wide_univ_mask.reindex(index=cal_tr_idx, columns=all_symbols)
+                if wide_univ_mask is not None
+                else None
+            ),
             cutoff_date=cut,
         )
 
@@ -2132,6 +2152,19 @@ def run_stage5_alphapilot_pipeline(
 
     # 6. Build Double-Temporal PIT Fundamentals, Shareholder Yield & Quality Veto v2
     print("[Stage5] Building fg_shareholder_yield_fcf & pit_quality_veto_v2...", flush=True)
+    univ_mask_path = apex_dir / "wide_univ_mask.parquet"
+    if univ_mask_path.is_file():
+        wide_univ_mask = pd.read_parquet(univ_mask_path)
+        wide_univ_mask.index = pd.to_datetime(wide_univ_mask.index)
+        wide_univ_mask = wide_univ_mask.reindex(index=cal_index, columns=core_symbols).fillna(False).astype(bool)
+    else:
+        wide_univ_mask = (
+            apex_panel.assign(_in_u=True)
+            .pivot(index="date", columns="symbol", values="_in_u")
+            .reindex(index=cal_index, columns=core_symbols)
+            .fillna(False)
+            .astype(bool)
+        )
     fg_fund = build_shareholder_yield_fcf_features(
         financials_df,
         ciks_df,
@@ -2143,6 +2176,7 @@ def run_stage5_alphapilot_pipeline(
         calendar_dates,
         core_symbols,
         treasury_macro_d1=regime_d1,
+        wide_univ_mask=wide_univ_mask,
     )
 
     # 7. Assemble `stage5_stock_orth_panel.parquet` aligned strictly to us_apex_panel `(date, symbol)`
@@ -2203,6 +2237,7 @@ def run_stage5_alphapilot_pipeline(
         calendar_dates=calendar_dates,
         all_symbols=core_symbols,
         hourly_test_symbols=test_syms,
+        wide_univ_mask=wide_univ_mask,
         cutoffs=DUAL_CUTOFF_DATES,
     )
 

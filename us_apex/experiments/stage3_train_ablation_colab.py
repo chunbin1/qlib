@@ -217,6 +217,37 @@ def batched_topk_ic_loss(score: torch.Tensor, y_ex: torch.Tensor, valid_mask: to
     return -5.0 * top_ret - 0.5 * ic.mean()
 
 
+def split_train_val_with_embargo(
+    all_tr_t: list[int] | np.ndarray,
+    embargo_td: int,
+    *,
+    horizon_td: int | None = None,
+    val_frac: float = 0.15,
+    min_val: int = 30,
+    min_train: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split sorted training day indices into `(tr_t, va_t)` with a strict embargo gap."""
+    arr = np.asarray(all_tr_t, dtype=np.int64)
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError("all_tr_t must be a non-empty 1D sequence of trading-day indices")
+    eff_embargo = max(int(embargo_td), int(horizon_td) if horizon_td is not None else 0)
+    n_val = max(int(min_val), int(len(arr) * float(val_frac)))
+    n_tr = len(arr) - n_val - eff_embargo
+    if n_tr < int(min_train):
+        raise ValueError(
+            f"Insufficient training days after embargo: total={len(arr)}, n_val={n_val}, "
+            f"embargo_td={eff_embargo}, remaining_tr={n_tr}"
+        )
+    tr_t = arr[:n_tr]
+    va_t = arr[-n_val:]
+    eff_horizon = int(horizon_td) if horizon_td is not None else eff_embargo
+    if int(va_t[0]) - int(tr_t[-1]) <= eff_horizon:
+        raise AssertionError(
+            f"Embargo violation: va_t[0]={int(va_t[0])} - tr_t[-1]={int(tr_t[-1])} <= horizon={eff_horizon}"
+        )
+    return tr_t, va_t
+
+
 def _compute_mkt_z(mkt_raw: pd.DataFrame, dates: pd.DatetimeIndex, mkt_cols: list[str]) -> np.ndarray:
     m_df = mkt_raw.copy()
     m_df.index = pd.to_datetime(m_df.index)
@@ -398,9 +429,7 @@ def main() -> None:
             p_cat[te_mask] = fold_cat_preds.astype(np.float32)
 
             # 2. 5-seed bf16 MASTER-FactorGate
-            n_val = max(30, int(len(all_tr_t) * 0.15))
-            tr_t = np.array(all_tr_t[:-n_val], dtype=np.int64)
-            va_t = np.array(all_tr_t[-n_val:], dtype=np.int64)
+            tr_t, va_t = split_train_val_with_embargo(all_tr_t, embargo_td=EMBARGO_TD, horizon_td=40)
             va_idx = torch.tensor(va_t, device=device)
             te_idx = torch.tensor(test_t, device=device)
 

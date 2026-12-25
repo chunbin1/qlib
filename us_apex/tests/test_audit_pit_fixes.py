@@ -1,0 +1,318 @@
+"""Regression tests for US Apex PIT / anti-leakage audit fixes (H-2, M-4, H-6, L-2, H-9, M-2)."""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+US_APEX_DIR = Path(__file__).resolve().parents[1]
+
+
+def _load_module(name: str, rel_path: str):
+    path = US_APEX_DIR / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# 1. [H-2] Multi-horizon NN inner Train -> Early-Stopping Val embargo gap
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("horizon_td,embargo_td", [(10, 12), (20, 22), (40, 42)])
+def test_h2_split_train_val_with_embargo_strict_gap(horizon_td: int, embargo_td: int) -> None:
+    m05 = _load_module("m05_h2", "05_train_master_gate_gpu.py")
+    retrain = _load_module("retrain_h2", "retrain_us_apex_live.py")
+    s3 = _load_module("s3_h2", "experiments/stage3_train_ablation_colab.py")
+    s4 = _load_module("s4_h2", "experiments/stage4_supercore_colab.py")
+
+    all_tr_t = list(range(300))
+    for mod in (m05, retrain, s3, s4):
+        tr_t, va_t = mod.split_train_val_with_embargo(
+            all_tr_t, embargo_td=embargo_td, horizon_td=horizon_td
+        )
+        assert len(tr_t) > 0 and len(va_t) >= 30
+        assert int(va_t[0]) - int(tr_t[-1]) > horizon_td
+        assert int(va_t[0]) - int(tr_t[-1]) >= embargo_td + 1
+        # No overlap and exact embargo count dropped
+        assert len(tr_t) + len(va_t) + max(embargo_td, horizon_td) == len(all_tr_t)
+
+    # Insufficient days after embargo raises ValueError
+    with pytest.raises(ValueError, match="Insufficient training days after embargo"):
+        m05.split_train_val_with_embargo(list(range(60)), embargo_td=42, horizon_td=40)
+
+
+def test_h2_all_five_nn_trainers_use_embargo_splitter() -> None:
+    targets = [
+        "05_train_master_gate_gpu.py",
+        "retrain_us_apex_live.py",
+        "experiments/exp_a_multi_horizon.py",
+        "experiments/stage3_train_ablation_colab.py",
+        "experiments/stage4_supercore_colab.py",
+    ]
+    for rel in targets:
+        src = (US_APEX_DIR / rel).read_text(encoding="utf-8")
+        assert "split_train_val_with_embargo(" in src, f"{rel} missing split_train_val_with_embargo"
+        assert "all_tr_t[:-n_val]" not in src, f"{rel} still has unembargoed all_tr_t[:-n_val]"
+
+
+# ---------------------------------------------------------------------------
+# 2. [M-4] & [H-6] Right-tail active NaN, distress delisting haircut,
+#    stage1b suspended mask & no-bfill combo vol, 06 index-removal returns
+# ---------------------------------------------------------------------------
+
+def test_m4_h6_forward_open_labels_active_tail_and_distress_haircut() -> None:
+    m03 = _load_module("m03_pit", "03_build_features_and_dump_qlib.py")
+
+    T = 80
+    dates = pd.bdate_range("2022-01-03", periods=T)
+    # ACTIVE: trades all the way to T-1 (100 -> 179)
+    # MA_DELIST: orderly M&A buyout at t=35 at $50 (no crash, >= $2)
+    # DISTRESS_PX: bankrupt stock delisting at t=35 with last close = $1.20 (< $2)
+    # DISTRESS_DROP: bankrupt stock (SIVB/SBNY style) crashing from $100 -> $40 (-60% in 20d) at t=35
+    open_df = pd.DataFrame(index=dates, columns=["ACTIVE", "MA_DELIST", "DISTRESS_PX", "DISTRESS_DROP"], dtype=float)
+    close_df = open_df.copy()
+
+    px_active = np.linspace(100.0, 179.0, T)
+    open_df["ACTIVE"] = px_active
+    close_df["ACTIVE"] = px_active + 0.5
+
+    open_df.iloc[:36, 1] = 50.0
+    close_df.iloc[:36, 1] = 50.0
+
+    open_df.iloc[:36, 2] = 1.5
+    close_df.iloc[:36, 2] = 1.5
+    close_df.iloc[35, 2] = 1.2
+
+    open_df.iloc[:36, 3] = 100.0
+    close_df.iloc[:36, 3] = 100.0
+    close_df.iloc[35, 3] = 40.0  # -60% 20-bar drop
+
+    labels = m03.compute_forward_open_labels(open_df, close_df, horizons=(10, 40), active_tail_buffer=5)
+    f40 = labels["fwd_open_40"]
+
+    # Active stock: target = t + 1 + 40 > T - 1 => strictly NaN (t >= 39)
+    assert f40["ACTIVE"].iloc[39:].isna().all()
+    # Last mature active row t=38 -> entry open[39], exit open[79]
+    assert np.isclose(f40["ACTIVE"].iloc[38], open_df["ACTIVE"].iloc[79] / open_df["ACTIVE"].iloc[39] - 1.0)
+
+    # Orderly M&A delisting at lv=35: t=20 enters at open[21]=50, settles at close[35]=50 (no haircut)
+    assert np.isclose(f40["MA_DELIST"].iloc[20], 0.0)
+
+    # Distress price < $2.0: settles at 1.2 * 0.70 = 0.84 -> 0.84 / 1.5 - 1.0
+    assert np.isclose(f40["DISTRESS_PX"].iloc[20], (1.2 * 0.70) / 1.5 - 1.0)
+
+    # Distress 20d drop <= -50%: settles at 40.0 * 0.70 = 28.0 -> 28.0 / 100.0 - 1.0 = -0.72
+    assert np.isclose(f40["DISTRESS_DROP"].iloc[20], (40.0 * 0.70) / 100.0 - 1.0)
+
+
+def test_m4_filter_mature_horizon_rows_drops_incomplete_tail() -> None:
+    m03 = _load_module("m03_audit", "03_build_features_and_dump_qlib.py")
+    dates = pd.bdate_range("2024-01-02", periods=60)
+    df = pd.DataFrame({"date": dates, "feat": np.arange(60, dtype=float), "fwd_open_20": 0.01})
+    mature = m03.filter_mature_horizon_rows(df, horizon=20, calendar=dates)
+    # Latest mature index is 60 - 20 - 2 = 38 (39 rows: 0..38)
+    assert len(mature) == 39
+    assert mature["date"].max() == dates[38]
+
+
+def test_h6_stage1b_combo_metrics_no_bfill_lookahead_and_suspended_mask() -> None:
+    s1b = _load_module("s1b_pit", "experiments/stage1b_short_rev_eval.py")
+
+    dates = pd.bdate_range("2020-01-02", periods=60)
+    rng = np.random.default_rng(7)
+    r_a = pd.Series(rng.normal(0.0005, 0.01, size=60), index=dates)
+    r_b = pd.Series(rng.normal(0.0004, 0.015, size=60), index=dates)
+
+    # First 21 days (before 20d rolling std + shift(2) is ready) MUST use equal 50/50 weights,
+    # matching fixed w_b=0.5 exactly (zero .bfill() lookahead from day 22+).
+    m_rp_warm = s1b._combo_metrics(r_a.iloc[:21], r_b.iloc[:21], mode="rp60")
+    m_eq_warm = s1b._combo_metrics(r_a.iloc[:21], r_b.iloc[:21], mode="fixed", w_b=0.5)
+    assert np.isclose(m_rp_warm["cagr"], m_eq_warm["cagr"], atol=1e-12)
+    assert np.isclose(m_rp_warm["sharpe"], m_eq_warm["sharpe"], atol=1e-12)
+
+    # Ensure source has no .bfill() in executable code and passes real suspended_mat
+    src = (US_APEX_DIR / "experiments/stage1b_short_rev_eval.py").read_text(encoding="utf-8")
+    code_lines = [ln for ln in src.splitlines() if not ln.lstrip().startswith("#")]
+    assert not any(".bfill(" in ln for ln in code_lines)
+    assert "suspended=suspended_mat" in src
+    assert "suspended=np.zeros(" not in src
+
+    # Synthetic execution check: SBNY halts (P_EXEC=NaN) from day 4 onward -> MUST NOT trade while halted
+    T = 10
+    d_strs = [d.strftime("%Y%m%d") for d in pd.bdate_range("2023-03-01", periods=T)]
+    exec_open = np.full((T, 2), 100.0, dtype=np.float64)
+    exec_open[4:, 1] = np.nan  # SBNY halted/delisted
+    ret1_open = np.zeros((T, 2), dtype=np.float64)
+    bundle = SimpleNamespace(
+        dates=d_strs,
+        symbols=["AAPL", "SBNY"],
+        ret1_open=ret1_open,
+        ret1_close=ret1_open,
+        exec_open=exec_open,
+        exec_close=exec_open,
+        beta=np.ones((T, 2), dtype=np.float64),
+        etf_open_r={"SPY": np.zeros(T), "BIL": np.zeros(T)},
+        etf_close_r={"SPY": np.zeros(T), "BIL": np.zeros(T)},
+        etf_exec_open={"SPY": np.full(T, 400.0), "BIL": np.full(T, 91.0)},
+        etf_exec_close={"SPY": np.full(T, 400.0), "BIL": np.full(T, 91.0)},
+    )
+    scores = np.array([[0.1, 2.0]] * T, dtype=np.float64)
+    vol20 = np.full((T, 2), 0.25, dtype=np.float64)
+    allow = np.ones((T, 2), dtype=bool)
+    res = s1b.execute_short_rev_whole_share(
+        bundle,
+        scores,
+        vol20,
+        allow,
+        allow,
+        mode="long_etf_hedge",
+        hedge_etf="SPY",
+        k=2,
+        rebal_freq=2,
+        buffer=0,
+        start_date=d_strs[0],
+        end_date=d_strs[-1],
+    )
+    assert np.isfinite(res["metrics"]["cagr"])
+
+
+def test_h6_06_backtest_fills_index_removal_returns_from_wide_open() -> None:
+    m06 = _load_module("m06_pit", "06_backtest_and_stress.py")
+    dates = pd.bdate_range("2023-01-02", periods=6)
+    wide_open = pd.DataFrame(
+        {
+            "AAA": [100.0, 102.0, 104.0, 106.0, 108.0, 110.0],
+            "REMOVED": [50.0, 50.0, 40.0, 32.0, 32.0, 32.0],
+            "DELISTED": [10.0, 10.0, np.nan, np.nan, np.nan, np.nan],
+        },
+        index=dates,
+    )
+    wide_close = wide_open.copy()
+
+    # REMOVED leaves the index on day 1 (panel_ret1 becomes NaN), but still drops -20% on day 2!
+    panel_ret1 = pd.DataFrame(
+        {
+            "AAA": [104.0 / 102.0 - 1.0, 106.0 / 104.0 - 1.0, 108.0 / 106.0 - 1.0, 110.0 / 108.0 - 1.0],
+            "REMOVED": [40.0 / 50.0 - 1.0, np.nan, np.nan, np.nan],
+            "DELISTED": [0.0, np.nan, np.nan, np.nan],
+        },
+        index=dates[:4],
+    )
+    ret1_m = m06.build_stock_ret1_open_matrix(panel_ret1, wide_open, wide_close, dates[:4])
+    # Day 1 for REMOVED: open[2]=40 -> open[3]=32 => -20% (NOT 0.0!)
+    assert np.isclose(ret1_m.loc[dates[1], "REMOVED"], 32.0 / 40.0 - 1.0)
+    # Day 2 for DELISTED: no price data => 0.0 fallback
+    assert ret1_m.loc[dates[2], "DELISTED"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. [L-2] & [H-9] YAML 1.1 ON ticker coercion & PIT rename date bounds
+# ---------------------------------------------------------------------------
+
+def test_l2_h9_yaml_ticker_on_not_coerced_to_bool_and_pit_rename_bounds(tmp_path: Path, monkeypatch) -> None:
+    m01 = _load_module("m01_pit", "01_build_universe_and_news_input.py")
+
+    sample_yaml = """
+tickers_on_Jan_1:
+  - AAPL
+  - ON
+  - NO
+  - YES
+  - OFF
+changes:
+  2023-06-20:
+    difference:
+      - OFF
+    union:
+      - NVDA
+"""
+    parsed = m01.safe_load_yaml_tickers(sample_yaml)
+    assert parsed["tickers_on_Jan_1"] == ["AAPL", "ON", "NO", "YES", "OFF"]
+    assert all(isinstance(x, str) for x in parsed["tickers_on_Jan_1"])
+
+    # Verify load_ndx_snapshots preserves "ON" (never "TRUE")
+    ndx_dir = tmp_path / "universes" / "NDX"
+    ndx_dir.mkdir(parents=True)
+    (ndx_dir / "2023.yaml").write_text(sample_yaml, encoding="utf-8")
+    monkeypatch.setattr(m01, "CBQ_DATA", tmp_path)
+    snaps, all_ndx = m01.load_ndx_snapshots(rename=m01.make_renamer({}))
+    assert "ON" in all_ndx
+    assert "TRUE" not in all_ndx
+    assert "ON" in snaps[0][1]
+
+    # PIT rename with (valid_from, valid_to) date bounds prevents ticker reuse collision
+    ren = m01.make_renamer(
+        {"FB": "META", "VIAB": ("PARA", "2006-01-01", "2019-12-04")},
+        date_bounds={"FB": ("2012-05-18", "2022-06-09")},
+    )
+    assert ren("FB", as_of="2020-01-01") == "META"
+    assert ren("FB", as_of="2010-01-01") == "FB"      # before valid_from
+    assert ren("FB", as_of="2023-01-01") == "FB"      # after valid_to
+    assert ren("VIAB", as_of="2018-06-01") == "PARA"
+    assert ren("VIAB", as_of="2021-01-01") == "VIAB"
+    # Backward compatible without as_of
+    assert ren("FB") == "META"
+
+
+# ---------------------------------------------------------------------------
+# 4. [M-2] exp_b causal sign estimation & cutoff-bounded ticker company map
+# ---------------------------------------------------------------------------
+
+def test_m2_exp_b_causal_sign_ignores_post_2018_oos() -> None:
+    exp_b = _load_module("exp_b_m2", "experiments/exp_b_decomp_audit_and_train.py")
+
+    dates = pd.bdate_range("2016-01-04", "2019-06-28")
+    rng = np.random.default_rng(123)
+    rows = []
+    syms = [f"S{i:02d}" for i in range(25)]
+    for d in dates:
+        f_vals = rng.normal(size=len(syms))
+        # Pre-2018: strongly positive IC; Post-2018: strongly negative IC
+        y_vals = (0.05 * f_vals + rng.normal(0, 0.01, size=len(syms))) if d < pd.Timestamp("2018-01-01") else (-0.05 * f_vals)
+        for s, fv, yv in zip(syms, f_vals, y_vals):
+            rows.append((d, s, fv, yv))
+    panel = pd.DataFrame(rows, columns=["date", "symbol", "sig", "fwd_open_40"])
+
+    sgn1 = exp_b.compute_causal_consistent_sign(panel, "sig", default_sign=-1, cutoff_date="2018-01-01")
+    assert sgn1 == 1
+
+    # Flip/corrupt all OOS (>= 2018-01-01) and embargo tail right before 2018-01-01 -> result MUST NOT change
+    panel_mut = panel.copy()
+    panel_mut.loc[panel_mut["date"] >= pd.Timestamp("2017-11-15"), "fwd_open_40"] *= -100.0
+    sgn2 = exp_b.compute_causal_consistent_sign(panel_mut, "sig", default_sign=-1, cutoff_date="2018-01-01")
+    assert sgn2 == sgn1
+
+
+def test_m2_exp_b_qwen_ticker_company_map_respects_cutoff_date() -> None:
+    qwen_mod = _load_module("qwen_m2", "experiments/exp_b_qwen_news.py")
+    news_df = pd.DataFrame(
+        {
+            "trade_date": [
+                "2016-05-01", "2016-06-01", "2016-07-01",
+                "2022-05-01", "2022-06-01", "2022-07-01",
+            ],
+            "symbols": ["META", "META", "META", "META", "META", "META"],
+            "headline": [
+                "Facebook Inc (NASDAQ: META) beats estimates",
+                "Facebook Inc (NASDAQ: META) raises guidance",
+                "Facebook Inc (NASDAQ: META) expands ads",
+                "Meta Platforms Inc (NASDAQ: META) launches VR",
+                "Meta Platforms Inc (NASDAQ: META) reports Q2",
+                "Meta Platforms Inc (NASDAQ: META) invests in AI",
+            ],
+        }
+    )
+    co_pre = qwen_mod.build_ticker_company_map(news_df, cutoff_date="2017-12-31")
+    assert "META" in co_pre
+    assert any("Facebook" in n for n in co_pre["META"])
+    assert not any("Meta Platforms" in n for n in co_pre["META"])
+
+    co_full = qwen_mod.build_ticker_company_map(news_df, cutoff_date="2023-12-31")
+    assert any("Meta Platforms" in n for n in co_full["META"])

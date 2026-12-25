@@ -580,3 +580,86 @@ def test_holding_company_cik_transition_and_rejects_foreign_blkb_cik() -> None:
     # 2. Buyback shrinkage (-log(0.98) ~= +0.0202) stays continuous across the 2024-11-06 old->new CIK handoff!
     bb_post = float(res["pit_net_buyback_yield_shares"].loc[pd.Timestamp("2025-04-01"), "BLK"])
     assert np.isclose(bb_post, -np.log(0.98), atol=1e-3)
+
+
+def test_quality_veto_v2_cross_sectional_rank_respects_pit_univ_mask() -> None:
+    """[M-4] Future index entrants (wide_univ_mask == False) must NEVER enter historical
+    cross-sectional percentile denominators for pit_fragile_score_v2 / pit_quality_veto_v2.
+    """
+    cal = [d.date() for d in pd.bdate_range("2021-01-04", "2021-06-30")]
+    cal_idx = pd.DatetimeIndex(pd.to_datetime(cal), name="date")
+    active_syms = [f"ACT{i}" for i in range(6)]
+    future_syms = [f"FUT{i}" for i in range(6)]
+    all_syms = active_syms + future_syms
+
+    ciks_rows = [
+        {"cik": f"{1000 + i:010d}", "symbol": s, "from": date(2015, 1, 1), "to": date(2026, 12, 31)}
+        for i, s in enumerate(all_syms)
+    ]
+    ciks_df = pd.DataFrame(ciks_rows)
+    raw_close = pd.DataFrame(100.0, index=cal_idx, columns=all_syms)
+
+    def _make_fin(future_ocf: float) -> pd.DataFrame:
+        rows = []
+        av = pd.Timestamp("2021-02-15 21:00:00")
+        for i, s in enumerate(all_syms):
+            cik = f"{1000 + i:010d}"
+            is_fut = s.startswith("FUT")
+            # ACT0 is distressed (negative FCF & negative op_inc); ACT1..ACT5 are healthy
+            if s == "ACT0":
+                ocf, op_inc, rev, debt = -2.0e9, -1.5e9, 1.0e10, 9.0e10
+            elif is_fut:
+                ocf, op_inc, rev, debt = future_ocf, future_ocf, 1.0e10, 1.0e9
+            else:
+                ocf, op_inc, rev, debt = (1.0 + i) * 1.0e9, (1.0 + i) * 1.0e9, 1.0e10, 1.0e10
+            for item, val, unit, span in [
+                ("operating_cash_flow", ocf, "USD", "FY"),
+                ("capex", 1.0e8, "USD", "FY"),
+                ("net_income", op_inc, "USD", "FY"),
+                ("operating_income", op_inc, "USD", "FY"),
+                ("revenue", rev, "USD", "FY"),
+                ("total_assets", 1.0e11, "USD", "I"),
+                ("total_liabilities", 5.0e10, "USD", "I"),
+                ("cash", 5.0e9, "USD", "I"),
+                ("debt", debt, "USD", "I"),
+                ("shares_outstanding", 1.0e9, "shares", "I"),
+            ]:
+                rows.append(
+                    {
+                        "cik": cik,
+                        "item": item,
+                        "start": date(2020, 1, 1),
+                        "end": date(2020, 12, 31),
+                        "value": val,
+                        "unit": unit,
+                        "form": "10-K",
+                        "accn": f"{s}-2020",
+                        "available": av,
+                        "span": span,
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    empty_sc = pd.DataFrame(columns=["cik", "accn", "form", "available", "class", "counted", "shares", "eps", "symbol"])
+    empty_sh = pd.DataFrame(columns=["symbol", "available", "shares", "counted"])
+    empty_dv = pd.DataFrame(columns=["date", "symbol", "dividend", "special", "announce_date", "pay_date"])
+    empty_sp = pd.DataFrame(columns=["date", "symbol", "numerator", "denominator", "spin"])
+
+    univ_mask = pd.DataFrame(False, index=cal_idx, columns=all_syms, dtype=bool)
+    univ_mask[active_syms] = True
+
+    res_a = build_shareholder_yield_fcf_features(
+        _make_fin(-5.0e9), ciks_df, empty_sc, empty_sh, empty_dv, empty_sp,
+        raw_close, cal, all_syms, wide_univ_mask=univ_mask,
+    )
+    res_b = build_shareholder_yield_fcf_features(
+        _make_fin(+5.0e10), ciks_df, empty_sc, empty_sh, empty_dv, empty_sp,
+        raw_close, cal, all_syms, wide_univ_mask=univ_mask,
+    )
+
+    check_dt = pd.Timestamp("2021-04-01")
+    for col in ("pit_fragile_score_v2", "pit_quality_veto_v2"):
+        a_vals = res_a[col].loc[check_dt, active_syms].to_numpy(dtype=np.float64)
+        b_vals = res_b[col].loc[check_dt, active_syms].to_numpy(dtype=np.float64)
+        assert np.array_equal(a_vals, b_vals), f"{col} changed when non-constituent FUT stocks were perturbed!"
+
