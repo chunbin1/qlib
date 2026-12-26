@@ -407,19 +407,34 @@ def main() -> None:
     panel["date"] = mi.get_level_values(0).to_numpy()
     panel["symbol"] = mi.get_level_values(1).to_numpy()
 
-    # Merge Group D: 5m microstructure (with staleness guard & neutral median filled)
+    # Merge Group D: 5m microstructure (with staleness gate & degraded marker)
     m5 = pd.read_parquet(CACHE_DIR / "micro_5m.parquet")
+    m5_stale_marker = CACHE_DIR / "micro_5m_freshness.json"
     if not m5.empty and "date" in m5.columns and not panel.empty:
+        from cn_data_hub import io as hub_io
+
         m5_max = pd.to_datetime(m5["date"]).max()
         pan_max = pd.to_datetime(panel["date"]).max()
         stale_days = int((pan_max - m5_max).days) if (pd.notna(m5_max) and pd.notna(pan_max)) else 999
-        if stale_days > 10:
-            print(
+        is_stale_5m = stale_days > 10
+        hub_io.save_json_atomic(
+            m5_stale_marker,
+            {
+                "micro_5m_max_date": str(m5_max.date()) if pd.notna(m5_max) else None,
+                "panel_max_date": str(pan_max.date()) if pd.notna(pan_max) else None,
+                "stale_calendar_days": stale_days,
+                "degraded": is_stale_5m,
+                "reason": f"stale_micro_5m:{stale_days}d" if is_stale_5m else None,
+            },
+        )
+        if is_stale_5m:
+            msg = (
                 f"[Features][WARN][STALE_MICRO_5M] micro_5m.parquet max_date={m5_max.date()} lags panel "
-                f"max_date={pan_max.date()} by {stale_days} calendar days (>10d).",
-                file=sys.stderr,
-                flush=True,
+                f"max_date={pan_max.date()} by {stale_days} calendar days (>10d)."
             )
+            print(msg, file=sys.stderr, flush=True)
+            if os.environ.get("CBQ_STRICT_MICRO_5M_FRESHNESS", "0").strip() == "1":
+                raise RuntimeError(msg)
     m5_keep = [
         "date", "symbol",
         "m5_late_early_diff_5d", "m5_late_early_diff_20d",

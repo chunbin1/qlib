@@ -182,19 +182,9 @@ def derive_open_limit_masks(
     and switches to `adj_open` vs `prev_adj_close` on ex-dividend / split dates
     (`|af_t / af_{t-1} - 1| >= 0.005`) when `adj_open` and `adj_close` are provided.
     """
-    lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
+    from cn_data_hub.codes import build_board_limit_pct_df
 
-    if star_cols:
-        lim_pct[star_cols] = 0.20
-    if chinext_cols:
-        lim_pct.loc[cal >= CHINEXT_20PCT_DATE, chinext_cols] = 0.20
-    if main_cols:
-        main_st = pd.DataFrame(False, index=cal, columns=codes)
-        main_st[main_cols] = is_st[main_cols].fillna(False).astype(bool)
-        lim_pct = lim_pct.where(~main_st, 0.05)
+    lim_pct = build_board_limit_pct_df(cal, codes, is_st)
 
     prev_raw_close = raw_close.ffill().shift(1)
     valid = prev_raw_close.notna() & (prev_raw_close > 0) & raw_open.notna() & (raw_open > 0)
@@ -1974,7 +1964,6 @@ def run_cash_lot_backtest(
                 day_def_turn += d_sell
 
             held_idxs = [int(j) for j in np.where(adj_shares > 1e-12)[0]]
-            cur_exp = pre_eq_val / pre_nav
 
             if target_exp <= 1e-6:
                 # Full risk-off: liquidate all tradable holdings (respecting T+1)

@@ -200,20 +200,39 @@ def run_sync_daily(
     bronze_5m_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
     quote_supplement: Any = None,
     pit_update_fn: Any = None,
+    sync_pit_fundamentals: bool | None = None,
     sync_features_u8: bool | None = None,
     u8_update_fn: Any = None,
 ) -> dict[str, Any]:
-    """Run one-shot daily chain: optional PIT ledger -> silver -> features -> features_u8 -> manifest -> hot cloud push."""
+    """Run one-shot daily chain: PIT ledger -> silver -> features -> features_u8 -> manifest -> hot cloud push."""
+    from .contract import SILVER_PIT_YJBB_RELPATH
+
     root = Path(hub_root).expanduser()
     silver_dir = root / "silver"
     features_dir = root / "features"
     features_u8_dir = root / "features_u8"
 
-    # Optional PIT fundamentals ledger incremental update before Silver so exact_pit_fin_risk sees latest disclosures
+    # Incremental PIT fundamentals ledger update before Silver so exact_pit_fin_risk sees latest disclosures
     pit_res: dict[str, Any] | None = None
     if pit_update_fn is not None:
         raw_pit = pit_update_fn(silver_dir=silver_dir, target_date=target_date)
         pit_res = raw_pit if isinstance(raw_pit, dict) else {"ok": True, "result": str(raw_pit)}
+    else:
+        eff_sync_pit = (
+            bool(sync_pit_fundamentals)
+            if sync_pit_fundamentals is not None
+            else (silver_update_fn is None and (silver_dir / SILVER_PIT_YJBB_RELPATH).is_file())
+        )
+        if eff_sync_pit:
+            try:
+                raw_pit = _call_optional_module_fn(
+                    "cn_data_hub.v2.silver",
+                    ("sync_pit_fundamentals_yjbb",),
+                    {"silver_dir": silver_dir, "target_date": target_date},
+                )
+                pit_res = raw_pit if isinstance(raw_pit, dict) else {"status": "ok", "result": str(raw_pit)}
+            except Exception as exc:
+                pit_res = {"status": "warn_pit_sync_failed", "error": str(exc)}
 
     if silver_update_fn is not None:
         silver_kwargs: dict[str, Any] = {"silver_dir": silver_dir, "target_date": target_date}

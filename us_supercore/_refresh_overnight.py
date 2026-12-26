@@ -222,12 +222,13 @@ def _build_incremental_alphapilot_features(
     s3["symbol"] = s3["symbol"].astype(str)
     s3 = s3[s3["date"] <= pd.Timestamp(eff_raw_cutoff)]
 
-    # Align s3 fundamentals onto keys with strictly causal per-symbol ffill
+    # Align s3 fundamentals onto active PIT keys with strictly causal per-symbol ffill bounded by 400td (~18m staleness gate)
     s3_merged = keys.merge(s3.drop_duplicates(["date", "symbol"], keep="last"), on=["date", "symbol"], how="left")
     s3_merged = s3_merged.sort_values(["symbol", "date"])
     for fc in s3_cols[2:]:
-        s3_merged[fc] = s3_merged.groupby("symbol", sort=False)[fc].ffill()
+        s3_merged[fc] = s3_merged.groupby("symbol", sort=False)[fc].ffill(limit=400)
     s3_merged = s3_merged.sort_values(["date", "symbol"]).reset_index(drop=True)
+    s3_merged["in_univ"] = True
 
     qv = build_one_sided_quality_veto(s3_merged, tm_d1)
     stock_orth = stock_orth.merge(qv, on=["date", "symbol"], how="left")

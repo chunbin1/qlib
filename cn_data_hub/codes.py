@@ -162,6 +162,44 @@ def limit_pct(code: str, is_st: bool = False, *, trade_date: Any = None) -> floa
     return 0.0 if ratio is None else ratio * 100.0
 
 
+def build_board_limit_pct_df(
+    cal: Any,
+    codes: Any,
+    is_st: Any = None,
+) -> Any:
+    """Vectorized canonical A-share daily price-limit ratio DataFrame ``(T, N)`` float32.
+
+    Single source of truth for all CN feature builders & backtest engines:
+      - STAR (``SH688/689``): 0.20
+      - ChiNext (``SZ30*``): 0.10 before ``2020-08-24``, 0.20 on/after ``2020-08-24``
+      - BJ (``BJ*``): 0.30
+      - Main Board (``SH60/SZ00``): 0.10; ST is 0.05 strictly before ``2026-07-06`` and 0.10 on/after ``2026-07-06``.
+    """
+    import numpy as np
+    import pandas as pd
+
+    cal_idx = pd.DatetimeIndex(cal)
+    code_list = list(codes)
+    lim_pct = pd.DataFrame(0.10, index=cal_idx, columns=code_list, dtype="float32")
+    star_cols = [c for c in code_list if is_star(c)]
+    chinext_cols = [c for c in code_list if str(c).strip().upper().startswith("SZ30")]
+    bse_cols = [c for c in code_list if str(c).strip().upper().startswith("BJ")]
+    main_cols = [c for c in code_list if str(c).strip().upper().startswith(("SH60", "SZ00"))]
+
+    if star_cols:
+        lim_pct[star_cols] = np.float32(0.20)
+    if bse_cols:
+        lim_pct[bse_cols] = np.float32(0.30)
+    if chinext_cols:
+        lim_pct.loc[cal_idx >= pd.Timestamp(CHINEXT_REFORM_DATE), chinext_cols] = np.float32(0.20)
+    if main_cols and is_st is not None:
+        pre_st_reform = pd.Series(cal_idx < pd.Timestamp(MAIN_ST_5PCT_END_DATE), index=cal_idx)
+        main_st = is_st[main_cols].reindex(index=cal_idx).fillna(False).astype(bool)
+        main_st_5pct = main_st.mul(pre_st_reform, axis=0)
+        lim_pct[main_cols] = lim_pct[main_cols].where(~main_st_5pct, np.float32(0.05))
+    return lim_pct
+
+
 def min_buy_lot_size(code: str) -> int:
     """Minimum buy order share count (STAR 200 shares; all other A-shares 100 shares)."""
     return 200 if is_star(normalize_code(code)) else 100

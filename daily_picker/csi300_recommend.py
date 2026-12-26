@@ -709,7 +709,8 @@ def compute_market_stats(csv_dir: Path, qcodes: list[str], eval_date: str, lates
         else:
             raw_close = aligned_raw_close
 
-        limit_pct = 19.5 if (qcode.startswith("SH688") or qcode.startswith("SZ300") or qcode.startswith("SZ301")) else 9.5
+        eff_lim_pct = hub_codes.limit_pct(qcode, trade_date=eval_date)
+        limit_pct = max(0.0, eff_lim_pct - 0.5) if eff_lim_pct > 0 else 9.5
         is_limit_up = bool(pd.notna(ret_1d) and ret_1d >= limit_pct)
         is_limit_down = bool(pd.notna(ret_1d) and ret_1d <= -limit_pct)
 

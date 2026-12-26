@@ -382,19 +382,11 @@ def step_panels(univ: pd.DataFrame, cal: pd.DatetimeIndex) -> None:
     )
 
     prev_raw_close = raw_close.shift(1)
-    main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
 
-    # Board-aware limit_up / limit_down
-    lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    lim_pct[star_cols] = 0.20
-    # ChiNext moved from 10% to 20% on 2020-08-24
-    lim_pct.loc[cal >= pd.Timestamp("2020-08-24"), chinext_cols] = 0.20
-    # Main Board ST is 5%
-    main_st_mask = pd.DataFrame(False, index=cal, columns=codes)
-    main_st_mask[main_cols] = is_st[main_cols]
-    lim_pct = lim_pct.where(~main_st_mask, 0.05)
+    # Board-aware limit_up / limit_down (single source of truth via cn_data_hub.codes, incl. 2026-07-06 ST 10%)
+    from cn_data_hub.codes import build_board_limit_pct_df
+
+    lim_pct = build_board_limit_pct_df(cal, codes, is_st)
 
     limit_up = (
         prev_raw_close.notna()

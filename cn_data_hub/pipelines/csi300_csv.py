@@ -166,6 +166,26 @@ def _update_csi300_instruments(
     hub_io.write_instruments(inst_file, updated_intervals)
 
 
+def _resolve_code_vwap_mode(anchor_row: dict[str, Any] | None, *, vwap_mode: str, is_index: bool) -> str:
+    """Resolve effective vwap_mode ('raw' or 'hfq') preserving anchor continuity when vwap_mode='auto'."""
+    if is_index:
+        return "raw"
+    if vwap_mode in ("raw", "hfq"):
+        return vwap_mode
+    if anchor_row is None:
+        return "raw"
+    a_close = float(anchor_row.get("close", 0.0) or 0.0)
+    a_vwap = float(anchor_row.get("vwap", 0.0) or 0.0)
+    a_raw = float(anchor_row.get("raw_close", 0.0) or 0.0)
+    if a_close > 0 and a_vwap > 0:
+        if a_raw > 0 and abs(a_close / a_raw - 1.0) > 0.25:
+            # Disambiguate when hfq close diverges meaningfully from raw close
+            return "hfq" if abs(a_vwap / a_close - 1.0) < abs(a_vwap / a_raw - 1.0) else "raw"
+        if 0.85 <= (a_vwap / a_close) <= 1.15:
+            return "raw"
+    return "raw"
+
+
 def update_csi300_store(
     target_date: str,
     csv_dir: Path,
@@ -177,6 +197,7 @@ def update_csi300_store(
     allow_snapshot_patch: bool = True,
     run_dump: bool = True,
     lock_timeout_sec: float = 900,
+    vwap_mode: str = "auto",
 ) -> dict[str, Any]:
     """Incrementally update CSI300 CSVs via cn_data_hub and rebuild Qlib bins."""
     csv_dir = Path(csv_dir).expanduser()
@@ -361,7 +382,8 @@ def update_csi300_store(
                 overlap_anchor = df_raw[df_raw["date"] == anchor_date]
                 if not overlap_anchor.empty:
                     anchor_row["raw_close"] = float(overlap_anchor.iloc[0]["close"])
-                new_hfq = adjust.extend_hfq_rows(df_raw, anchor_row, is_index=is_index)
+                eff_vm = _resolve_code_vwap_mode(anchor_row, vwap_mode=vwap_mode, is_index=is_index)
+                new_hfq = adjust.extend_hfq_rows(df_raw, anchor_row, is_index=is_index, vwap_mode=eff_vm)
                 if new_hfq.empty:
                     staged_csvs[qcode] = official_existing
                 else:
@@ -390,7 +412,8 @@ def update_csi300_store(
                     failed_codes.add(qcode)
                     run_warnings.append(f"seed_volume_failed:{vol_err}")
                     continue
-                seeded_df = adjust.extend_hfq_rows(df_raw, anchor_row=None, is_index=is_index)
+                eff_vm = "hfq" if (vwap_mode == "hfq" and not is_index) else "raw"
+                seeded_df = adjust.extend_hfq_rows(df_raw, anchor_row=None, is_index=is_index, vwap_mode=eff_vm)
                 if not seeded_df.empty:
                     staged_csvs[qcode] = seeded_df[CSI300_CSV_COLUMNS].reset_index(drop=True)
                     full_refetch_count += 1
@@ -479,7 +502,9 @@ def update_csi300_store(
                                     run_warnings.append(f"snapshot_volume_failed:{vol_err}")
                                     continue
                                 anchor_row = prev_rows.iloc[-1].to_dict()
-                                new_row = adjust.extend_hfq_rows(bar_df, anchor_row, is_index=is_index)
+                                anchor_row["raw_close"] = float(snap.preclose)
+                                eff_vm = _resolve_code_vwap_mode(anchor_row, vwap_mode=vwap_mode, is_index=is_index)
+                                new_row = adjust.extend_hfq_rows(bar_df, anchor_row, is_index=is_index, vwap_mode=eff_vm)
                                 if new_row.empty:
                                     continue
                                 merged = pd.concat([prev_rows, new_row], ignore_index=True)

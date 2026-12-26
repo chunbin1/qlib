@@ -1083,17 +1083,9 @@ def apply_incremental_panel_update(
     st_lim = panels["is_st"].loc[lim_start_ts:]
     prev_rc_lim = rc_lim.shift(1)
 
-    lim_pct = pd.DataFrame(0.10, index=rc_lim.index, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    if star_cols:
-        lim_pct[star_cols] = 0.20
-    if chinext_cols:
-        lim_pct.loc[rc_lim.index >= pd.Timestamp("2020-08-24"), chinext_cols] = 0.20
-    if main_cols:
-        main_st_mask = pd.DataFrame(False, index=rc_lim.index, columns=codes)
-        main_st_mask[main_cols] = st_lim[main_cols]
-        lim_pct = lim_pct.where(~main_st_mask, 0.05)
+    from cn_data_hub.codes import build_board_limit_pct_df
+
+    lim_pct = build_board_limit_pct_df(rc_lim.index, codes, st_lim)
 
     limit_up_new = (
         prev_rc_lim.notna()

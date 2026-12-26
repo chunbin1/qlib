@@ -1710,25 +1710,29 @@ def append_daily_equities(
                                 tp_cand = float(q_supp["turn_pct"])
                                 if math.isfinite(tp_cand) and tp_cand >= 0:
                                     tp_val = tp_cand
-                            if (not math.isfinite(cur_fs) or cur_fs <= 0) and q_supp.get("float_shares") is not None:
+                            # Always honor authoritative float_shares / circ_mv from quote_supplement
+                            # (even for existing stocks with cur_fs > 0!) so placements, lockups & splits refresh immediately.
+                            if q_supp.get("float_shares") is not None:
                                 fs_cand = float(q_supp["float_shares"])
                                 if math.isfinite(fs_cand) and fs_cand > 0:
                                     cur_fs = fs_cand
                                     fs_refreshed_from_quote = True
-                            elif (not math.isfinite(cur_fs) or cur_fs <= 0) and q_supp.get("circ_mv") is not None and rc_val > 0:
+                            elif q_supp.get("circ_mv") is not None and rc_val > 0:
                                 cmv_cand = float(q_supp["circ_mv"])
                                 if math.isfinite(cmv_cand) and cmv_cand > 0:
                                     cur_fs = cmv_cand / rc_val
                                     fs_refreshed_from_quote = True
-                        if math.isfinite(tp_val) and tp_val >= 0.20 and vol_val > 0:
+                        if not fs_refreshed_from_quote and math.isfinite(tp_val) and tp_val >= 0.20 and vol_val > 0:
                             cur_fs = vol_val / (tp_val / 100.0)
                             fs_refreshed_from_quote = True
                         elif (
                             not fs_refreshed_from_quote
-                            and split_ratio > 1.05
+                            and split_ratio >= 1.18
                             and math.isfinite(cur_fs)
                             and cur_fs > 0
                         ):
+                            # Only scale fallback cur_fs on genuine bonus/split ratios (>=1.18, e.g. 10送2..10转10),
+                            # excluding 5%..15% pure cash dividend ex-div drops!
                             cur_fs = cur_fs * split_ratio
                         if not math.isfinite(tp_val) and math.isfinite(cur_fs) and cur_fs > 0 and vol_val > 0:
                             tp_val = (vol_val / cur_fs) * 100.0
@@ -2490,6 +2494,128 @@ def append_pit_fundamentals_yjbb(
             "total_rows": int(len(merged)),
             "appended_rows": int(len(merged) - prev_len),
         }
+
+
+def _active_yjbb_quarters_for_date(target_date: str | _date) -> list[str]:
+    """Return active A-share quarterly report periods whose disclosure window covers ``target_date``."""
+    d = _date.fromisoformat(str(target_date)[:10]) if isinstance(target_date, str) else target_date
+    yr, mo = d.year, d.month
+    if mo <= 4:
+        return [f"{yr - 1}1231", f"{yr}0331"]
+    if mo <= 8:
+        return [f"{yr - 1}1231", f"{yr}0331", f"{yr}0630"]
+    if mo <= 10:
+        return [f"{yr}0630", f"{yr}0930"]
+    return [f"{yr}0930"]
+
+
+def sync_pit_fundamentals_yjbb(
+    *,
+    silver_dir: Path | str = DEFAULT_SILVER_DIR,
+    target_date: str | None = None,
+    quarters: Sequence[str] | None = None,
+    yjbb_fetcher: Any = None,
+    lock_timeout_sec: float = 300.0,
+) -> dict[str, Any]:
+    """Incrementally fetch active-quarter yjbb disclosures and append to ``fundamentals_yjbb.parquet``.
+
+    Strictly sets ``first_notice_ts_safe = max(statutory_pit_deadline(q), notice_date)`` when notice
+    is late, and never mutates prior ``revision_seq == 0`` first-notice timestamps.
+    """
+    sdir = Path(silver_dir).expanduser()
+    eff_dt = target_date or datetime.now().date().isoformat()
+    q_list = list(quarters) if quarters else _active_yjbb_quarters_for_date(eff_dt)
+
+    if yjbb_fetcher is None:
+        from cn_data_hub.pipelines.micro_panels import _default_yjbb_fetcher
+
+        fetch_fn = _default_yjbb_fetcher
+    else:
+        fetch_fn = yjbb_fetcher
+
+    ind_dict_path = sdir / SILVER_INDUSTRY_DICT_RELPATH
+    ind_to_id: dict[str, int] = {}
+    if ind_dict_path.is_file():
+        try:
+            ind_df = pd.read_parquet(ind_dict_path)
+            if "industry" in ind_df.columns and "industry_id" in ind_df.columns:
+                ind_to_id = {str(r.industry): int(r.industry_id) for r in ind_df.itertuples(index=False)}
+        except Exception:
+            ind_to_id = {}
+
+    parts: list[pd.DataFrame] = []
+    fetch_warnings: list[str] = []
+    for q in q_list:
+        try:
+            raw = fetch_fn(q)
+        except Exception as exc:
+            fetch_warnings.append(f"yjbb_fetch_failed:{q}:{exc}")
+            continue
+        if raw is None or len(raw) == 0 or "股票代码" not in raw.columns:
+            continue
+        rpt_ts = pd.Timestamp(f"{q[:4]}-{q[4:6]}-{q[6:]}")
+        stat_ts = pd.Timestamp(statutory_pit_deadline(q)).tz_localize(None)
+        codes_norm = [_normalize_namechange_code(v) for v in raw["股票代码"]]
+        nd_raw = (
+            _parse_pit_date_series(raw["最新公告日期"])
+            if "最新公告日期" in raw.columns
+            else pd.Series(pd.NaT, index=raw.index, dtype="datetime64[ns]")
+        )
+        # Strictly causal first_notice_ts_safe: valid notice > rpt_ts kept as-is (including delayed filings!),
+        # missing/corrupt notice falls back to statutory deadline.
+        fn_ts = nd_raw.where(nd_raw.notna() & (nd_raw > rpt_ts), stat_ts)
+        fn_safe = fn_ts.where(fn_ts >= stat_ts, fn_ts)
+        ind_ser = raw["所处行业"].fillna("").astype(str).str.strip() if "所处行业" in raw.columns else pd.Series("", index=raw.index)
+        ind_ids = [np.int16(ind_to_id.get(s, -1)) for s in ind_ser]
+
+        def _f32(col: str) -> np.ndarray:
+            if col not in raw.columns:
+                return np.full(len(raw), np.nan, dtype=np.float32)
+            return pd.to_numeric(raw[col], errors="coerce").to_numpy(dtype=np.float32)
+
+        sub = pd.DataFrame(
+            {
+                "code": codes_norm,
+                "report_date": rpt_ts,
+                "quarter": str(q),
+                "first_notice_ts": fn_ts,
+                "notice_source": "sync_yjbb_em",
+                "revision_seq": np.int16(0),
+                "is_restatement": False,
+                "eps": _f32("每股收益"),
+                "rev": _f32("营业总收入-营业总收入"),
+                "rev_yoy": _f32("营业总收入-同比增长"),
+                "rev_qoq": _f32("营业总收入-季度环比增长"),
+                "np": _f32("净利润-净利润"),
+                "np_yoy": _f32("净利润-同比增长"),
+                "np_qoq": _f32("净利润-季度环比增长"),
+                "bps": _f32("每股净资产"),
+                "roe": _f32("净资产收益率"),
+                "ocf_ps": _f32("每股经营现金流量"),
+                "gross_margin": _f32("销售毛利率"),
+                "industry": ind_ser.to_numpy(dtype=object),
+                "industry_id": np.asarray(ind_ids, dtype=np.int16),
+                "first_notice_ts_safe": fn_safe,
+            }
+        )
+        sub = sub.dropna(subset=["code"]).drop_duplicates(subset=["code", "quarter"], keep="last")
+        if not sub.empty:
+            parts.append(sub)
+
+    if not parts:
+        return {
+            "status": "warn_fetch_failed" if fetch_warnings else "no_new_filings",
+            "quarters": q_list,
+            "appended_rows": 0,
+            "warnings": fetch_warnings,
+        }
+
+    incoming = pd.concat(parts, ignore_index=True)
+    res = append_pit_fundamentals_yjbb(incoming, silver_dir=sdir, lock_timeout_sec=lock_timeout_sec)
+    res["status"] = "appended" if int(res.get("appended_rows", 0)) > 0 else "up_to_date"
+    res["quarters"] = q_list
+    res["warnings"] = fetch_warnings
+    return res
 
 
 # ---------------------------------------------------------------------------

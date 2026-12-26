@@ -1514,14 +1514,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, SingleTickerScoreError, SuperCoreRefreshError) as exc:
         err_payload = {"ok": False, "error": str(exc)}
         if args.out_json:
-            Path(args.out_json).write_text(json.dumps(err_payload, ensure_ascii=False), encoding="utf-8")
+            from cn_data_hub import io as hub_io
+
+            hub_io.write_text_atomic(args.out_json, json.dumps(err_payload, ensure_ascii=False))
         else:
             sys.stdout.write(json.dumps(err_payload, ensure_ascii=False) + "\n")
         return 2
 
     txt = json.dumps(res, ensure_ascii=False)
     if args.out_json:
-        Path(args.out_json).write_text(txt, encoding="utf-8")
+        from cn_data_hub import io as hub_io
+
+        hub_io.write_text_atomic(args.out_json, txt)
     else:
         sys.stdout.write(txt + "\n")
     return 0

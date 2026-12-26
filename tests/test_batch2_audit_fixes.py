@@ -5,6 +5,7 @@ All tests run strictly in isolated `tmp_path` sandboxes without mutating `~/.qli
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
 import subprocess
@@ -444,3 +445,250 @@ def test_qp2_12_to_17_infra_rules_signal_health_and_colab_first(tmp_path: Path) 
         # Syntax check shell script with bash -n
         chk = subprocess.run(["bash", "-n", str(REPO_ROOT / rel)], capture_output=True, text=True)
         assert chk.returncode == 0, f"bash -n failed on {rel}: {chk.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# CR #37 Regression Tests (Items 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_cr37_item1_pit_sync_existing_stock_float_refresh_and_cash_dividend_guard(tmp_path: Path) -> None:
+    """CR #37 Item 1: sync_pit_fundamentals_yjbb works end-to-end; existing stock refreshes float_shares; 6% cash div does NOT inflate float_shares."""
+    from cn_data_hub.v2.contract import EQUITY_BAR_SCHEMA, SILVER_PIT_YJBB_RELPATH, write_parquet_zstd_atomic
+    from cn_data_hub.v2.silver import append_daily_equities, sync_pit_fundamentals_yjbb
+
+    silver_dir = tmp_path / "silver"
+    eq_dir = silver_dir / "bars_1d" / "equities"
+    eq_dir.mkdir(parents=True)
+
+    # 1) sync_pit_fundamentals_yjbb appends real filings into silver/pit_ledger/fundamentals_yjbb.parquet
+    fake_yjbb = pd.DataFrame(
+        [
+            {
+                "股票代码": "600001",
+                "最新公告日期": "2026-06-01",
+                "每股收益": -1.2,
+                "每股净资产": -0.5,
+                "净资产收益率": -25.0,
+                "营业总收入-营业总收入": 1e8,
+                "净利润-净利润": -5e7,
+                "所处行业": "银行",
+            }
+        ]
+    )
+    pit_res = sync_pit_fundamentals_yjbb(
+        silver_dir=silver_dir,
+        target_date="2026-06-02",
+        quarters=["20251231"],
+        yjbb_fetcher=lambda _q: fake_yjbb,
+    )
+    assert pit_res["status"] == "appended"
+    assert pit_res["appended_rows"] == 1
+    assert (silver_dir / SILVER_PIT_YJBB_RELPATH).is_file()
+
+    # 2) Seed 2 existing stocks on 2026-06-01:
+    #    - SH600001: 6% cash dividend ex-div day (preclose=9.40 vs prev 10.0 -> ratio=1.0638), low turn 0.05%, NO float_shares in q_supp
+    #      -> MUST NOT inflate float_shares (stays 1e8)!
+    #    - SH600002: existing stock with cur_fs=1e8 whose q_supp provides refreshed float_shares=1.2e8 on low-turnover day
+    #      -> MUST refresh cur_fs to 1.2e8!
+    seed_rows = [
+        {
+            "date": pd.Timestamp("2026-06-01"),
+            "code": c,
+            "board": "main_sh",
+            "raw_open": 10.0,
+            "raw_high": 10.2,
+            "raw_low": 9.8,
+            "raw_close": 10.0,
+            "adj_open": 10.0,
+            "adj_close": 10.0,
+            "adj_factor": 1.0,
+            "vol_shares": 1e6,
+            "amount_yuan": 1e7,
+            "turn_pct": 1.0,
+            "float_shares": 1e8,
+            "circ_mv": 1e9,
+            "listed_days": 500,
+            "is_st": False,
+            "limit_up_open": False,
+            "limit_down_open": False,
+            "limit_up_close": False,
+            "limit_down_close": False,
+            "industry_id": 1,
+            "exact_pit_fin_risk": False,
+        }
+        for c in ("SH600001", "SH600002")
+    ]
+    write_parquet_zstd_atomic(
+        pa.Table.from_pandas(pd.DataFrame(seed_rows), schema=EQUITY_BAR_SCHEMA, preserve_index=False),
+        eq_dir / "year=2026_ytd.parquet",
+        schema=EQUITY_BAR_SCHEMA,
+    )
+
+    class _Chain:
+        def _now(self):
+            return dt.datetime(2026, 6, 2, 16, 0)
+
+        def all_universe(self, include_bj: bool = True):
+            return {}
+
+        def snapshots(self, codes):
+            return {
+                "SH600001": SimpleNamespace(turnover_pct=0.05, float_shares=None, circ_mv=None),
+                "SH600002": SimpleNamespace(turnover_pct=0.05, float_shares=1.2e8, circ_mv=None),
+            }
+
+        def daily_bars(self, codes, start, end):
+            return SimpleNamespace(
+                bars={
+                    "SH600001": pd.DataFrame(
+                        [
+                            {"date": "2026-06-01", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "preclose": 10.0, "volume": 1e6, "amount": 1e7},
+                            {"date": "2026-06-02", "open": 9.40, "high": 9.50, "low": 9.35, "close": 9.40, "preclose": 9.40, "volume": 5e4, "amount": 4.7e5},
+                        ]
+                    ),
+                    "SH600002": pd.DataFrame(
+                        [
+                            {"date": "2026-06-01", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "preclose": 10.0, "volume": 1e6, "amount": 1e7},
+                            {"date": "2026-06-02", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "preclose": 10.0, "volume": 6e4, "amount": 6e5},
+                        ]
+                    ),
+                },
+                failed={},
+            )
+
+    res = append_daily_equities(
+        _Chain(),
+        silver_dir=silver_dir,
+        target_date="2026-06-02",
+        codes=["SH600001", "SH600002"],
+        hot_year=2026,
+        append_benchmarks=False,
+        append_etfs=False,
+    )
+    assert res["status"] == "appended"
+    out = pd.read_parquet(eq_dir / "year=2026_ytd.parquet")
+    r1 = out[(out["code"] == "SH600001") & (pd.to_datetime(out["date"]) == pd.Timestamp("2026-06-02"))].iloc[0]
+    r2 = out[(out["code"] == "SH600002") & (pd.to_datetime(out["date"]) == pd.Timestamp("2026-06-02"))].iloc[0]
+    assert float(r1["float_shares"]) == pytest.approx(1e8, rel=1e-4)  # cash dividend did NOT inflate float_shares!
+    assert bool(r1["exact_pit_fin_risk"]) is True  # synced PIT ledger immediately triggered causal risk!
+    assert float(r2["float_shares"]) == pytest.approx(1.2e8, rel=1e-4)  # existing stock refreshed from quote_supplement!
+
+
+def test_cr37_item2_extend_hfq_rows_hfq_vwap_mode() -> None:
+    """CR #37 Item 2: extend_hfq_rows supports vwap_mode='hfq' so VWAP0 = vwap/close stays ~1.0 with zero scale jump."""
+    from cn_data_hub import adjust
+
+    raw = pd.DataFrame(
+        [
+            {"date": "2026-06-01", "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.0, "preclose": 10.0, "volume": 1000.0, "amount": 10100.0},
+            {"date": "2026-06-02", "open": 10.0, "high": 10.4, "low": 9.9, "close": 10.2, "preclose": 10.0, "volume": 2000.0, "amount": 20200.0},
+        ]
+    )
+    anchor = {"date": "2026-06-01", "close": 50.0, "raw_close": 10.0, "vwap": 50.5}
+    out_hfq = adjust.extend_hfq_rows(raw, anchor, is_index=False, vwap_mode="hfq")
+    # hfq close = 50 * 10.2 / 10.0 = 51.0 -> s = 5.0 -> hfq vwap = (20200/2000) * 5.0 = 50.5 (ratio ~ 0.990)
+    assert float(out_hfq["close"].iloc[0]) == pytest.approx(51.0)
+    assert float(out_hfq["vwap"].iloc[0]) == pytest.approx(50.5)
+    assert 0.95 <= float(out_hfq["vwap"].iloc[0]) / float(out_hfq["close"].iloc[0]) <= 1.05
+
+
+def test_cr37_item3_quality_veto_respects_wide_univ_mask() -> None:
+    """CR #37 Item 3: build_one_sided_quality_veto ranks strictly inside active PIT wide_univ_mask via pit_cs_rank_pct."""
+    from us_data_hub.v1.alphapilot_us import build_one_sided_quality_veto
+
+    d = pd.Timestamp("2020-01-02")
+    # 10 active stocks + 10 future non-member stocks with extreme bad metrics that would distort ranks if included!
+    rows = []
+    for i in range(10):
+        rows.append(
+            {
+                "date": d,
+                "symbol": f"ACT{i}",
+                "pit_fcf_to_assets": -0.05 if i == 0 else 0.10 + 0.01 * i,
+                "pit_accruals_quality": -0.50 if i == 0 else 0.10 + 0.01 * i,
+                "pit_op_margin_ttm": -0.10 if i == 0 else 0.15 + 0.01 * i,
+                "pit_gross_margin_stability": 0.01 if i == 0 else 0.80 + 0.01 * i,
+                "pit_leverage_delta": 0.20 if i == 0 else -0.01 * i,
+            }
+        )
+    for i in range(10):
+        rows.append(
+            {
+                "date": d,
+                "symbol": f"FUT{i}",
+                "pit_fcf_to_assets": -0.99,
+                "pit_accruals_quality": -0.99,
+                "pit_op_margin_ttm": -0.99,
+                "pit_gross_margin_stability": -0.99,
+                "pit_leverage_delta": 0.99,
+            }
+        )
+    s3 = pd.DataFrame(rows)
+    tm = pd.DataFrame({"d_ust2y_20d": [0.10]}, index=[d])
+    univ_mask = pd.DataFrame(
+        [[True] * 10 + [False] * 10],
+        index=[d],
+        columns=[f"ACT{i}" for i in range(10)] + [f"FUT{i}" for i in range(10)],
+    )
+    qv_masked = build_one_sided_quality_veto(s3, tm, wide_univ_mask=univ_mask)
+    act0 = qv_masked[qv_masked["symbol"] == "ACT0"].iloc[0]
+    # Inside active universe, ACT0 is #1 worst (pct=0.10 < 0.15) -> fragile=5.0, veto=1.0!
+    # Without wide_univ_mask, the 10 FUT* zombies push ACT0 to pct=0.55 -> veto would falsely vanish to 0.0!
+    assert float(act0["pit_fragile_score"]) == pytest.approx(5.0)
+    assert float(act0["pit_quality_veto"]) == pytest.approx(1.0)
+
+
+def test_cr37_item4_and_5_st_2026_07_06_star_200_lot_and_zero_bfill() -> None:
+    """CR #37 Items 4 & 5: all 7 CN ST builders enforce 2026-07-06 10%, csi300_v2 enforces STAR 200+1, and 3 small_cap .bfill() removed."""
+    from cn_data_hub.codes import build_board_limit_pct_df
+    from cn_data_hub.pipelines.micro_panels import compute_board_limit_pct as mp_lim
+    from cn_data_hub.v2.features import compute_board_limit_pct as feat_lim
+    from cn_limit_lab.catalyst.catalyst_engine import build_board_lim_pct as cat_lim
+    from csi300_v2.backtest_dual_track import _round_lot_buy, _round_lot_sell
+
+    cal = pd.DatetimeIndex(["2026-07-03", "2026-07-06"])
+    codes = ["SH600001", "SH688001", "SZ302001"]
+    is_st = pd.DataFrame([[True, True, False], [True, True, False]], index=cal, columns=codes)
+    for fn in (build_board_limit_pct_df, mp_lim, feat_lim, cat_lim):
+        res = fn(cal, codes, is_st)
+        assert float(res.loc[pd.Timestamp("2026-07-03"), "SH600001"]) == pytest.approx(0.05)
+        assert float(res.loc[pd.Timestamp("2026-07-06"), "SH600001"]) == pytest.approx(0.10)
+        assert float(res.loc[pd.Timestamp("2026-07-06"), "SH688001"]) == pytest.approx(0.20)
+        assert float(res.loc[pd.Timestamp("2026-07-06"), "SZ302001"]) == pytest.approx(0.20)
+
+    # CSI300 backtest_dual_track STAR 200+1 integer lots
+    # Budget 2375 RMB @ 10 RMB raw price (eff_factor=1.0) -> STAR buys 237 shares (not 200!); Main buys 200 shares
+    q_star, _ = _round_lot_buy(2375.0, 10.0, 10.0, 10.0, 0.0, 0.0, "lot100", 100, code="SH688001")
+    q_star_small, _ = _round_lot_buy(1950.0, 10.0, 10.0, 10.0, 0.0, 0.0, "lot100", 100, code="SH688001")
+    q_main, _ = _round_lot_buy(2375.0, 10.0, 10.0, 10.0, 0.0, 0.0, "lot100", 100, code="SH600001")
+    assert q_star == pytest.approx(237.0)
+    assert q_star_small == pytest.approx(0.0)  # <200 shares blocked on STAR!
+    assert q_main == pytest.approx(200.0)
+    # Selling 100 from 250 STAR shares leaves 150 < 200 -> full liquidation (250)
+    s_star = _round_lot_sell(100.0, 250.0, 10.0, 10.0, "lot100", 100, code="SH688001")
+    assert s_star == pytest.approx(250.0)
+
+    # Zero residual .bfill() calls (AST check, ignoring comments) in the 3 small_cap research/export scripts
+    for rel in (
+        "small_cap/export_backtests.py",
+        "small_cap/research_v4_safe_k50_opt.py",
+        "small_cap/research_v3_timing_and_final.py",
+    ):
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
+        bfill_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "bfill"
+        ]
+        assert not bfill_calls, f"Residual .bfill() call in {rel}"
+
+    # CR #37 Item 5: SEC staleness limit=400 & us_apex micro_5m_freshness propagation
+    overnight_src = (REPO_ROOT / "us_supercore/_refresh_overnight.py").read_text(encoding="utf-8")
+    assert ".ffill(limit=400)" in overnight_src
+    apex_rec_src = (REPO_ROOT / "us_apex/us_apex_recommend.py").read_text(encoding="utf-8")
+    assert "micro_5m_freshness.json" in apex_rec_src
+    assert "save_json_atomic" in apex_rec_src
+

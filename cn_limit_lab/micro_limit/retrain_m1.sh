@@ -145,7 +145,15 @@ if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && \
     exit 1
   fi
   mkdir -p "$MODELS_DIR"
-  cp -a "$LOCAL_STAGE_DIR/extracted/." "$MODELS_DIR/"
+  for src_file in "$LOCAL_STAGE_DIR/extracted"/*; do
+    [[ -f "$src_file" ]] || continue
+    fname="$(basename "$src_file")"
+    [[ "$fname" == "live_meta.json" ]] && continue
+    cp -p "$src_file" "$MODELS_DIR/.${fname}.tmp.$$"
+    mv -f "$MODELS_DIR/.${fname}.tmp.$$" "$MODELS_DIR/$fname"
+  done
+  cp -p "$LOCAL_STAGE_DIR/extracted/live_meta.json" "$MODELS_DIR/.live_meta.json.tmp.$$"
+  mv -f "$MODELS_DIR/.live_meta.json.tmp.$$" "$MODELS_DIR/live_meta.json"
   "$PYTHON" -u "$SCRIPT_DIR/export_live_m1_on_colab.py" --hub-root "$HUB_ROOT" --out-dir "$MODELS_DIR" --verify-only
   refresh_live_signals
   exit 0

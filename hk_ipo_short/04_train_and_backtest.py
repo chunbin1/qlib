@@ -923,8 +923,10 @@ def main():
     cols_show = ["symbol", "name", "close", "is_shortable", "days_to_unlock_6m", "live_score_lgb", "live_prob_squeeze", "ma_bear_align"]
     print(live_food[cols_show].to_string(index=False))
 
-    # Save structured results (keep CSV filenames compatible with cb-quant)
-    bt_tables["V2 Tabular + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_all.csv"), index=False)
+    # Save structured results atomically (keep CSV filenames compatible with cb-quant)
+    from cn_data_hub import io as hub_io
+
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_lgb_all.csv"), bt_tables["V2 Tabular + 2800.HK Hedge (8% Fee)"], index=False)
     _, lgb_trades = run_rebalance_backtest(
         df,
         "pred_tab_v2",
@@ -933,27 +935,30 @@ def main():
         return_trades=True,
         **{**v2_kw, "borrow_fee_annual": 0.08},
     )
-    lgb_trades.to_csv(os.path.join(OUT_DIR, "backtest_trades_lgb.csv"), index=False)
-    bt_tables["V2 Tabular + 2800.HK (12% Stress)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_all.csv"), index=False)
-    bt_tables["Legacy: IPO Top-K L/S (No 2800.HK)"].to_csv(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_consumer.csv"), index=False)
-    imp_df.to_csv(os.path.join(OUT_DIR, "feature_importance.csv"))
-    live_food.to_csv(os.path.join(OUT_DIR, "live_signals_food18.csv"), index=False)
-    live_long_cand.head(15).to_csv(os.path.join(OUT_DIR, "live_top15_long.csv"), index=False)
-    live_short_cand.to_csv(os.path.join(OUT_DIR, "live_top15_short.csv"), index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_trades_lgb.csv"), lgb_trades, index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_all.csv"), bt_tables["V2 Tabular + 2800.HK (12% Stress)"], index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_lgb_squeezeguard_consumer.csv"), bt_tables["Legacy: IPO Top-K L/S (No 2800.HK)"], index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "feature_importance.csv"), imp_df, index=True)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "live_signals_food18.csv"), live_food, index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "live_top15_long.csv"), live_long_cand.head(15), index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "live_top15_short.csv"), live_short_cand, index=False)
     export_live_signals_all(live, OUT_DIR, filename="live_signals_all.csv", sort_col="live_score_lgb")
 
-    with open(os.path.join(OUT_DIR, "summary.json"), "w") as f:
-        json.dump({
-            "strategy_version": "v2_2800_hedge",
-            "latest_date": str(latest_dt.date()),
-            "live_latest_date": str(latest_dt.date()),
-            "ic_summary": ic_summary,
-            "strategies": summary_rows,
-            "yearly_best": yearly,
-            "phase20_v2_8pct": phase20_8,
-            "phase20_v2_12pct": phase20_12,
-            "top_features": {k: round(float(v), 2) for k, v in imp_df["mean_imp"].head(15).items()},
-        }, f, ensure_ascii=False, indent=2, default=float)
+    summary_payload = {
+        "strategy_version": "v2_2800_hedge",
+        "latest_date": str(latest_dt.date()),
+        "live_latest_date": str(latest_dt.date()),
+        "ic_summary": ic_summary,
+        "strategies": summary_rows,
+        "yearly_best": yearly,
+        "phase20_v2_8pct": phase20_8,
+        "phase20_v2_12pct": phase20_12,
+        "top_features": {k: round(float(v), 2) for k, v in imp_df["mean_imp"].head(15).items()},
+    }
+    hub_io.write_text_atomic(
+        os.path.join(OUT_DIR, "summary.json"),
+        json.dumps(summary_payload, ensure_ascii=False, indent=2, default=float) + "\n",
+    )
     print("\nAll outputs saved to:", OUT_DIR)
 
 

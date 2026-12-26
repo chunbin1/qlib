@@ -141,10 +141,22 @@ def main() -> None:
             for _, r in top_df.iterrows()
         ],
     }
-    args.json_out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_json = args.json_out.with_name(f"{args.json_out.name}.{os.getpid()}.tmp")
-    tmp_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp_json.replace(args.json_out)
+    # Check upstream micro_5m staleness marker and surface degraded flag when stale
+    degraded_reasons: list[str] = []
+    m5_fresh_p = CACHE_DIR / "micro_5m_freshness.json"
+    if m5_fresh_p.is_file():
+        try:
+            m5_doc = json.loads(m5_fresh_p.read_text(encoding="utf-8"))
+            if isinstance(m5_doc, dict) and bool(m5_doc.get("degraded")):
+                degraded_reasons.append(str(m5_doc.get("reason") or "stale_micro_5m"))
+        except Exception:
+            degraded_reasons.append("corrupt_micro_5m_freshness_meta")
+    payload["degraded"] = bool(degraded_reasons)
+    payload["degraded_reasons"] = degraded_reasons
+
+    from cn_data_hub import io as hub_io
+
+    hub_io.save_json_atomic(args.json_out, payload, indent=2)
     print(f"\n[已保存] {args.json_out}")
 
 

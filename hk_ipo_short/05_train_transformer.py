@@ -707,9 +707,11 @@ def main():
             + (1.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df.loc[act_live, "live_score_tf"])
         )
 
-    bt_map["V2 Temporal Transformer (20D) + 2800.HK"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
-    bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)
-    bt_map["V2 Tri-Model + SqueezeGuard (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), index=False)
+    from cn_data_hub import io as hub_io
+
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_tf_all.csv"), bt_map["V2 Temporal Transformer (20D) + 2800.HK"], index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_ens_all.csv"), bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"], index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_ens_sq_all.csv"), bt_map["V2 Tri-Model + SqueezeGuard (8% Fee)"], index=False)
     _, ens_trades = bt04.run_rebalance_backtest(
         df,
         "pred_ens_v2",
@@ -717,7 +719,7 @@ def main():
         return_trades=True,
         **{**v2_kw, "borrow_fee_annual": 0.08},
     )
-    ens_trades.to_csv(os.path.join(OUT_DIR, "backtest_trades_ens.csv"), index=False)
+    hub_io.write_csv_atomic(os.path.join(OUT_DIR, "backtest_trades_ens.csv"), ens_trades, index=False)
     live_food = _write_live_ensemble_outputs(
         live_lgb_df,
         latest_dt,

@@ -140,7 +140,9 @@ def train_lgb_models(splits: dict[str, Any], out_dir: Path, *, device_label: str
     )
     pure_cols = [c for c in dual_plus_cols if c not in DROP_SIZE_PROXIES]
     dates = dual_df.index.get_level_values(0)
-    is_star = dual_df.index.get_level_values(1).str.upper().str.startswith("SH688")
+    from cn_data_hub.codes import is_star as _hub_is_star
+
+    is_star = pd.Index(dual_df.index.get_level_values(1)).map(_hub_is_star).to_numpy(dtype=bool)
 
     tr_m = (
         (dates >= pd.Timestamp(splits["train_start_dual20"]))

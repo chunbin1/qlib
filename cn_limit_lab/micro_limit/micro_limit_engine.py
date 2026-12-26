@@ -106,18 +106,9 @@ def derive_open_limit_masks_df(
     adj_close: pd.DataFrame | None = None,
     amount_yuan: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
-    if star_cols:
-        lim_pct[star_cols] = 0.20
-    if chinext_cols:
-        lim_pct.loc[cal >= CHINEXT_20PCT_DATE, chinext_cols] = 0.20
-    if main_cols:
-        main_st = pd.DataFrame(False, index=cal, columns=codes)
-        main_st[main_cols] = is_st[main_cols].fillna(False).astype(bool)
-        lim_pct = lim_pct.where(~main_st, 0.05)
+    from cn_data_hub.codes import build_board_limit_pct_df
+
+    lim_pct = build_board_limit_pct_df(cal, codes, is_st)
 
     prev_raw_close = raw_close.ffill().shift(1)
     valid = prev_raw_close.notna() & (prev_raw_close > 0) & raw_open.notna() & (raw_open > 0)
@@ -308,6 +299,8 @@ def load_fast_market_store(
             adj_close_df=eac,
         )
 
+    adj_c_np = np.ascontiguousarray(adj_close_df.to_numpy(dtype=np.float32))
+    amt_np = np.ascontiguousarray(amount_yuan_df.to_numpy(dtype=np.float32))
     lvi = np.full(len(codes), -1, dtype=np.int32)
 
     is_star = np.array([c.startswith("SH68") for c in codes], dtype=bool)

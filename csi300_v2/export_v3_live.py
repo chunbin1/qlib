@@ -876,9 +876,9 @@ def enrich_daily_picks_csvs(picks_dir: Path, signals_df: pd.DataFrame, live_date
         ranks = df["v3_v1_open50_score"].rank(ascending=False, method="first")
         df["v3_v1_open50_rank"] = ranks.astype("Int64")
 
-        tmp = csv_path.with_name(f".{csv_path.name}.tmp.{os.getpid()}")
-        df.to_csv(tmp, index=False, encoding="utf-8-sig")
-        os.replace(tmp, csv_path)
+        from cn_data_hub import io as hub_io
+
+        hub_io.write_csv_atomic(csv_path, df, index=False, encoding="utf-8-sig")
         updated.append(d_str)
     return updated
 

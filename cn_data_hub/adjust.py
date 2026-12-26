@@ -306,15 +306,16 @@ def extend_hfq_rows(
     anchor_row: dict[str, Any] | None,
     *,
     is_index: bool,
+    vwap_mode: str = "raw",
 ) -> pd.DataFrame:
     """Extend the csi300 CSV (hfq) series from raw bars.
 
-    ``anchor_row``: last stored row (``date``, hfq ``close`` and optionally ``raw_close``); ``None`` seeds a new
-    stock with ``hfq[first] = close[first]``. I3: ``hfq[t] = hfq[t-1] * close[t] / preclose[t]``;
-    ``s[t] = hfq[t]/close[t]``; ``open/high/low/close = raw * s``; ``volume`` = raw shares; ``vwap`` =
-    ``amount/volume`` (RAW); ``factor = 1.0``. Index rows are raw (``s = 1``). Only rows ``> anchor date``
-    are returned (columns :data:`HFQ_COLUMNS`).
+    ``vwap_mode="raw"`` (legacy default matching existing ``cn_data_csi300`` stores) writes unadjusted
+    ``amount/volume``; ``vwap_mode="hfq"`` scales ``vwap = (amount/volume) * s`` to align 1:1 with
+    post-adjusted OHLC (so ``VWAP0 = $vwap/$close`` stays ~1.0 with zero scale jumps).
     """
+    if vwap_mode not in ("raw", "hfq"):
+        raise ValueError(f"Unsupported vwap_mode={vwap_mode!r}; expected 'raw' or 'hfq'")
     cols = list(HFQ_COLUMNS)
     if raw_bars is None or raw_bars.empty:
         return pd.DataFrame(columns=cols)
@@ -350,7 +351,8 @@ def extend_hfq_rows(
                 raise ValueError(f"missing preclose for {row.date}: cannot chain hfq without a reference price")
             hfq = prev_hfq * raw_close / ref
         s = hfq / raw_close
-        vwap = (amount / vol) if (math.isfinite(amount) and amount > 0) else raw_close
+        raw_vwap = (amount / vol) if (math.isfinite(amount) and amount > 0) else raw_close
+        vwap = (raw_vwap * s) if (vwap_mode == "hfq" and not is_index) else raw_vwap
         records.append(
             {
                 "date": str(row.date),

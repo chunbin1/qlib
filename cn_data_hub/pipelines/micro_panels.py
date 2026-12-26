@@ -767,19 +767,10 @@ def compute_board_limit_pct(
     codes: list[str],
     is_st: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Exact A-share board-aware daily price limit ratio (Main 10%/5% ST, ChiNext/STAR 20%)."""
-    lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
-    if star_cols:
-        lim_pct[star_cols] = np.float32(0.20)
-    if chinext_cols:
-        lim_pct.loc[cal >= CHINEXT_REFORM_DATE, chinext_cols] = np.float32(0.20)
-    if main_cols:
-        main_st = is_st[main_cols].reindex(index=cal).fillna(False).astype(bool)
-        lim_pct[main_cols] = lim_pct[main_cols].where(~main_st, np.float32(0.05))
-    return lim_pct
+    """Exact A-share board-aware daily price limit ratio (delegates to ``cn_data_hub.codes.build_board_limit_pct_df``)."""
+    from cn_data_hub.codes import build_board_limit_pct_df
+
+    return build_board_limit_pct_df(cal, codes, is_st)
 
 
 def compute_open_limit_masks(
@@ -1605,10 +1596,8 @@ def update_micro_panels(
                         ref_rc_bf = pre_v if (math.isfinite(pre_v) and pre_v > 0) else prev_rc_bf
                         if math.isfinite(ref_rc_bf) and ref_rc_bf > 0:
                             st_flag_bf = bool(panels["is_st"].at[ts, code])
-                            lp_val = (
-                                0.20 if code.startswith("SH68") or (code.startswith("SZ30") and ts >= CHINEXT_REFORM_DATE)
-                                else (0.05 if st_flag_bf else 0.10)
-                            )
+                            lp_ratio = hub_codes.daily_limit_ratio(code, trade_date=ts, is_st=st_flag_bf)
+                            lp_val = 0.10 if lp_ratio is None else float(lp_ratio)
                             panels["limit_up"].at[ts, code] = bool(
                                 rc_v >= ref_rc_bf * (1.0 + lp_val - 0.002) and float(r.high) <= rc_v + 1e-4
                             )

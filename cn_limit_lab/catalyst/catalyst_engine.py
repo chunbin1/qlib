@@ -120,19 +120,9 @@ def is_20cm_code(code: str) -> bool:
 
 
 def build_board_lim_pct(cal: pd.DatetimeIndex, codes: list[str], is_st: pd.DataFrame) -> pd.DataFrame:
-    lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
-    if star_cols:
-        lim_pct[star_cols] = 0.20
-    if chinext_cols:
-        lim_pct.loc[cal >= CHINEXT_20PCT_DATE, chinext_cols] = 0.20
-    if main_cols:
-        main_st = pd.DataFrame(False, index=cal, columns=codes)
-        main_st[main_cols] = is_st[main_cols].fillna(False).astype(bool)
-        lim_pct = lim_pct.where(~main_st, 0.05)
-    return lim_pct
+    from cn_data_hub.codes import build_board_limit_pct_df
+
+    return build_board_limit_pct_df(cal, codes, is_st)
 
 
 def derive_adj_open(raw_open: pd.DataFrame, raw_close: pd.DataFrame, adj_close: pd.DataFrame) -> pd.DataFrame:

@@ -305,7 +305,8 @@ def main() -> None:
         else:
             w_50w = pd.DataFrame({"CSI300": 0.50, "MicroCap": 0.50}, index=idx)
 
-        rvol = ret_df.rolling(60, min_periods=20).std().bfill().clip(lower=1e-4)
+        # Strictly causal trailing volatility (no .bfill() future lookahead; warm-up defaults to equal weight)
+        rvol = ret_df.rolling(60, min_periods=20).std().shift(1).clip(lower=1e-4)
         inv_v = 1.0 / rvol
         w_rp_raw = inv_v.div(inv_v.sum(axis=1), axis=0)
         w_rp = pd.DataFrame(np.nan, index=idx, columns=cols)

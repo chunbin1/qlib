@@ -249,24 +249,10 @@ def compute_board_limit_pct(
     codes: list[str],
     is_st: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Exact A-share board-aware daily price limit ratio:
-    - Main Board (SH60/SZ00): 10% (5% when is_st)
-    - ChiNext (SZ30): 10% before 2020-08-24, 20% on/after 2020-08-24
-    - STAR (SH68): 20% always
-    """
-    lim_pct = pd.DataFrame(0.10, index=cal, columns=codes, dtype="float32")
-    star_cols = [c for c in codes if c.startswith("SH68")]
-    chinext_cols = [c for c in codes if c.startswith("SZ30")]
-    main_cols = [c for c in codes if c.startswith(("SH60", "SZ00"))]
+    """Exact A-share board-aware daily price limit ratio (delegates to ``cn_data_hub.codes.build_board_limit_pct_df``)."""
+    from cn_data_hub.codes import build_board_limit_pct_df
 
-    if star_cols:
-        lim_pct[star_cols] = np.float32(0.20)
-    if chinext_cols:
-        lim_pct.loc[cal >= CHINEXT_REFORM_DATE, chinext_cols] = np.float32(0.20)
-    if main_cols:
-        main_st = is_st[main_cols].reindex(index=cal).fillna(False).astype(bool)
-        lim_pct[main_cols] = lim_pct[main_cols].where(~main_st, np.float32(0.05))
-    return lim_pct
+    return build_board_limit_pct_df(cal, codes, is_st)
 
 
 def compute_open_limit_masks(

@@ -871,8 +871,10 @@ def _round_lot_buy(
     min_cost: float,
     lot_mode: str,
     lot_size: int,
+    *,
+    code: str = "",
 ) -> tuple[float, float]:
-    """Compute affordable adjusted share quantity and fee under lot_mode."""
+    """Compute affordable adjusted share quantity and fee under lot_mode (STAR 200+1sh; others 100sh lots)."""
     if budget <= 0 or fill_px <= 0:
         return 0.0, 0.0
 
@@ -888,10 +890,27 @@ def _round_lot_buy(
             return 0.0, 0.0
         return qty, fee
 
-    # Real 100-share lot using unadjusted RMB price
     if not (np.isfinite(raw_px) and raw_px > 0 and np.isfinite(adj_close) and adj_close > 0):
         return 0.0, 0.0
     eff_factor = adj_close / raw_px
+    from cn_data_hub.codes import is_star as _is_star
+
+    if code and _is_star(code):
+        # STAR Market 200+1 rule: minimum 200 raw shares, step 1 raw share
+        share_adj_qty = 1.0 / eff_factor
+        share_cost = share_adj_qty * fill_px
+        if share_cost <= 0:
+            return 0.0, 0.0
+        max_raw_sh = int(math.floor(budget / (share_cost * (1.0 + open_cost)) + 1e-12))
+        while max_raw_sh >= 200:
+            qty = max_raw_sh * share_adj_qty
+            fee = max(min_cost, qty * fill_px * open_cost)
+            if qty * fill_px + fee <= budget + 1e-9:
+                return qty, fee
+            max_raw_sh -= 1
+        return 0.0, 0.0
+
+    # Real 100-share lot using unadjusted RMB price
     lot_adj_qty = float(lot_size) / eff_factor
     lot_cost = lot_adj_qty * fill_px
     if lot_cost <= 0:
@@ -914,8 +933,10 @@ def _round_lot_sell(
     lot_mode: str,
     lot_size: int,
     sell_all: bool = False,
+    *,
+    code: str = "",
 ) -> float:
-    """Compute valid sell quantity under A-share rules (partial sells in 100-share lots; odd-lot sells all)."""
+    """Compute valid sell quantity under A-share rules (STAR 200+1 or full odd-lot; others 100sh or full)."""
     if cur_qty <= 1e-12:
         return 0.0
     if sell_all or desired_qty >= cur_qty * (1.0 - 1e-9):
@@ -925,6 +946,21 @@ def _round_lot_sell(
     if not (np.isfinite(raw_px) and raw_px > 0 and np.isfinite(adj_close) and adj_close > 0):
         return float(min(cur_qty, max(0.0, desired_qty)))
     eff_factor = adj_close / raw_px
+    from cn_data_hub.codes import is_star as _is_star
+
+    if code and _is_star(code):
+        share_adj_qty = 1.0 / eff_factor
+        cur_raw = cur_qty / share_adj_qty
+        if cur_raw < 200.0 - 1e-6:
+            return cur_qty
+        raw_sell = int(math.floor(desired_qty / share_adj_qty + 1e-12))
+        if raw_sell <= 0:
+            return 0.0
+        qty = min(cur_qty, raw_sell * share_adj_qty)
+        if cur_raw - raw_sell < 200.0 - 1e-6:
+            return cur_qty
+        return qty
+
     lot_adj_qty = float(lot_size) / eff_factor
     lots = int(math.floor(desired_qty / lot_adj_qty + 1e-12))
     if lots <= 0:
@@ -1167,6 +1203,7 @@ def run_simulation(
                                 exec_cfg.lot_mode,
                                 exec_cfg.lot_size,
                                 sell_all=False,
+                                code=market.instruments[j],
                             )
                             if qty <= 1e-12:
                                 continue
@@ -1209,6 +1246,7 @@ def run_simulation(
                                 exec_cfg.min_cost,
                                 exec_cfg.lot_mode,
                                 exec_cfg.lot_size,
+                                code=market.instruments[j],
                             )
                             if qty <= 1e-12:
                                 continue
@@ -1246,6 +1284,7 @@ def run_simulation(
                                     exec_cfg.min_cost,
                                     exec_cfg.lot_mode,
                                     exec_cfg.lot_size,
+                                    code=market.instruments[j],
                                 )
                                 if qty <= 1e-12:
                                     continue
@@ -1330,6 +1369,7 @@ def run_simulation(
                                 exec_cfg.lot_mode,
                                 exec_cfg.lot_size,
                                 sell_all=sell_all,
+                                code=market.instruments[j],
                             )
                             if qty <= 1e-12:
                                 continue
@@ -1367,6 +1407,7 @@ def run_simulation(
                                 exec_cfg.min_cost,
                                 exec_cfg.lot_mode,
                                 exec_cfg.lot_size,
+                                code=market.instruments[j],
                             )
                             if qty <= 1e-12:
                                 continue

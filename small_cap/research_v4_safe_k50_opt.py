@@ -137,8 +137,6 @@ def main() -> None:
     # Candidate Bottom-400 Pool inside elig_safe_all
     mv_rk_all = panels.circ_mv.where(elig_safe_all).rank(axis=1, ascending=True, method="first")
     pool400_all = elig_safe_all & (mv_rk_all <= 400)
-    mv_rk_mc = panels.circ_mv.where(elig_safe_mc).rank(axis=1, ascending=True, method="first")
-    pool400_mc = elig_safe_mc & (mv_rk_mc <= 400)
 
     turn20 = panels.turn_pct.rolling(20, min_periods=5).mean()
     vol20 = panels.adj_ret.rolling(20, min_periods=10).std()
@@ -295,8 +293,8 @@ def main() -> None:
         w_ew = pd.DataFrame(1.0 / 3.0, index=idx, columns=nav_df.columns)
         # 2. Static 50w Practical (40% CSI300, 30% STAR, 30% Micro)
         w_50w = pd.DataFrame({"CSI300": 0.40, "STAR": 0.30, "Micro": 0.30}, index=idx)
-        # 3. Inverse-Vol Risk Parity (60d vol, biweekly)
-        rvol = ret_df.rolling(60, min_periods=20).std().bfill().clip(lower=1e-4)
+        # 3. Inverse-Vol Risk Parity (strictly causal trailing 60d vol, zero .bfill() lookahead)
+        rvol = ret_df.rolling(60, min_periods=20).std().shift(1).clip(lower=1e-4)
         inv_v = 1.0 / rvol
         w_rp_raw = inv_v.div(inv_v.sum(axis=1), axis=0)
         w_rp = pd.DataFrame(np.nan, index=idx, columns=nav_df.columns)

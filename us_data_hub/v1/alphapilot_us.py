@@ -846,13 +846,19 @@ def build_tradesize_features_from_wide(
 def build_one_sided_quality_veto(
     stage3_panel: pd.DataFrame,
     treasury_macro_d1: pd.DataFrame,
+    *,
+    wide_univ_mask: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Construct one-sided tail fragility score & quality veto from Stage-3 PIT SEC fundamentals.
 
     High-valuation profitable AI growth stocks receive `pit_fragile_score == 0.0` (zero penalty).
     Only companies simultaneously in the worst market tails across cash flow, margins, margin
     stability, accruals quality, and rising leverage receive positive fragility scores.
+    When ``wide_univ_mask`` (or ``in_univ`` column) is provided, cross-sectional percentile ranks
+    are computed strictly on active PIT universe members per date via ``pit_cs_rank_pct``.
     """
+    from us_data_hub.v1.pit_common import pit_cs_rank_pct
+
     cols_needed = [
         "date",
         "symbol",
@@ -862,16 +868,44 @@ def build_one_sided_quality_veto(
         "pit_gross_margin_stability",
         "pit_leverage_delta",
     ]
-    df = stage3_panel[cols_needed].copy()
-    df["date"] = pd.to_datetime(df["date"])
+    extra_cols = ["in_univ"] if "in_univ" in stage3_panel.columns else []
+    df = stage3_panel[cols_needed + extra_cols].copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
 
-    # Cross-sectional percentile ranks per date (strictly same-day PIT; Stage-3 is already filed+1td)
-    grp = df.groupby("date", sort=False)
-    pct_fcf = grp["pit_fcf_to_assets"].rank(pct=True)
-    pct_acc = grp["pit_accruals_quality"].rank(pct=True)
-    pct_opm = grp["pit_op_margin_ttm"].rank(pct=True)
-    pct_gms = grp["pit_gross_margin_stability"].rank(pct=True)
-    pct_lev = grp["pit_leverage_delta"].rank(pct=True)
+    active_mask: pd.Series | None = None
+    if wide_univ_mask is not None and not wide_univ_mask.empty:
+        um = wide_univ_mask.copy()
+        um.index = pd.to_datetime(um.index).normalize()
+        um_s = um.stack()
+        um_s.index.names = ["date", "symbol"]
+        mi = pd.MultiIndex.from_arrays([df["date"], df["symbol"].astype(str)], names=["date", "symbol"])
+        active_mask = um_s.reindex(mi).fillna(False).astype(bool).reset_index(drop=True)
+    elif "in_univ" in df.columns:
+        active_mask = df["in_univ"].fillna(False).astype(bool).reset_index(drop=True)
+
+    # Cross-sectional percentile ranks per date strictly within PIT active universe via pit_cs_rank_pct
+    rank_cols = [
+        "pit_fcf_to_assets",
+        "pit_accruals_quality",
+        "pit_op_margin_ttm",
+        "pit_gross_margin_stability",
+        "pit_leverage_delta",
+    ]
+    pct_by_col: dict[str, pd.Series] = {}
+    for rc in rank_cols:
+        arr = np.full(len(df), np.nan, dtype=np.float64)
+        for _, idxs in df.groupby("date", sort=False).indices.items():
+            idx_arr = np.asarray(idxs, dtype=np.int64)
+            sub_s = df[rc].iloc[idx_arr]
+            sub_m = active_mask.iloc[idx_arr] if active_mask is not None else None
+            arr[idx_arr] = pit_cs_rank_pct(sub_s, active_mask=sub_m).to_numpy(dtype=np.float64)
+        pct_by_col[rc] = pd.Series(arr, index=df.index, dtype=np.float64)
+
+    pct_fcf = pct_by_col["pit_fcf_to_assets"]
+    pct_acc = pct_by_col["pit_accruals_quality"]
+    pct_opm = pct_by_col["pit_op_margin_ttm"]
+    pct_gms = pct_by_col["pit_gross_margin_stability"]
+    pct_lev = pct_by_col["pit_leverage_delta"]
 
     f1 = ((pct_fcf < 0.15) & (df["pit_fcf_to_assets"] < 0.0)).astype(np.float32)
     f2 = ((pct_opm < 0.15) & (df["pit_op_margin_ttm"] < 0.0)).astype(np.float32)
@@ -1221,9 +1255,18 @@ def run_stage4_alphapilot_pipeline(
     adj_ret_a = wc_a.pct_change(fill_method=None)
     fg_tradesize = build_tradesize_features_from_wide(dv_wide_a, tc_wide_a, adj_ret_a)
 
-    # 7. One-sided quality veto from Stage-3 panel
+    # 7. One-sided quality veto from Stage-3 panel (strictly PIT-masked to active apex_keys universe per date)
     s3_panel = pd.read_parquet(apex_dir / "stage3_orthogonal_panel.parquet")
-    qv_df = build_one_sided_quality_veto(s3_panel, mkt_tm_d1)
+    univ_mask_df = (
+        apex_keys[["date", "symbol"]]
+        .assign(_in=True)
+        .drop_duplicates(["date", "symbol"])
+        .pivot(index="date", columns="symbol", values="_in")
+        .reindex(index=cal_index, columns=apex_symbols)
+        .fillna(False)
+        .astype(bool)
+    )
+    qv_df = build_one_sided_quality_veto(s3_panel, mkt_tm_d1, wide_univ_mask=univ_mask_df)
 
     # 8. Assemble stage4_stock_orth_panel.parquet aligned strictly to us_apex_panel (date, symbol)
     def _melt_dict(d: dict[str, pd.DataFrame], base_idx: pd.MultiIndex) -> pd.DataFrame:

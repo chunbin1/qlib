@@ -359,8 +359,9 @@ def main() -> None:
     ew_combo_nav = (1.0 + ew_combo_ret).cumprod()
     ew_combo_nav = pd.concat([pd.Series([1.0], index=[nav_df.index[0]]), ew_combo_nav])
 
-    inv_vol = 1.0 / ret_df.rolling(60, min_periods=20).std().shift(1).bfill().clip(lower=1e-4)
-    rp_w = inv_vol.div(inv_vol.sum(axis=1), axis=0)
+    # Strictly causal trailing volatility (zero .bfill(); warm-up rows fall back to equal weight 1/3)
+    inv_vol = 1.0 / ret_df.rolling(60, min_periods=20).std().shift(1).clip(lower=1e-4)
+    rp_w = inv_vol.div(inv_vol.sum(axis=1), axis=0).fillna(1.0 / len(ret_df.columns))
     rp_combo_ret = (ret_df * rp_w).sum(axis=1)
     rp_combo_nav = (1.0 + rp_combo_ret).cumprod()
     rp_combo_nav = pd.concat([pd.Series([1.0], index=[nav_df.index[0]]), rp_combo_nav])
