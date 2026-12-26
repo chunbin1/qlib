@@ -97,11 +97,17 @@ def build_clean_panel_and_audit(
     symbols = sorted(old_orth["symbol"].unique().tolist())
     sym_set = set(symbols)
 
-    # 2. Load latest Form 4 insider_us/2015..2026.parquet (strictly read-only)
+    # 2. Load latest Form 4 insider_us/2015..YYYY.parquet (strictly read-only) & canonicalize verified aliases
+    from us_data_hub.v1.pit_common import build_symbol_alias_map, canonicalize_symbol_series
+
     ins_files = sorted(insider_raw_dir.glob("*.parquet"))
     if not ins_files:
         raise FileNotFoundError(f"No insider parquet files in {insider_raw_dir}")
     insider_df = pd.concat([pd.read_parquet(p) for p in ins_files], ignore_index=True)
+    if "symbol" in insider_df.columns and not insider_df.empty:
+        alias_map = build_symbol_alias_map(symbols)
+        mapped_s = canonicalize_symbol_series(insider_df["symbol"].astype(str), alias_map, sym_set)
+        insider_df = insider_df.assign(symbol=mapped_s.fillna(insider_df["symbol"].astype(str)))
 
     # 3. Build D-1 ADV20 & drawdown60 from read-only wide bars
     wc = pd.read_parquet(wide_close_path)

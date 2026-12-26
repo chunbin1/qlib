@@ -198,19 +198,36 @@ def run_sync_daily(
     micro_5m_providers: Sequence[str] | str | None = None,
     micro_5m_sync_fn: Any = None,
     bronze_5m_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
+    quote_supplement: Any = None,
+    pit_update_fn: Any = None,
+    sync_features_u8: bool | None = None,
+    u8_update_fn: Any = None,
 ) -> dict[str, Any]:
-    """Run one-shot daily chain: silver update -> features update -> manifest verify -> hot cloud push."""
+    """Run one-shot daily chain: optional PIT ledger -> silver -> features -> features_u8 -> manifest -> hot cloud push."""
     root = Path(hub_root).expanduser()
     silver_dir = root / "silver"
     features_dir = root / "features"
+    features_u8_dir = root / "features_u8"
+
+    # Optional PIT fundamentals ledger incremental update before Silver so exact_pit_fin_risk sees latest disclosures
+    pit_res: dict[str, Any] | None = None
+    if pit_update_fn is not None:
+        raw_pit = pit_update_fn(silver_dir=silver_dir, target_date=target_date)
+        pit_res = raw_pit if isinstance(raw_pit, dict) else {"ok": True, "result": str(raw_pit)}
 
     if silver_update_fn is not None:
-        silver_res = silver_update_fn(silver_dir=silver_dir, target_date=target_date)
+        silver_kwargs: dict[str, Any] = {"silver_dir": silver_dir, "target_date": target_date}
+        if quote_supplement is not None:
+            silver_kwargs["quote_supplement"] = quote_supplement
+        silver_res = silver_update_fn(**silver_kwargs)
     else:
+        silver_call_kwargs: dict[str, Any] = {"hub_root": root, "silver_dir": silver_dir, "target_date": target_date}
+        if quote_supplement is not None:
+            silver_call_kwargs["quote_supplement"] = quote_supplement
         silver_res = _call_optional_module_fn(
             "cn_data_hub.v2.silver",
-            ("append_daily_equities", "update_daily_silver"),
-            {"hub_root": root, "silver_dir": silver_dir, "target_date": target_date},
+            ("update_daily_silver", "append_daily_equities"),
+            silver_call_kwargs,
         )
 
     eff_date: str | None = str(target_date) if target_date else None
@@ -283,6 +300,21 @@ def run_sync_daily(
                 "results": per_day_results,
             }
 
+    # Incremental features_u8 mirror sync whenever features_u8/ already exists or explicitly requested
+    eff_sync_u8 = bool(sync_features_u8) if sync_features_u8 is not None else features_u8_dir.is_dir()
+    u8_res: dict[str, Any] | None = None
+    if eff_sync_u8 and dates_to_update:
+        touched_years = sorted({int(str(d)[:4]) for d in dates_to_update if str(d)[:4].isdigit()})
+        if u8_update_fn is not None:
+            raw_u8 = u8_update_fn(features_dir=features_dir, out_u8_dir=features_u8_dir, target_years=touched_years)
+        else:
+            raw_u8 = _call_optional_module_fn(
+                "cn_data_hub.v2.features",
+                ("update_daily_u8_mirror",),
+                {"features_dir": features_dir, "out_u8_dir": features_u8_dir, "target_years": touched_years},
+            )
+        u8_res = raw_u8 if isinstance(raw_u8, dict) else {"status": "ok", "result": str(raw_u8)}
+
     # Optional non-blocking 5m microstructure incremental sync (NEVER fails daily sync!)
     eff_sync_5m = (
         bool(sync_micro_5m)
@@ -322,8 +354,10 @@ def run_sync_daily(
     verify_res = verify_manifest(root)
 
     steps: dict[str, Any] = {
+        "pit": pit_res,
         "silver": silver_res if isinstance(silver_res, dict) else {"result": str(silver_res)},
         "features": feat_res if isinstance(feat_res, dict) else {"result": str(feat_res)},
+        "features_u8": u8_res,
         "micro_5m": micro_5m_res,
         "manifest": {
             "manifest_sha256": manifest.get("manifest_sha256"),

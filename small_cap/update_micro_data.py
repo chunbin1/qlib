@@ -1139,26 +1139,35 @@ def apply_incremental_panel_update(
     if new_yjbb_files:
         code_map_by_num = {c[2:]: c for c in codes}
         for q, eff_str, ypath in new_yjbb_files:
-            eff_ts = pd.Timestamp(eff_str)
-            pos = new_cal.searchsorted(eff_ts)
-            if pos >= len(new_cal):
-                continue
+            stat_ts = pd.Timestamp(eff_str)
             try:
                 ydf = pd.read_parquet(ypath)
                 ydf["code"] = ydf["股票代码"].astype(str).str.zfill(6).map(code_map_by_num)
                 ydf = ydf.dropna(subset=["code"]).drop_duplicates(subset=["code"], keep="last")
                 mult = _annualize_mult(q)
-                sub_codes = ydf["code"].values
-                bps_v = pd.to_numeric(ydf["每股净资产"], errors="coerce").values.astype("float32")
-                roe_v = pd.to_numeric(ydf["净资产收益率"], errors="coerce").values.astype("float32")
-                rev_v = (pd.to_numeric(ydf["营业总收入-营业总收入"], errors="coerce").values * mult).astype("float32")
-                np_v = (pd.to_numeric(ydf["净利润-净利润"], errors="coerce").values * mult).astype("float32")
-                for row_ts in new_cal[pos:]:
-                    pit_new["pit_bps"].loc[row_ts, sub_codes] = bps_v
-                    pit_new["pit_roe"].loc[row_ts, sub_codes] = roe_v
-                    pit_new["pit_ann_rev"].loc[row_ts, sub_codes] = rev_v
-                    pit_new["pit_ann_np"].loc[row_ts, sub_codes] = np_v
-                    pit_new["pit_has_fin"].loc[row_ts, sub_codes] = True
+                notice_col = next((c for c in ("first_notice_ts_safe", "最新公告日期", "NOTICE_DATE", "first_notice_ts") if c in ydf.columns), None)
+                if notice_col is not None:
+                    raw_nd = pd.to_datetime(ydf[notice_col], errors="coerce").dt.tz_localize(None)
+                    eff_series = raw_nd.where(raw_nd.notna() & (raw_nd >= stat_ts), stat_ts)
+                else:
+                    eff_series = pd.Series(stat_ts, index=ydf.index)
+                ydf = ydf.assign(_eff_dt=eff_series)
+                for eff_ts_g, grp in ydf.groupby("_eff_dt", sort=True):
+                    # Strictly causal: effective strictly AFTER disclosure date (side="right")
+                    pos = int(new_cal.searchsorted(pd.Timestamp(eff_ts_g), side="right"))
+                    if pos >= len(new_cal):
+                        continue
+                    sub_codes = grp["code"].values
+                    bps_v = pd.to_numeric(grp["每股净资产"], errors="coerce").values.astype("float32")
+                    roe_v = pd.to_numeric(grp["净资产收益率"], errors="coerce").values.astype("float32")
+                    rev_v = (pd.to_numeric(grp["营业总收入-营业总收入"], errors="coerce").values * mult).astype("float32")
+                    np_v = (pd.to_numeric(grp["净利润-净利润"], errors="coerce").values * mult).astype("float32")
+                    for row_ts in new_cal[pos:]:
+                        pit_new["pit_bps"].loc[row_ts, sub_codes] = bps_v
+                        pit_new["pit_roe"].loc[row_ts, sub_codes] = roe_v
+                        pit_new["pit_ann_rev"].loc[row_ts, sub_codes] = rev_v
+                        pit_new["pit_ann_np"].loc[row_ts, sub_codes] = np_v
+                        pit_new["pit_has_fin"].loc[row_ts, sub_codes] = True
             except Exception as exc:
                 print(f"[Micro Updater][警告] 应用 PIT 财报 {q} 失败（保持 ffill）：{exc}", file=sys.stderr, flush=True)
 

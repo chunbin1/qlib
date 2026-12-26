@@ -13,7 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-PREFER_COLAB="${CBQ_PREFER_COLAB:-0}"
+PREFER_COLAB="${CBQ_PREFER_COLAB:-1}"
 ALLOW_CPU=0
 DRY_RUN=0
 GPU_ORDER="${CBQ_COLAB_GPU_ORDER:-L4,T4,A100}"
@@ -22,7 +22,8 @@ EXTRA_ARGS=()
 usage() {
   cat <<'EOF'
 Usage: retrain_c3.sh [OPTIONS]
-  --colab            Skip win-gpu and train directly on auto-provisioned Colab GPU
+  --colab            Train directly on auto-provisioned Colab GPU (default)
+  --win-gpu          Explicitly probe and use remote win-gpu SSH host instead of Colab
   --gpu-order ORDER  Colab GPU fallback order (default: L4,T4,A100)
   --allow-cpu        Explicitly allow local CPU fallback if no GPU is available
   --dry-run          Print strict splits without training
@@ -33,6 +34,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --colab) PREFER_COLAB=1; shift ;;
+    --win-gpu) PREFER_COLAB=0; shift ;;
     --allow-cpu) ALLOW_CPU=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --gpu-order) GPU_ORDER="${2:-L4,T4,A100}"; shift 2 ;;
@@ -115,7 +117,15 @@ if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && \
       exit 1
     fi
     mkdir -p "$MODELS_DIR"
-    cp -a "$LOCAL_STAGE_DIR/extracted/." "$MODELS_DIR/"
+    for src_file in "$LOCAL_STAGE_DIR/extracted"/*; do
+      [[ -f "$src_file" ]] || continue
+      fname="$(basename "$src_file")"
+      [[ "$fname" == "model_meta.json" ]] && continue
+      cp -p "$src_file" "$MODELS_DIR/.${fname}.tmp.$$"
+      mv -f "$MODELS_DIR/.${fname}.tmp.$$" "$MODELS_DIR/$fname"
+    done
+    cp -p "$LOCAL_STAGE_DIR/extracted/model_meta.json" "$MODELS_DIR/.model_meta.json.tmp.$$"
+    mv -f "$MODELS_DIR/.model_meta.json.tmp.$$" "$MODELS_DIR/model_meta.json"
     refresh_live_signals
     exit 0
   else

@@ -20,7 +20,7 @@ import pandas as pd
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 
 _PT_TO_FROM_RE = re.compile(
     r"(?:price\s*target|target\s*price|\bPT\b)(?:\b(?:Inc|Co|Corp|Ltd|No|St|Dr)\.|[^.\n]){0,80}?\bto\s*\$?\s*([\d,]+(?:\.\d+)?)\s+from\s+\$?\s*([\d,]+(?:\.\d+)?)",

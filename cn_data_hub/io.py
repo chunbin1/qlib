@@ -11,7 +11,9 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,7 +36,7 @@ class StoreLockTimeout(RuntimeError):
 # atomic writers
 # --------------------------------------------------------------------------------------
 def _tmp_path(path: Path) -> Path:
-    return path.with_name(f".{path.name}{TMP_MARK}{os.getpid()}")
+    return path.with_name(f".{path.name}{TMP_MARK}{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}")
 
 
 def _fsync_dir(dir_path: Path) -> None:
@@ -69,8 +71,39 @@ def _atomic_write(path: Path | str, writer: Callable[[Any], None], mode: str) ->
     _fsync_dir(path.parent)
 
 
+def write_bytes_atomic(path: Path | str, data: bytes) -> None:
+    _atomic_write(path, lambda fh: fh.write(data), "wb")
+
+
 def write_text_atomic(path: Path | str, text: str) -> None:
     _atomic_write(path, lambda fh: fh.write(text.encode("utf-8")), "wb")
+
+
+def write_parquet_atomic(df_or_table: Any, path: Path | str, **kwargs: Any) -> None:
+    """Atomically write a pandas DataFrame or pyarrow Table to Parquet (pid.tid.uuid tmp -> fsync -> os.replace)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _tmp_path(p)
+    try:
+        if hasattr(df_or_table, "to_parquet"):
+            df_or_table.to_parquet(tmp, **kwargs)
+        else:
+            import pyarrow.parquet as pq
+
+            pq.write_table(df_or_table, tmp, **kwargs)
+        fd = os.open(str(tmp), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    _fsync_dir(p.parent)
 
 
 def write_csv_atomic(path: Path | str, df: pd.DataFrame, **to_csv_kwargs: Any) -> None:
@@ -83,12 +116,13 @@ def save_json_atomic(path: Path | str, obj: Any, *, indent: int = 2) -> None:
 
 
 def load_json(path: Path | str, default: Any = None) -> Any:
-    """Load JSON; missing/corrupt file -> ``default`` (``{}`` when default is None)."""
+    """Load JSON; returns ``default`` (or ``{}``) ONLY when missing. Raises on corrupt JSON (Fail-Closed)."""
     p = Path(path)
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+        raw = p.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {} if default is None else default
+    return json.loads(raw)
 
 
 # --------------------------------------------------------------------------------------

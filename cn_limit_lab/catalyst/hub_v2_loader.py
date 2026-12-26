@@ -110,19 +110,18 @@ def _scatter_df_to_panels(
 ) -> dict[str, pd.DataFrame]:
     n_cal, n_stocks = len(cal), len(codes)
     cal_ns = cal.values.astype("datetime64[ns]").astype(np.int64)
-    codes_np = np.asarray(codes, dtype=str)
 
     d_ns = pd.to_datetime(df["date"]).dt.tz_localize(None).values.astype("datetime64[ns]").astype(np.int64)
     d_idx = np.searchsorted(cal_ns, d_ns)
-    c_raw = df["code"].to_numpy(dtype=str)
-    c_pos = np.searchsorted(codes_np, c_raw)
+    # Use exact dict lookup so unsorted `codes` never breaks binary search!
+    code_to_pos = {str(c): idx for idx, c in enumerate(codes)}
+    c_raw = df["code"].astype(str).tolist()
+    c_pos = np.fromiter((code_to_pos.get(c, -1) for c in c_raw), dtype=np.int64, count=len(c_raw))
     valid = (
         (d_idx >= 0)
         & (d_idx < n_cal)
         & (cal_ns[np.clip(d_idx, 0, max(n_cal - 1, 0))] == d_ns)
         & (c_pos >= 0)
-        & (c_pos < n_stocks)
-        & (codes_np[np.clip(c_pos, 0, max(n_stocks - 1, 0))] == c_raw)
     )
     di = d_idx[valid]
     ci = c_pos[valid]

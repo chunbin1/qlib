@@ -13,8 +13,8 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
-MODELS_DIR = Path("~/.qlib/us_apex_models").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
+MODELS_DIR = Path(os.environ.get("CBQ_US_APEX_MODELS_DIR", "~/.qlib/us_apex_models")).expanduser()
 TRAIN_START_DATE = "2015-06-01"
 
 MONO_SPEC: list[tuple[str, int]] = [

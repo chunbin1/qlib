@@ -1,13 +1,14 @@
 """US Apex Step 4: Monthly Stock Selection + Daily Vol-Targeted Beta-Matched Dynamic Hedge Backtest."""
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 OUT_DIR = Path(__file__).resolve().parent
 
 
@@ -16,14 +17,43 @@ def build_stock_ret1_open_matrix(
     wide_open: pd.DataFrame,
     wide_close: pd.DataFrame,
     oos_dates: pd.DatetimeIndex,
+    *,
+    distress_haircut: float = 0.70,
+    active_tail_buffer: int = 5,
 ) -> pd.DataFrame:
-    """Fill missing panel `fwd_open_1` (e.g. stocks removed from index mid-hold but still trading)
-    with true next-day open returns from `wide_open` / `wide_close`, rather than `.fillna(0.0)`.
+    """Fill missing panel `fwd_open_1` with true next-day open returns and apply -70% distress delisting settlement.
+
+    For permanently delisted stocks (`t_last < len(wide_open) - active_tail_buffer`), when `open[t+1]` exists
+    on `t_last` (`open[t+2]` is NaN) and the stock exhibits distress (`close[t_last] < $5.0` or 5d drop `< -40%`),
+    liquidate at `(1 - distress_haircut) * close[t_last]` (i.e. `-70%` CRSP/Shumway haircut).
     """
     wo_s1 = wide_open.shift(-1)
     wo_s2 = wide_open.shift(-2)
     wc_s1 = wide_close.shift(-1)
-    exit_open = wo_s2.where(wo_s2.notna(), wc_s1)
+    exit_open = wo_s2.where(wo_s2.notna(), wc_s1).copy()
+
+    # Apply CRSP/Shumway distress delisting haircut on permanently delisted stocks' final tradable day
+    n_tot = len(wide_open)
+    if n_tot > active_tail_buffer:
+        wc_arr = wide_close.to_numpy(dtype=np.float64)
+        wo_arr = wide_open.to_numpy(dtype=np.float64)
+        ex_arr = exit_open.to_numpy(dtype=np.float64, copy=True)
+        for j in range(wc_arr.shape[1]):
+            fin = np.flatnonzero(np.isfinite(wc_arr[:, j]) & (wc_arr[:, j] > 0.0))
+            if len(fin) == 0:
+                continue
+            t_last = int(fin[-1])
+            if t_last >= n_tot - active_tail_buffer or t_last < 1:
+                continue
+            c_last = float(wc_arr[t_last, j])
+            t_prev5 = max(0, t_last - 5)
+            c_prev5 = float(wc_arr[t_prev5, j]) if np.isfinite(wc_arr[t_prev5, j]) else float("nan")
+            is_distress = (c_last < 5.0) or (np.isfinite(c_prev5) and c_prev5 > 0.0 and (c_last / c_prev5 - 1.0) < -0.40)
+            if is_distress and np.isfinite(wo_arr[t_last, j]) and wo_arr[t_last, j] > 0.0:
+                # Signal date t = t_last - 1 enters at open[t_last] and liquidates on delisting at (1 - haircut) * close[t_last]
+                ex_arr[t_last - 1, j] = c_last * (1.0 - float(distress_haircut))
+        exit_open = pd.DataFrame(ex_arr, index=wide_open.index, columns=wide_open.columns)
+
     wide_ret1 = (exit_open / wo_s1.where(wo_s1 > 0.0) - 1.0).reindex(
         index=oos_dates, columns=panel_ret1.columns
     )
@@ -50,6 +80,7 @@ def run_apex_sim(
     etf_bps: float = 2.0,
     short_drag_ann: float = 0.0085,
     export_trades_path: Path | None = None,
+    tradable_open_m: pd.DataFrame | None = None,
 ) -> dict:
     dates = score_m.index
     syms = score_m.columns
@@ -57,6 +88,11 @@ def run_apex_sim(
     DV = np.sqrt(np.clip(np.exp(dv_m.to_numpy(dtype=np.float64)), 1e6, 1e12))
     BM = np.clip(beta_m.to_numpy(dtype=np.float64), 0.3, 2.5)
     R1 = ret1_m.to_numpy(dtype=np.float64)
+    TRADABLE = (
+        tradable_open_m.reindex(index=dates, columns=syms).fillna(False).to_numpy(dtype=bool)
+        if tradable_open_m is not None
+        else np.ones_like(S, dtype=bool)
+    )
     if hedge_etf == "QQQ+IWM":
         H_R = (0.5 * etf_open_r["QQQ"] + 0.5 * etf_open_r["IWM"]).reindex(dates).fillna(0.0).to_numpy(dtype=np.float64)
     else:
@@ -147,9 +183,16 @@ def run_apex_sim(
 
         new_hedge_w = -S_target
         if t % rebal_freq != 0 and abs(np.sum(cur_stock_w) - L_target) < 0.08:
-            new_stock_w = cur_stock_w
+            new_stock_w = cur_stock_w.copy()
             dw_s = np.zeros(N)
         else:
+            # Freeze weight for halted/missing-open[t+1] held stocks & block buys into non-tradable stocks!
+            untradable = ~TRADABLE[t]
+            if np.any(untradable):
+                new_stock_w = new_stock_w.copy()
+                frozen_held = untradable & (cur_stock_w > 1e-9)
+                new_stock_w[frozen_held] = cur_stock_w[frozen_held]
+                new_stock_w[untradable & (~frozen_held)] = 0.0
             dw_s = np.abs(new_stock_w - cur_stock_w)
 
         actual_L = float(np.sum(new_stock_w))
@@ -272,6 +315,7 @@ def main() -> None:
         wide_close,
         oos_dates,
     )
+    tradable_open_m = wide_open.shift(-1).notna().reindex(index=oos_dates, columns=ret1_m.columns).fillna(False)
     ret1_close_m = (
         (wide_close.shift(-2) / wide_close.shift(-1).where(wide_close.shift(-1) > 0.0) - 1.0)
         .reindex(index=oos_dates, columns=ret1_m.columns)
@@ -303,13 +347,13 @@ def main() -> None:
     log("-" * 122)
 
     forms = {
-        "Long-Only Top15 (EW)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "long_only", "ew", "IWM", 0.0),
-        "Long-Only Top15 (DV-cap12%)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "long_only", "dv_cap12", "IWM", 0.0),
-        "Pure Beta-Neutral (vs IWM, DV12%)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "neutral", "dv_cap12", "IWM", 0.0),
-        "Adaptive US Apex (EW, Hedge=IWM)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "ew", "IWM", 0.22),
-        "Adaptive US Apex (DV12%, Hedge=IWM)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", 0.22, export_trades_path=OUT_DIR / "backtest_trades_us_apex.csv"),
-        "Adaptive US Apex (DV12%, QQQ+IWM)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "QQQ+IWM", 0.22),
-        "Zero-ML Rule Adaptive (DV12%, IWM)": run_apex_sim(rule_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", 0.22),
+        "Long-Only Top15 (EW)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "long_only", "ew", "IWM", 0.0, tradable_open_m=tradable_open_m),
+        "Long-Only Top15 (DV-cap12%)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "long_only", "dv_cap12", "IWM", 0.0, tradable_open_m=tradable_open_m),
+        "Pure Beta-Neutral (vs IWM, DV12%)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "neutral", "dv_cap12", "IWM", 0.0, tradable_open_m=tradable_open_m),
+        "Adaptive US Apex (EW, Hedge=IWM)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "ew", "IWM", 0.22, tradable_open_m=tradable_open_m),
+        "Adaptive US Apex (DV12%, Hedge=IWM)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", 0.22, export_trades_path=OUT_DIR / "backtest_trades_us_apex.csv", tradable_open_m=tradable_open_m),
+        "Adaptive US Apex (DV12%, QQQ+IWM)": run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "QQQ+IWM", 0.22, tradable_open_m=tradable_open_m),
+        "Zero-ML Rule Adaptive (DV12%, IWM)": run_apex_sim(rule_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", 0.22, tradable_open_m=tradable_open_m),
     }
     for name, res in forms.items():
         n = res["net"]
@@ -334,8 +378,8 @@ def main() -> None:
         abl_list.append(("ML_3M_Pure", df.pivot(index="date", columns="symbol", values="ml_3m_pure")))
     abl_list.append(("US_Apex_Flagship", ens_m))
     for mlabel, sm in abl_list:
-        ra = run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", 0.22)
-        rl = run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "long_only", "dv_cap12", "IWM", 0.0)
+        ra = run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", 0.22, tradable_open_m=tradable_open_m)
+        rl = run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "long_only", "dv_cap12", "IWM", 0.0, tradable_open_m=tradable_open_m)
         log(f"{mlabel:<18} | {ra['net']['cagr']*100:+9.2f}% | {ra['net']['sharpe']:+9.2f} | {ra['net']['max_dd']*100:+7.2f}% | {rl['net']['cagr']*100:+12.2f}% | {rl['net']['sharpe']:+6.2f} | {rl['net']['max_dd']*100:+6.2f}%")
 
     log("\n================ 3. STRESS TESTS (Adaptive US Apex DV12% & EW, Hedge=IWM) ================")
@@ -347,7 +391,7 @@ def main() -> None:
             ("3x Cost (20bps/6bps, 2.00%)", ret1_m, etf_open_r, 20.0, 6.0, 0.0200, True),
             ("Delayed close[t+1]", ret1_close_m, etf_close_r, 6.0, 2.0, 0.0085, True),
         ]:
-            rs = run_apex_sim(ens_m, dv_m, beta_m, rm, em, ms, 15, 10, 20, "adaptive", wm, "IWM", 0.22, use_gld=gld, cost_bps=bps, etf_bps=ebps, short_drag_ann=sdrag)
+            rs = run_apex_sim(ens_m, dv_m, beta_m, rm, em, ms, 15, 10, 20, "adaptive", wm, "IWM", 0.22, use_gld=gld, cost_bps=bps, etf_bps=ebps, short_drag_ann=sdrag, tradable_open_m=tradable_open_m)
             n = rs["net"]
             log(f"  [{wlbl:<8}] {slabel:<30}: CAGR={n['cagr']*100:+6.2f}%, Sharpe={n['sharpe']:+5.2f}, MaxDD={n['max_dd']*100:+6.2f}%")
 
@@ -371,13 +415,13 @@ def main() -> None:
     for k in [10, 15, 20, 25, 30]:
         cells = []
         for rf in [10, 15, 20, 30]:
-            rp = run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, k, max(5, k // 2), rf, "adaptive", "dv_cap12", "IWM", 0.22)
+            rp = run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, k, max(5, k // 2), rf, "adaptive", "dv_cap12", "IWM", 0.22, tradable_open_m=tradable_open_m)
             cells.append(f"{rp['net']['cagr']*100:+5.1f}% ({rp['net']['sharpe']:+.2f})")
         log(f"{k:<9} | " + " | ".join(f"{c:>15}" for c in cells))
 
     log("\n--- Target Vol Plateau (K=15, Rebal=20d) ---")
     for tv in [0.16, 0.18, 0.20, 0.22, 0.25]:
-        rt = run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", tv)
+        rt = run_apex_sim(ens_m, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, 10, 20, "adaptive", "dv_cap12", "IWM", tv, tradable_open_m=tradable_open_m)
         n = rt["net"]
         log(f"  target_vol={tv*100:.0f}%: NetCAGR={n['cagr']*100:+6.2f}%, Vol={n['vol']*100:5.1f}%, Sharpe={n['sharpe']:+5.2f}, MaxDD={n['max_dd']*100:+6.2f}%")
 

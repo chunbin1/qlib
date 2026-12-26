@@ -25,7 +25,7 @@ if _CBQ_SRC.is_dir() and str(_CBQ_SRC) not in sys.path:
 from cb_quant import news_core
 
 CBQ_DATA = Path(os.getenv("CBQ_DATA_DIR", str(CBQ_ROOT / "data"))).expanduser()
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 ET = news_core.ET

@@ -508,9 +508,15 @@ def update_first_notice_ledger(
                 continue  # IMMUTABLE: never overwrite first-seen notice date!
             curr_upd = row.upd_dt
             prev_upd = prev_map.get(code, pd.NaT) if prev_map is not None else pd.NaT
+            # Strictly causal first_notice_ts_safe: if a filing was delayed past statutory deadline (+ late_window),
+            # NEVER back-date it onto statutory_pit_date! Use max(stat_dt, actual notice date) to eliminate lookahead.
             if pd.notna(curr_upd) and rpt_dt < curr_upd <= max_dt:
                 nd = pd.Timestamp(curr_upd)
+            elif pd.notna(curr_upd) and curr_upd > max_dt:
+                nd = pd.Timestamp(curr_upd)
             elif pd.notna(prev_upd) and rpt_dt < prev_upd <= max_dt:
+                nd = pd.Timestamp(prev_upd)
+            elif pd.notna(prev_upd) and prev_upd > max_dt:
                 nd = pd.Timestamp(prev_upd)
             else:
                 nd = stat_dt

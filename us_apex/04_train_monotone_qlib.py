@@ -14,8 +14,8 @@ import qlib
 from catboost import CatBoostRegressor
 from qlib.data import D
 
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
-MODELS_DIR = Path("~/.qlib/us_apex_models").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
+MODELS_DIR = Path(os.environ.get("CBQ_US_APEX_MODELS_DIR", "~/.qlib/us_apex_models")).expanduser()
 QLIB_DIR = Path("~/.qlib/qlib_data/us_apex").expanduser()
 
 # 16 orthogonal multimodal features with strict economic monotonicity signs

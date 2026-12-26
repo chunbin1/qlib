@@ -13,6 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+PREFER_COLAB="${CBQ_PREFER_COLAB:-1}"
 ALLOW_CPU=0
 SKIP_BUILD_DATASET=0
 EXTRA_ARGS=()
@@ -21,6 +22,10 @@ for arg in "$@"; do
     ALLOW_CPU=1
   elif [[ "$arg" == "--skip-build-dataset" ]]; then
     SKIP_BUILD_DATASET=1
+  elif [[ "$arg" == "--colab" ]]; then
+    PREFER_COLAB=1
+  elif [[ "$arg" == "--win-gpu" ]]; then
+    PREFER_COLAB=0
   else
     EXTRA_ARGS+=("$arg")
   fi
@@ -116,8 +121,8 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   exit 0
 fi
 
-# 2) Remote win-gpu SSH check (non-interactive, 5s timeout)
-if [[ "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "nvidia-smi -L >/dev/null 2>&1" 2>/dev/null; then
+# 2) Remote win-gpu SSH check (explicit --win-gpu or CBQ_PREFER_COLAB=0 only; Colab-first by default)
+if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh -o BatchMode=yes -o ConnectTimeout=5 win-gpu "nvidia-smi -L >/dev/null 2>&1" 2>/dev/null; then
   _maybe_refresh_dataset
   echo "[retrain_v2] 检测到远程 win-gpu (CUDA) 可达，通过 SSH 调度 SmallCap V2 Live Fold 训练..."
   REMOTE_TMP="~/code/qlib/.small_cap_v2_retrain_tmp"

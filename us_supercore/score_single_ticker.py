@@ -1428,7 +1428,11 @@ def score_single_ticker(
         "elapsed_ms": elapsed_ms,
         "close": _safe_float(last_base["close"], 2),
         "universe_size": univ_n,
-        "is_top_pick": rk <= 5 and not bool(last_sc["is_quality_vetoed"]),
+        "is_top_pick": (
+            rk <= 5
+            and not bool(last_sc["is_quality_vetoed"])
+            and veto_coverage != "unverified_out_of_s3"
+        ),
         "supercore": {
             "score_supercore": _safe_float(last_sc["score_supercore"], 4),
             "score_raw_pre_veto": _safe_float(last_sc["score_raw_pre_veto"], 4),

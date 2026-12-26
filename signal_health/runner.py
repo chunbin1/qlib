@@ -164,6 +164,7 @@ class _PriceCache:
         self.cn_bars_dir = cn_bars_dir
         self.us_wide_open = us_wide_open
         self._cn_open_wide: pd.DataFrame | None = None
+        self._cn_limit_up_open_wide: pd.DataFrame | None = None
         self._cn_fwd_cache: dict[int, pd.DataFrame] = {}
         self._us_open_wide: pd.DataFrame | None = None
         self._us_fwd_cache: dict[int, pd.DataFrame] = {}
@@ -171,23 +172,38 @@ class _PriceCache:
     def _load_cn_open_wide(self) -> pd.DataFrame:
         if self._cn_open_wide is not None:
             return self._cn_open_wide
-        from cn_data_hub.v2.contract import read_year_shards_dedup_pandas
+        import pyarrow.parquet as pq
+        from cn_data_hub.v2.contract import list_shards_for_range, read_year_shards_dedup_pandas
 
+        shards = list_shards_for_range(self.cn_bars_dir)
+        want_cols = ["date", "code", "adj_open"]
+        if shards:
+            avail_names = set(pq.read_schema(shards[-1]).names)
+            if "limit_up_open" in avail_names:
+                want_cols.append("limit_up_open")
         raw = read_year_shards_dedup_pandas(
             self.cn_bars_dir,
-            columns=["date", "code", "adj_open"],
+            columns=want_cols,
         )
         if raw.empty:
             self._cn_open_wide = pd.DataFrame()
+            self._cn_limit_up_open_wide = None
             return self._cn_open_wide
         raw["date"] = _parse_date_col(raw["date"])
         raw["adj_open"] = pd.to_numeric(raw["adj_open"], errors="coerce").astype("float32")
         wide = raw.pivot_table(index="date", columns="code", values="adj_open", aggfunc="last").sort_index()
         self._cn_open_wide = wide
+        if "limit_up_open" in raw.columns:
+            lu = raw.pivot_table(index="date", columns="code", values="limit_up_open", aggfunc="last").reindex(
+                index=wide.index, columns=wide.columns
+            )
+            self._cn_limit_up_open_wide = lu.fillna(False).astype(bool)
+        else:
+            self._cn_limit_up_open_wide = None
         return wide
 
     def cn_forward_open_returns(self, horizon_days: int) -> pd.DataFrame:
-        """返回长表 `(date, symbol, fwd_ret)`：信号日 T 对应 `adj_open(T+1+h) / adj_open(T+1) - 1`。"""
+        """返回长表 `(date, symbol, fwd_ret)`：信号日 T 对应 `adj_open(T+1+h) / adj_open(T+1) - 1`（排除 T+1 一字涨停不可买股，保留退市/暴跌真实亏损）。"""
         h = int(horizon_days)
         if h in self._cn_fwd_cache:
             return self._cn_fwd_cache[h]
@@ -199,7 +215,12 @@ class _PriceCache:
         buy_open = wide.shift(-1)
         sell_open = wide.shift(-(1 + h))
         fwd = (sell_open / buy_open - 1.0).replace([np.inf, -np.inf], np.nan)
-        fwd = fwd.where((fwd > -0.90) & (fwd < 5.0))
+        # Filter out T+1 one-word limit-up unbuyable stocks so Signal Health IC/TopK reflects tradable fills
+        if self._cn_limit_up_open_wide is not None:
+            lu_next = self._cn_limit_up_open_wide.shift(-1).fillna(False).astype(bool)
+            fwd = fwd.mask(lu_next)
+        # Clip extreme tails instead of dropping (preserves real delisting/crash losses <= -90%)
+        fwd = fwd.clip(lower=-0.99, upper=5.0)
         long_df = fwd.stack(future_stack=True).dropna().rename("fwd_ret").reset_index()
         long_df.columns = ["date", "symbol", "fwd_ret"]
         long_df["date"] = _parse_date_col(long_df["date"])
@@ -226,7 +247,8 @@ class _PriceCache:
         buy_open = wide.shift(-1)
         sell_open = wide.shift(-(1 + h))
         fwd = (sell_open / buy_open - 1.0).replace([np.inf, -np.inf], np.nan)
-        fwd = fwd.where((fwd > -0.95) & (fwd < 5.0))
+        # Clip extreme tails instead of dropping (preserves real delisting/bankruptcy losses <= -95%)
+        fwd = fwd.clip(lower=-0.99, upper=5.0)
         long_df = fwd.stack(future_stack=True).dropna().rename("fwd_ret").reset_index()
         long_df.columns = ["date", "symbol", "fwd_ret"]
         long_df["date"] = _parse_date_col(long_df["date"])

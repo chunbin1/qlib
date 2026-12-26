@@ -89,7 +89,7 @@ def _write_fake_daily_equities(hub_root: Path, rows: list[dict[str, Any]], year:
 
 
 def test_resolve_micro_5m_providers_defaults_env_and_validation() -> None:
-    assert resolve_micro_5m_providers(env={}) == DEFAULT_MICRO_5M_PROVIDERS == ("tencent", "sina")
+    assert resolve_micro_5m_providers(env={}) == DEFAULT_MICRO_5M_PROVIDERS == ("sina", "tencent")
     assert resolve_micro_5m_providers(env={"HUB_V2_MICRO_5M_PROVIDERS": "xtdata, tencent, sina, tencent"}) == (
         "xtdata",
         "tencent",

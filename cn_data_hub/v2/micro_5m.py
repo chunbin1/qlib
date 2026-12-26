@@ -532,6 +532,13 @@ def normalize_and_aggregate_bars_5m(
             np.empty((0, 48), dtype=np.float64),
         )
 
+    # Detect systemic malformed left-closed feed (09:30 present, 15:00 completely absent) when shift_plus_5min=False
+    is_malformed_left_closed = (
+        (shift_plus_5min is False)
+        and bool(np.any(min_of_day == 570))
+        and not bool(np.any(min_of_day == 900))
+    )
+
     # Filter strictly to canonical 48 right-closed bars (09:35..11:30, 13:05..15:00)
     in_canon = np.isin(min_of_day, CANON_5M_MINS)
     if not np.all(in_canon):
@@ -590,57 +597,108 @@ def normalize_and_aggregate_bars_5m(
             raise AssertionError(
                 f"Expected exact 48 canonical bars per A-share stock-day; got min={counts.min()}, max={counts.max()}"
             )
-        good_sd = np.ones(len(starts), dtype=bool)
-    else:
-        good_sd = counts == 48
-
-    if not np.all(good_sd):
-        starts_g = starts[good_sd]
-        if len(starts_g) == 0:
-            return compute_daily_micro_5m_from_48(
-                pd.DatetimeIndex([]),
-                np.empty(0, dtype=object),
-                np.empty((0, 48), dtype=np.float64),
-                np.empty((0, 48), dtype=np.float64),
-                np.empty((0, 48), dtype=np.float64),
-                np.empty((0, 48), dtype=np.float64),
-                np.empty((0, 48), dtype=np.float64),
-                np.empty((0, 48), dtype=np.float64),
-            )
-        idx_48 = (starts_g[:, None] + np.arange(48, dtype=np.int64)[None, :]).ravel()
-        group_key = group_key[idx_48]
-        min_of_day = min_of_day[idx_48]
-        o, h, l, c, v, a = o[idx_48], h[idx_48], l[idx_48], c[idx_48], v[idx_48], a[idx_48]
-        n_sd = len(starts_g)
-        starts = np.arange(0, n_sd * 48, 48, dtype=np.int64)
+        n_sd = len(starts)
+        mins_2d = min_of_day.reshape(n_sd, 48)
+        valid_mins = np.all(mins_2d == CANON_5M_MINS[None, :], axis=1)
+        if not np.all(valid_mins):
+            raise AssertionError("Non-canonical bar timestamps detected in 48-bar groups")
+        o2 = o.reshape(n_sd, 48)
+        h2 = h.reshape(n_sd, 48)
+        l2 = l.reshape(n_sd, 48)
+        c2 = c.reshape(n_sd, 48)
+        v2 = v.reshape(n_sd, 48)
+        a2 = a.reshape(n_sd, 48)
+        g_sym = (group_key[starts] >> 16).astype(np.int32)
+        g_day = (group_key[starts] & 0xFFFF).astype(np.int32) + day0
     else:
         n_sd = len(starts)
+        if np.all(counts == 48) and np.all(min_of_day.reshape(n_sd, 48) == CANON_5M_MINS[None, :]):
+            o2 = o.reshape(n_sd, 48)
+            h2 = h.reshape(n_sd, 48)
+            l2 = l.reshape(n_sd, 48)
+            c2 = c.reshape(n_sd, 48)
+            v2 = v.reshape(n_sd, 48)
+            a2 = a.reshape(n_sd, 48)
+            g_sym = (group_key[starts] >> 16).astype(np.int32)
+            g_day = (group_key[starts] & 0xFFFF).astype(np.int32) + day0
+        else:
+            # Pad partial [1..47]-bar thinly-traded / intraday-halted stock-days onto the canonical 48-bar grid
+            # with zero volume/amount and forward-filled (or leading back-filled) close price.
+            o2 = np.empty((n_sd, 48), dtype=np.float64)
+            h2 = np.empty((n_sd, 48), dtype=np.float64)
+            l2 = np.empty((n_sd, 48), dtype=np.float64)
+            c2 = np.empty((n_sd, 48), dtype=np.float64)
+            v2 = np.zeros((n_sd, 48), dtype=np.float64)
+            a2 = np.zeros((n_sd, 48), dtype=np.float64)
+            keep_sd = np.zeros(n_sd, dtype=bool)
+            g_sym = (group_key[starts] >> 16).astype(np.int32)
+            g_day = (group_key[starts] & 0xFFFF).astype(np.int32) + day0
+            min_to_slot = {int(m): idx for idx, m in enumerate(CANON_5M_MINS)}
 
-    mins_2d = min_of_day.reshape(n_sd, 48)
-    valid_mins = np.all(mins_2d == CANON_5M_MINS[None, :], axis=1)
-    if strict_48 and not np.all(valid_mins):
-        raise AssertionError("Non-canonical bar timestamps detected in 48-bar groups")
+            for gi in range(n_sd):
+                st_i = int(starts[gi])
+                en_i = int(ends[gi])
+                cnt_i = en_i - st_i
+                if cnt_i == 48 and np.array_equal(min_of_day[st_i:en_i], CANON_5M_MINS):
+                    o2[gi] = o[st_i:en_i]
+                    h2[gi] = h[st_i:en_i]
+                    l2[gi] = l[st_i:en_i]
+                    c2[gi] = c[st_i:en_i]
+                    v2[gi] = v[st_i:en_i]
+                    a2[gi] = a[st_i:en_i]
+                    keep_sd[gi] = True
+                elif 1 <= cnt_i <= 48 and not is_malformed_left_closed:
+                    # Drop degenerate all-zero-volume partial days; pad real active partial days
+                    if not (np.nansum(v[st_i:en_i]) > 0.0 or np.nansum(a[st_i:en_i]) > 0.0):
+                        continue
+                    present = np.zeros(48, dtype=bool)
+                    for k in range(st_i, en_i):
+                        slot = min_to_slot.get(int(min_of_day[k]))
+                        if slot is not None:
+                            o2[gi, slot] = o[k]
+                            h2[gi, slot] = h[k]
+                            l2[gi, slot] = l[k]
+                            c2[gi, slot] = c[k]
+                            v2[gi, slot] = v[k]
+                            a2[gi, slot] = a[k]
+                            present[slot] = True
+                    if not present.any():
+                        continue
+                    first_slot = int(np.flatnonzero(present)[0])
+                    last_px = float(o2[gi, first_slot]) if math.isfinite(o2[gi, first_slot]) and o2[gi, first_slot] > 0 else float(c2[gi, first_slot])
+                    for slot in range(48):
+                        if present[slot]:
+                            if math.isfinite(c2[gi, slot]) and c2[gi, slot] > 0:
+                                last_px = float(c2[gi, slot])
+                        else:
+                            o2[gi, slot] = last_px
+                            h2[gi, slot] = last_px
+                            l2[gi, slot] = last_px
+                            c2[gi, slot] = last_px
+                    keep_sd[gi] = True
 
-    o2 = o.reshape(n_sd, 48)
-    h2 = h.reshape(n_sd, 48)
-    l2 = l.reshape(n_sd, 48)
-    c2 = c.reshape(n_sd, 48)
-    v2 = v.reshape(n_sd, 48)
-    a2 = a.reshape(n_sd, 48)
-
-    g_sym = (group_key[starts] >> 16).astype(np.int32)
-    g_day = (group_key[starts] & 0xFFFF).astype(np.int32) + day0
-    if not np.all(valid_mins):
-        o2, h2, l2, c2, v2, a2 = (
-            o2[valid_mins],
-            h2[valid_mins],
-            l2[valid_mins],
-            c2[valid_mins],
-            v2[valid_mins],
-            a2[valid_mins],
-        )
-        g_sym = g_sym[valid_mins]
-        g_day = g_day[valid_mins]
+            if not np.all(keep_sd):
+                o2, h2, l2, c2, v2, a2 = (
+                    o2[keep_sd],
+                    h2[keep_sd],
+                    l2[keep_sd],
+                    c2[keep_sd],
+                    v2[keep_sd],
+                    a2[keep_sd],
+                )
+                g_sym = g_sym[keep_sd]
+                g_day = g_day[keep_sd]
+            if len(g_sym) == 0:
+                return compute_daily_micro_5m_from_48(
+                    pd.DatetimeIndex([]),
+                    np.empty(0, dtype=object),
+                    np.empty((0, 48), dtype=np.float64),
+                    np.empty((0, 48), dtype=np.float64),
+                    np.empty((0, 48), dtype=np.float64),
+                    np.empty((0, 48), dtype=np.float64),
+                    np.empty((0, 48), dtype=np.float64),
+                    np.empty((0, 48), dtype=np.float64),
+                )
 
     dates_pd = pd.to_datetime(g_day.astype(np.int64), unit="D")
     codes_arr = canon_codes_uniq[g_sym]

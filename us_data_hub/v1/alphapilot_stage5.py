@@ -42,11 +42,8 @@ Production caches (`~/.qlib/us_hub_v1`, `~/.qlib/us_apex_cache`, `~/.qlib/us_cen
 from __future__ import annotations
 
 import bisect
-import concurrent.futures
 import json
 import os
-import re
-import subprocess
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -167,51 +164,12 @@ STAGE5_REGIME_MACRO_COLS: tuple[str, ...] = (
     "hyg_lqd_ret_20d",
 )
 
-# Explicit verified raw->canonical symbol whitelist (ZERO blind Q/B or -YYYYMM guessing!).
-# Every entry was verified against us_apex_panel prices (med_err == 0.000000) & SEC CIK identity.
-VERIFIED_SYMBOL_ALIASES: dict[str, str] = {
-    "BF-B": "BF.B",
-    "BRK-B": "BRK.B",
-    "QVCAQ": "QVCA",
-    "SIVBQ": "SIVB",
-}
-
-# Verified delisted CIK-only aliases (canonical ticker absent from ciks/us; entity verified).
-VERIFIED_CIK_ONLY_ALIASES: dict[str, str] = {
-    "ANSS-202507": "ANSS",
-    "CA-201811": "CA",
-}
-
-
-# ---------------------------------------------------------------------------
-# 1. Symbol Alias Resolution, Collision Guard & Price Consistency Gate
-# ---------------------------------------------------------------------------
-
-def build_symbol_alias_map(
-    core_symbols: list[str],
-    *,
-    include_cik_only: bool = False,
-) -> dict[str, str]:
-    """Build strict raw-ticker -> canonical Core-745 mapping using ONLY exact match + verified whitelist.
-
-    NEVER auto-generates `s+"Q"`, `s+"B"`, or `-YYYYMM` suffixes (which collide real stocks with
-    unrelated ETFs/companies such as V<-VB, MU<-MUB, HD<-HDB, F<-FB, BLK<-BLKB, DOC<-DOC-202402).
-    """
-    core_set = set(core_symbols)
-    alias: dict[str, str] = {s: s for s in core_symbols}
-    for raw, canon in VERIFIED_SYMBOL_ALIASES.items():
-        if canon in core_set and raw not in core_set:
-            alias[raw] = canon
-    if include_cik_only:
-        for raw, canon in VERIFIED_CIK_ONLY_ALIASES.items():
-            if canon in core_set and raw not in core_set:
-                alias[raw] = canon
-    return alias
-
-
-def canonicalize_symbol_series(ser: pd.Series, alias_map: dict[str, str], core_set: set[str] | None = None) -> pd.Series:
-    """Strictly map raw AlphaPilot symbols via exact dictionary lookup (no blind suffix regex)."""
-    return ser.map(alias_map)
+from us_data_hub.v1.pit_common import (
+    VERIFIED_CIK_ONLY_ALIASES,
+    VERIFIED_SYMBOL_ALIASES,
+    build_symbol_alias_map,
+    canonicalize_symbol_series,
+)
 
 
 def assert_zero_collisions(df: pd.DataFrame, subset: list[str], label: str) -> None:
@@ -424,6 +382,7 @@ def _aggregate_hourly_chunk_to_daily(
     core_set: set[str],
     *,
     cutoff_date: date | None = None,
+    cum_sp_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Convert raw UTC 1h bars to strictly causal ET daily summary rows.
 
@@ -490,6 +449,7 @@ def _aggregate_hourly_chunk_to_daily(
             sig_dates[i] = d if d in cal_set else None
 
     df["sig_date"] = sig_dates
+    df["et_date"] = et_dates
     df["hour_et"] = hour_et
     df["is_rth"] = is_rth
     df["is_ext"] = is_pm | is_ah
@@ -501,6 +461,29 @@ def _aggregate_hourly_chunk_to_daily(
 
     o = pd.to_numeric(df["open"], errors="coerce").to_numpy(dtype=np.float64)
     c = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=np.float64)
+    # Adjust each 1h bar's close by the cumulative split factor of ITS OWN ET trade date BEFORE aggregating
+    # onto sig_date (prevents D-1 after-hours bars from being multiplied by D's ex-split factor!).
+    if cum_sp_df is not None and not cum_sp_df.empty:
+        sp_arr = cum_sp_df.to_numpy(dtype=np.float64)
+        sp_sym_map = {s: j for j, s in enumerate(cum_sp_df.columns)}
+        sp_date_map = {d.date(): i for i, d in enumerate(cum_sp_df.index)}
+        et_d_arr = df["et_date"].to_numpy()
+        sym_arr = df["symbol"].to_numpy()
+        bar_sp = np.ones(len(df), dtype=np.float64)
+        for bi in range(len(df)):
+            sj = sp_sym_map.get(sym_arr[bi])
+            if sj is None:
+                continue
+            di = sp_date_map.get(et_d_arr[bi])
+            if di is None:
+                di = bisect.bisect_right(calendar_dates, et_d_arr[bi]) - 1
+            if 0 <= di < len(calendar_dates):
+                sv = sp_arr[di, sj]
+                if np.isfinite(sv) and sv > 0.0:
+                    bar_sp[bi] = sv
+        c_adj = c * bar_sp
+    else:
+        c_adj = c
     v = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(dtype=np.float64)
     tc = pd.to_numeric(df["trade_count"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(dtype=np.float64)
     vw = pd.to_numeric(df["vwap"], errors="coerce").to_numpy(dtype=np.float64)
@@ -550,8 +533,8 @@ def _aggregate_hourly_chunk_to_daily(
             "log_ats_r_sum": np.where(rth_m, log_ats_bar * r_bar, 0.0),
             "ext_dv": np.where(ext_m, dv, 0.0),
             "ext_tc": np.where(ext_m, tc, 0.0),
-            "rth_close": np.where(rth_m, c, np.nan),
-            "ext_close": np.where(ext_m, c, np.nan),
+            "rth_close": np.where(rth_m, c_adj, np.nan),
+            "ext_close": np.where(ext_m, c_adj, np.nan),
         }
     )
     work = work.sort_values(["sig_date", "symbol", "dt_ts"], kind="mergesort")
@@ -603,10 +586,14 @@ def build_hourly_flow_features(
     cal_index = pd.DatetimeIndex(pd.to_datetime(calendar_dates), name="date")
     alias_map = build_symbol_alias_map(symbols)
     core_set = set(symbols)
+    if splits_df is not None and len(splits_df) > 0:
+        cum_sp = build_causal_split_cum_factor(splits_df, calendar_dates, symbols, cutoff_date=cutoff_date)
+    else:
+        cum_sp = pd.DataFrame(1.0, index=cal_index, columns=symbols)
 
     if isinstance(hourly_source, pd.DataFrame):
         daily = _aggregate_hourly_chunk_to_daily(
-            hourly_source, calendar_dates, alias_map, core_set, cutoff_date=cutoff_date
+            hourly_source, calendar_dates, alias_map, core_set, cutoff_date=cutoff_date, cum_sp_df=cum_sp
         )
     else:
         parts: list[pd.DataFrame] = []
@@ -626,7 +613,7 @@ def build_hourly_flow_features(
                 columns=["datetime", "coin", "open", "close", "volume", "trade_count", "vwap"],
             )
             agg = _aggregate_hourly_chunk_to_daily(
-                chunk, calendar_dates, alias_map, core_set, cutoff_date=cutoff_date
+                chunk, calendar_dates, alias_map, core_set, cutoff_date=cutoff_date, cum_sp_df=cum_sp
             )
             if len(agg) > 0:
                 parts.append(agg)
@@ -723,14 +710,9 @@ def build_hourly_flow_features(
     # 5. Late vs Early RTH return tug-of-war (20d)
     h1_late_early_ret_20d = (r_late - r_early).clip(-0.30, 0.30).rolling(20, min_periods=10).mean()
 
-    # 6. Pre-market / Overnight return (`<= D 09:00 ET`) with causal split adjustment!
-    if splits_df is not None and len(splits_df) > 0:
-        cum_sp = build_causal_split_cum_factor(splits_df, calendar_dates, symbols, cutoff_date=cutoff_date)
-    else:
-        cum_sp = pd.DataFrame(1.0, index=cal_index, columns=symbols)
-
-    adj_rth_close = rth_close * cum_sp
-    adj_ext_close = ext_close * cum_sp
+    # 6. Pre-market / Overnight return (`<= D 09:00 ET`); rth_close & ext_close are ALREADY split-adjusted per bar's own ET date!
+    adj_rth_close = rth_close
+    adj_ext_close = ext_close
     prev_adj_close = adj_rth_close.ffill(limit=5).shift(1)
     pm_ret_raw = (adj_ext_close / prev_adj_close.where(prev_adj_close > 0.0) - 1.0).clip(-0.30, 0.30)
     # If no extended bar occurred before day D 09:00 ET, overnight move from extended session is 0.0 when prev close exists
@@ -1050,8 +1032,6 @@ def build_shareholder_yield_fcf_features(
     # Build per-SYMBOL unified chronological PIT ledgers (handles holding-company CIK transitions
     # like APA/AVGO/BG/BLK seamlessly across old->new CIK without ever mixing unrelated entities!)
     if len(fin) > 0:
-        # Map each (cik, avail_d) filing row to its active canonical symbol(s)
-        fin_sym_rows: list[pd.DataFrame] = []
         # Fast mapping: assign active symbols per unique (_cik, _avail_d)
         cik_avail_pairs = fin[["_cik", "_avail_d"]].drop_duplicates()
         pair_to_syms: dict[tuple[str, date], list[int]] = {}
@@ -1190,9 +1170,9 @@ def build_shareholder_yield_fcf_features(
                     sp_p = _lookup_split_at_date(cum_sp_arr[:, j], calendar_dates, best_p)
                     causal_shares_1y_ret_mat[eff_idx, j] = -np.log(adj_c / (pv / sp_p))
 
-    # Forward-fill all PIT filing-date-stamped matrices (strictly causal)
+    # Forward-fill all PIT filing-date-stamped matrices (strictly causal, bounded by 400 trading days ~18m staleness gate)
     def _ffill_df(arr: np.ndarray) -> pd.DataFrame:
-        return pd.DataFrame(arr, index=cal_index, columns=symbols).ffill()
+        return pd.DataFrame(arr, index=cal_index, columns=symbols).ffill(limit=400)
 
     fc = {k: _ffill_df(v) for k, v in flow_curr.items()}
     fp = {k: _ffill_df(v) for k, v in flow_prev.items()}
@@ -1852,7 +1832,6 @@ def audit_is_macro_regime_predictors(
     fwd_20 = spy.shift(-20) / spy - 1.0
     fwd_60 = spy.shift(-60) / spy - 1.0
     # Strictly mask labels whose forward horizon crosses IS_END_DATE
-    last_ts = pd.Timestamp(is_end)
     fwd_20.iloc[-20:] = np.nan
     fwd_60.iloc[-60:] = np.nan
 
@@ -2087,7 +2066,6 @@ def run_stage5_alphapilot_pipeline(
 
     # 3. Extract raw unadjusted daily closes for Core-745 + Core Macro ETFs from kline_1d_us
     etf_keep = set(CORE_MACRO_ETFS)
-    raw_keep = set(alias_map.keys()) | etf_keep
     k1d_core_parts = []
     k1d_etf_parts = []
     for p in sorted((raw_dir / "kline_1d_us").glob("*.parquet")):

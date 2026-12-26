@@ -5,9 +5,15 @@ Canonical code = upper-case Qlib style ``SH688617`` / ``SZ000001`` / ``BJ430047`
 
 from __future__ import annotations
 
+import datetime as _dt
 import math
+from typing import Any
 
 _EXCHANGES = ("SH", "SZ", "BJ")
+
+CHINEXT_REFORM_DATE = _dt.date(2020, 8, 24)
+MAIN_REGISTRATION_DATE = _dt.date(2023, 4, 10)
+MAIN_ST_5PCT_END_DATE = _dt.date(2026, 7, 6)
 
 _CSINDEX_EXCHANGE = {
     "上海证券交易所": "SH",
@@ -85,7 +91,7 @@ def board(code: str) -> str:
         return "index"
     if is_star(s):
         return "star"
-    if s.startswith(("SZ300", "SZ301")):
+    if s.startswith("SZ30"):
         return "chinext"
     if s.startswith("BJ"):
         return "bj"
@@ -94,16 +100,103 @@ def board(code: str) -> str:
     return "main_sz"
 
 
-def limit_pct(code: str, is_st: bool = False) -> float:
-    """Daily price-limit in percent (STAR/ChiNext 20, main 10, main-ST 5, BJ 30, index 0 = n/a)."""
+def _coerce_trade_date(trade_date: Any) -> _dt.date | None:
+    if trade_date is None:
+        return None
+    if isinstance(trade_date, _dt.datetime):
+        return trade_date.date()
+    if isinstance(trade_date, _dt.date):
+        return trade_date
+    s = str(trade_date).strip()[:10]
+    if len(s) == 8 and s.isdigit():
+        return _dt.date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    return _dt.date.fromisoformat(s)
+
+
+def daily_limit_ratio(
+    code: str,
+    trade_date: Any = None,
+    *,
+    is_st: bool = False,
+    listed_trading_days: int | None = None,
+) -> float | None:
+    """Authoritative A-share daily price-limit ratio (returns ``None`` when no price limit applies).
+
+    Covers:
+      - STAR (``SH688/689``): no limit first 5 trading days, then 20%.
+      - ChiNext (``SZ300/301/302``): 10% pre-2020-08-24; post-2020-08-24 no limit first 5 trading days, then 20%.
+      - Main Board (``SH60/SZ00``): post-2023-04-10 no limit first 5 trading days; non-ST 10%;
+        Main ST is 5% strictly before 2026-07-06 and 10% on/after 2026-07-06.
+      - BJ (``BJ*``): no limit Day 1, then 30%.
+      - Index: 0.0 (n/a).
+    """
     b = board(code)
-    if b in ("star", "chinext"):
-        return 20.0
-    if b == "bj":
-        return 30.0
     if b == "index":
         return 0.0
-    return 5.0 if is_st else 10.0
+    td = _coerce_trade_date(trade_date)
+    if listed_trading_days is not None and listed_trading_days >= 1:
+        if b == "star" and listed_trading_days <= 5:
+            return None
+        if b == "chinext" and listed_trading_days <= 5 and (td is None or td >= CHINEXT_REFORM_DATE):
+            return None
+        if b in ("main_sh", "main_sz") and listed_trading_days <= 5 and td is not None and td >= MAIN_REGISTRATION_DATE:
+            return None
+        if b == "bj" and listed_trading_days == 1:
+            return None
+    if b == "star":
+        return 0.20
+    if b == "chinext":
+        return 0.20 if (td is None or td >= CHINEXT_REFORM_DATE) else 0.10
+    if b == "bj":
+        return 0.30
+    if is_st:
+        if td is not None and td >= MAIN_ST_5PCT_END_DATE:
+            return 0.10
+        return 0.05
+    return 0.10
+
+
+def limit_pct(code: str, is_st: bool = False, *, trade_date: Any = None) -> float:
+    """Daily price-limit in percent (STAR/ChiNext 20, main 10, main-ST 5 pre-2026-07-06 else 10, BJ 30, index 0)."""
+    ratio = daily_limit_ratio(code, trade_date=trade_date, is_st=is_st)
+    return 0.0 if ratio is None else ratio * 100.0
+
+
+def min_buy_lot_size(code: str) -> int:
+    """Minimum buy order share count (STAR 200 shares; all other A-shares 100 shares)."""
+    return 200 if is_star(normalize_code(code)) else 100
+
+
+def calc_buy_lot_qty(code: str, target_shares: float) -> int:
+    """Authoritative A-share buy lot rounding: STAR 200+1 rule (>=200, step 1), others 100-share lots."""
+    if not (math.isfinite(target_shares) and target_shares > 0):
+        return 0
+    if is_star(normalize_code(code)):
+        qty = int(math.floor(target_shares))
+        return qty if qty >= 200 else 0
+    return (int(math.floor(target_shares)) // 100) * 100
+
+
+def calc_sell_lot_qty(code: str, target_shares: float, held_shares: int) -> int:
+    """Authoritative A-share sell lot rounding: STAR >=200 step 1 or full odd-lot liquidation; others 100-lot or full."""
+    held = max(0, int(held_shares))
+    if held <= 0 or not (math.isfinite(target_shares) and target_shares > 0):
+        return 0
+    if target_shares >= held - 1e-6:
+        return held
+    if is_star(normalize_code(code)):
+        if held < 200:
+            return held
+        qty = int(math.floor(target_shares))
+        if held - qty < 200:
+            return held
+        return max(0, qty)
+    if held < 100:
+        return held
+    qty = (int(math.floor(target_shares)) // 100) * 100
+    if held - qty < 100:
+        return held
+    return qty
 
 
 def normalize_volume_to_shares(

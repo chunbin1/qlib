@@ -186,9 +186,13 @@ def simulate_stateful_daily_targets_micro(
         h_safe = sc_hold_np[t]
         rc = raw_close_np[t]
 
-        cand = np.flatnonzero(elig & np.isfinite(sig) & np.isfinite(rc) & (rc > 0.0))
-        ord_full = cand[np.lexsort((cand, -sig[cand]))] if len(cand) > 0 else np.empty(0, dtype=np.int64)
-        rank_map = {int(idx): r + 1 for r, idx in enumerate(ord_full)}
+        # Open candidates strictly require `elig`, while buffer rank spans `(elig | h_safe)` so
+        # existing holdings drifting slightly outside open pool retain continuous HoldBuffer rank!
+        cand_open = np.flatnonzero(elig & np.isfinite(sig) & np.isfinite(rc) & (rc > 0.0))
+        ord_full = cand_open[np.lexsort((cand_open, -sig[cand_open]))] if len(cand_open) > 0 else np.empty(0, dtype=np.int64)
+        cand_hold = np.flatnonzero((elig | h_safe) & np.isfinite(sig) & np.isfinite(rc) & (rc > 0.0))
+        ord_hold = cand_hold[np.lexsort((cand_hold, -sig[cand_hold]))] if len(cand_hold) > 0 else np.empty(0, dtype=np.int64)
+        rank_map = {int(idx): r + 1 for r, idx in enumerate(ord_hold)}
 
         sc_exp = float(np.clip(exp_s.iloc[t], 0.0, 1.0))
         def_exp = round(max(0.0, 1.0 - sc_exp), 6)
@@ -349,25 +353,32 @@ def build_pure_ranked_daily_signals_micro(
         sc_exp = float(np.clip(exp_arr[t], 0.0, 1.0))
         def_exp = round(max(0.0, 1.0 - sc_exp), 6)
 
-        buy_idx = np.flatnonzero(elig & np.isfinite(sig) & np.isfinite(rc) & (rc > 0))
-        buy_order = sorted(
-            (int(j) for j in buy_idx),
+        # Rank across the full hold-buffer universe `(elig | h_safe)` so existing holdings retain continuous
+        # rank & score even if they temporarily drift outside `elig` (`in_open_pool=False, hold_safe=True`).
+        hold_ranked_idx = np.flatnonzero((elig | h_safe) & np.isfinite(sig) & np.isfinite(rc) & (rc > 0))
+        hold_ranked_order = sorted(
+            (int(j) for j in hold_ranked_idx),
             key=lambda j: (-float(sig[j]), to_qlib_code(codes[j])),
         )
+        hold_rank_map = {j: rk for rk, j in enumerate(hold_ranked_order, start=1)}
+
+        buy_order = [j for j in hold_ranked_order if bool(elig[j])]
         buy_set = set(buy_order)
 
-        rej_idx = np.flatnonzero(pmask & (~elig) & np.isfinite(rc) & (rc > 0))
+        # Include all remaining `hold_safe` or `pmask` non-open-pool stocks (with continuous score & buffer rank!)
+        rej_idx = np.flatnonzero((pmask | h_safe) & (~elig) & np.isfinite(rc) & (rc > 0))
         rej_order = sorted(
             (int(j) for j in rej_idx if int(j) not in buy_set),
             key=lambda j: (
-                0 if np.isfinite(sig[j]) else 1,
+                0 if j in hold_rank_map else 1,
+                hold_rank_map.get(j, 10**9),
                 -float(sig[j]) if np.isfinite(sig[j]) else 0.0,
                 to_qlib_code(codes[j]),
             ),
         )
 
         rows_t: list[dict[str, Any]] = []
-        for rk, j in enumerate(buy_order, start=1):
+        for j in buy_order:
             qc = to_qlib_code(codes[j])
             iid = (
                 int(industry_id_np[t, j])
@@ -381,9 +392,10 @@ def build_pure_ranked_daily_signals_micro(
                     "sleeve": "small_cap",
                     "target_weight": 0.0,
                     "score": round(float(sig[j]), 6),
-                    "rank": rk,
+                    "rank": int(hold_rank_map[j]),
                     "close": round(float(rc[j]), 2),
                     "board": infer_cn_board_label(qc, "stock"),
+                    "in_open_pool": True,
                     "buy_eligible": True,
                     "hold_safe": bool(h_safe[j]),
                     "industry_id": iid,
@@ -411,9 +423,10 @@ def build_pure_ranked_daily_signals_micro(
                     "sleeve": "small_cap",
                     "target_weight": 0.0,
                     "score": sc_val,
-                    "rank": 0,
+                    "rank": int(hold_rank_map.get(j, 0)),
                     "close": round(float(rc[j]), 2),
                     "board": infer_cn_board_label(qc, "stock"),
+                    "in_open_pool": False,
                     "buy_eligible": False,
                     "hold_safe": bool(h_safe[j]),
                     "industry_id": iid,
@@ -778,9 +791,10 @@ def export_micro_m1_or_r1(
         rk_fms_raw = cs_rank_pct_np(sig_for_sweep, pm).astype(np.float32)
         rk_fms = np.nan_to_num(rk_fms_raw, nan=0.5).astype(np.float32)
         el_np = pm & (rk_fms >= 0.45)
-        sc_np = np.where(el_np, facs["neg_mv"], np.nan).astype(np.float32)
-        mine_rank_pct_np: np.ndarray | None = np.where(pm, rk_fms_raw, np.nan).astype(np.float32)
         hm_np = pools_20m["hold_safe"]
+        # Continuous score across `(el_np | hm_np)` so held stocks outside open pool preserve HoldBuffer rank
+        sc_np = np.where(el_np | hm_np, facs["neg_mv"], np.nan).astype(np.float32)
+        mine_rank_pct_np: np.ndarray | None = np.where(pm, rk_fms_raw, np.nan).astype(np.float32)
         pspec = PortfolioSpec(mode="buffer", top_k=6, hold_buffer=18, rebal_freq=5, rebal_harvest_band=0.20, rebal_harvest_freq=5)
         exp_s = overlay_twostage_panic_vbottom(
             regime_df, brake_exp=0.0, dd10_trig=-0.075, limdn_trig=0.045, breadth_trig=0.22, v_bounce_trig=0.045,
@@ -790,6 +804,7 @@ def export_micro_m1_or_r1(
         sc_np, el_np = build_rule_family_signals(store, facs, pools_10m["bot400"])["R4b_KongZone_PureSize"]
         mine_rank_pct_np = None
         hm_np = pools_10m["hold_safe"]
+        sc_np = np.where(np.isfinite(sc_np), sc_np, np.where(hm_np, facs["neg_mv"], np.nan)).astype(np.float32)
         pspec = PortfolioSpec(mode="cascade", top_k=6, n_drop=1, hold_thresh=5, rank_keep_buffer=18, rebal_harvest_band=0.0, rebal_harvest_freq=5)
         exp_s = overlay_twostage_panic_vbottom(
             regime_df, brake_exp=0.0, dd10_trig=-0.075, limdn_trig=0.045, breadth_trig=0.22, v_bounce_trig=0.045,

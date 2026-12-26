@@ -371,7 +371,13 @@ def main() -> None:
 
     dv_m = merged.pivot(index="date", columns="symbol", values="raw_log_dv_20d").reindex(oos_dates).ffill().fillna(15.0)
     beta_m = merged.pivot(index="date", columns="symbol", values="beta_spy_60").reindex(oos_dates).ffill().fillna(1.0)
-    ret1_m = merged.pivot(index="date", columns="symbol", values="fwd_open_1").reindex(oos_dates).fillna(0.0)
+    ret1_m = m06.build_stock_ret1_open_matrix(
+        merged.pivot(index="date", columns="symbol", values="fwd_open_1"),
+        wide_open,
+        wide_close,
+        oos_dates,
+    )
+    tradable_open_m = wide_open.shift(-1).notna().reindex(index=oos_dates, columns=ret1_m.columns).fillna(False)
 
     for col in ["zero_ml_rule", "pred_lgb_mono", "pred_cat_mono", "pred_master_gate", "pred_master_h40_5s", "b0_lgb", "b0_cat", "b0_mg_5s", "b1_lgb", "b1_cat", "b1_mg_5s"]:
         merged[f"{col}_z"] = m_exp_a._cs_z(merged, col)
@@ -387,7 +393,7 @@ def main() -> None:
     for sname in ["Base", "A1", "B0_Decomp_FB", "B1_Decomp_Qwen"]:
         sm = merged.pivot(index="date", columns="symbol", values=f"sig_{sname}").reindex(oos_dates)
         for rf, buf in [(20, 10), (10, 15)]:
-            res = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, use_gld=True)
+            res = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, use_gld=True, tradable_open_m=tradable_open_m)
             n = res["net"]
             yr = res["yearly"]
             lines.append(

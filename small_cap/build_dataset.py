@@ -430,21 +430,30 @@ def step_panels(univ: pd.DataFrame, cal: pd.DatetimeIndex) -> None:
 
     for p in yjbb_files:
         q = p.stem
-        eff_dt = pd.Timestamp(_statutory_pit_date(q))
-        idx_pos = cal.searchsorted(eff_dt)
-        if idx_pos >= len(cal):
-            continue
-        snap_dt = cal[idx_pos]
+        stat_dt = pd.Timestamp(_statutory_pit_date(q))
         ydf = pd.read_parquet(p)
         ydf["code"] = ydf["股票代码"].astype(str).str.zfill(6).map(code_map_by_num)
         ydf = ydf.dropna(subset=["code"]).drop_duplicates(subset=["code"], keep="last")
         mult = _annualize_mult(q)
-        sub_codes = ydf["code"].values
-        pit_bps.loc[snap_dt, sub_codes] = pd.to_numeric(ydf["每股净资产"], errors="coerce").values.astype("float32")
-        pit_roe.loc[snap_dt, sub_codes] = pd.to_numeric(ydf["净资产收益率"], errors="coerce").values.astype("float32")
-        pit_ann_rev.loc[snap_dt, sub_codes] = (pd.to_numeric(ydf["营业总收入-营业总收入"], errors="coerce").values * mult).astype("float32")
-        pit_ann_np.loc[snap_dt, sub_codes] = (pd.to_numeric(ydf["净利润-净利润"], errors="coerce").values * mult).astype("float32")
-        pit_has_fin.loc[snap_dt, sub_codes] = True
+        notice_col = next((c for c in ("first_notice_ts_safe", "最新公告日期", "NOTICE_DATE", "first_notice_ts") if c in ydf.columns), None)
+        if notice_col is not None:
+            raw_nd = pd.to_datetime(ydf[notice_col], errors="coerce").dt.tz_localize(None)
+            eff_series = raw_nd.where(raw_nd.notna() & (raw_nd >= stat_dt), stat_dt)
+        else:
+            eff_series = pd.Series(stat_dt, index=ydf.index)
+        ydf = ydf.assign(_eff_dt=eff_series)
+        for eff_dt, grp in ydf.groupby("_eff_dt", sort=True):
+            # Strict causality: first trading day strictly AFTER disclosure date (side="right")
+            idx_pos = int(cal.searchsorted(pd.Timestamp(eff_dt), side="right"))
+            if idx_pos >= len(cal):
+                continue
+            snap_dt = cal[idx_pos]
+            sub_codes = grp["code"].values
+            pit_bps.loc[snap_dt, sub_codes] = pd.to_numeric(grp["每股净资产"], errors="coerce").values.astype("float32")
+            pit_roe.loc[snap_dt, sub_codes] = pd.to_numeric(grp["净资产收益率"], errors="coerce").values.astype("float32")
+            pit_ann_rev.loc[snap_dt, sub_codes] = (pd.to_numeric(grp["营业总收入-营业总收入"], errors="coerce").values * mult).astype("float32")
+            pit_ann_np.loc[snap_dt, sub_codes] = (pd.to_numeric(grp["净利润-净利润"], errors="coerce").values * mult).astype("float32")
+            pit_has_fin.loc[snap_dt, sub_codes] = True
 
     pit_bps = pit_bps.ffill()
     pit_roe = pit_roe.ffill()

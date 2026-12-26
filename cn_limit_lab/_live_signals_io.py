@@ -134,10 +134,14 @@ def _build_daily_series_payload(
         return []
     nav_w = nav_s.loc[idx].astype(float)
     nav_w = nav_w / float(nav_w.iloc[0])
-    csi_w = bench_csi300.reindex(idx).ffill().bfill().astype(float)
-    csi_w = csi_w / float(csi_w.iloc[0]) if len(csi_w) and float(csi_w.iloc[0]) > 0 else pd.Series(1.0, index=idx)
-    mew_w = micro_ew_s.reindex(idx).ffill().bfill().astype(float)
-    mew_w = mew_w / float(mew_w.iloc[0]) if len(mew_w) and float(mew_w.iloc[0]) > 0 else pd.Series(1.0, index=idx)
+    csi_w = bench_csi300.reindex(idx).ffill().astype(float)
+    csi_first = csi_w.dropna()
+    csi_base = float(csi_first.iloc[0]) if len(csi_first) and float(csi_first.iloc[0]) > 0 else 1.0
+    csi_w = (csi_w / csi_base).fillna(1.0)
+    mew_w = micro_ew_s.reindex(idx).ffill().astype(float)
+    mew_first = mew_w.dropna()
+    mew_base = float(mew_first.iloc[0]) if len(mew_first) and float(mew_first.iloc[0]) > 0 else 1.0
+    mew_w = (mew_w / mew_base).fillna(1.0)
 
     arr = nav_w.to_numpy(dtype=np.float64)
     pk = np.maximum.accumulate(arr)

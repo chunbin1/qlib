@@ -34,8 +34,8 @@ log = logging.getLogger("cn_data_hub.v2.micro_5m_providers")
 _CST = ZoneInfo("Asia/Shanghai")
 UTC8_MS = 8 * 3600 * 1000
 
-VALID_MICRO_5M_PROVIDERS: tuple[str, ...] = ("tencent", "sina", "xtdata")
-DEFAULT_MICRO_5M_PROVIDERS: tuple[str, ...] = ("tencent", "sina")
+VALID_MICRO_5M_PROVIDERS: tuple[str, ...] = ("sina", "tencent", "xtdata")
+DEFAULT_MICRO_5M_PROVIDERS: tuple[str, ...] = ("sina", "tencent")
 MICRO_5M_PROVIDERS_ENV = "HUB_V2_MICRO_5M_PROVIDERS"
 
 TENCENT_5M_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
@@ -673,6 +673,7 @@ def fetch_micro_5m_chain(
     covered_pairs: set[tuple[str, str]] = set()
     min_complete_date_by_sym: dict[str, str] = {}
     collected_parts: list[pd.DataFrame] = []
+    partial_candidates: dict[tuple[str, str], tuple[str, pd.DataFrame]] = {}
     provider_stock_days: dict[str, int] = {}
     provider_errors: dict[str, str] = {}
     calibrated_tencent_rows = 0
@@ -755,9 +756,18 @@ def fetch_micro_5m_chain(
             provider_stock_days[prov] = 0
             continue
 
-        # Strictly require complete 48-bar canonical days BEFORE calibration and collection
+        # Strictly require complete 48-bar canonical days BEFORE calibration and collection;
+        # retain [1..47]-bar partial days for traded stocks (daily_amounts > 0) as post-chain fallback.
         pair_counts = ann.groupby(["_d", "symbol"], sort=False).size()
         new_complete = {k for k, cnt in pair_counts.items() if int(cnt) == 48}
+        if daily_amounts:
+            for k_pair, cnt in pair_counts.items():
+                if 1 <= int(cnt) < 48 and k_pair not in covered_pairs and k_pair not in partial_candidates:
+                    if float(daily_amounts.get(k_pair, 0.0)) > 0.0:
+                        d_p, sym_p = k_pair
+                        sub_p = ann.loc[(ann["_d"] == d_p) & (ann["symbol"] == sym_p), list(BRONZE_COLUMNS)].copy()
+                        if not sub_p.empty:
+                            partial_candidates[k_pair] = (prov, sub_p)
         if not new_complete:
             provider_stock_days[prov] = 0
             continue
@@ -781,12 +791,69 @@ def fetch_micro_5m_chain(
                 min_complete_date_by_sym[sym] = d_s
         provider_stock_days[prov] = len(new_complete)
 
+    # Pad any remaining [1..47]-bar thinly-traded stock-days (confirmed active in daily Silver) onto 48-bar grid
+    padded_partial_days = 0
+    if partial_candidates:
+        canon_sorted_mins = sorted(CANON_5M_MINS_SET)
+        for (d_p, sym_p), (p_src, sub_p) in partial_candidates.items():
+            if (d_p, sym_p) in covered_pairs:
+                continue
+            yr_i, mo_i, da_i = int(d_p[:4]), int(d_p[5:7]), int(d_p[8:10])
+            ts_by_min: dict[int, tuple[float, float, float, float, float, float]] = {}
+            for r in sub_p.itertuples(index=False):
+                m_val = int(((int(r.ts) + UTC8_MS) // 60_000) % 1440)
+                if m_val in CANON_5M_MINS_SET:
+                    ts_by_min[m_val] = (
+                        float(r.open),
+                        float(r.high),
+                        float(r.low),
+                        float(r.close),
+                        float(r.volume),
+                        float(r.amount),
+                    )
+            if not ts_by_min:
+                continue
+            first_m = min(ts_by_min.keys())
+            first_bar = ts_by_min[first_m]
+            last_px = first_bar[0] if (math.isfinite(first_bar[0]) and first_bar[0] > 0) else first_bar[3]
+            grid_rows: list[dict[str, Any]] = []
+            for m_val in canon_sorted_mins:
+                hh, mm = divmod(m_val, 60)
+                ts_ms = _cst_ymdhms_to_utc_ms(yr_i, mo_i, da_i, hh, mm)
+                if m_val in ts_by_min:
+                    o_v, h_v, l_v, c_v, v_v, a_v = ts_by_min[m_val]
+                    if math.isfinite(c_v) and c_v > 0:
+                        last_px = c_v
+                else:
+                    o_v = h_v = l_v = c_v = last_px
+                    v_v = a_v = 0.0
+                grid_rows.append(
+                    {
+                        "ts": ts_ms,
+                        "symbol": sym_p,
+                        "open": o_v,
+                        "high": h_v,
+                        "low": l_v,
+                        "close": c_v,
+                        "volume": v_v,
+                        "amount": a_v,
+                    }
+                )
+            pad_df = pd.DataFrame(grid_rows, columns=list(BRONZE_COLUMNS))
+            if p_src == "tencent" and daily_amounts:
+                pad_df, n_cal = calibrate_tencent_amounts_to_daily(pad_df, daily_amounts)
+                calibrated_tencent_rows += n_cal
+            collected_parts.append(pad_df)
+            covered_pairs.add((d_p, sym_p))
+            padded_partial_days += 1
+
     merged = pd.concat(collected_parts, ignore_index=True) if collected_parts else empty_bars_5m_df()
     meta: dict[str, Any] = {
         "provider_chain": list(chain),
         "provider_stock_days": provider_stock_days,
         "provider_errors": provider_errors,
         "calibrated_tencent_rows": calibrated_tencent_rows,
+        "padded_partial_days": padded_partial_days,
         "target_codes": len(dedup_norms),
     }
     return merged, meta

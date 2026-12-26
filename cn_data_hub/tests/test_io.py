@@ -69,11 +69,16 @@ def test_calendar_and_instruments_roundtrip(tmp_path):
 
 
 def test_load_json_default_on_corrupt(tmp_path):
+    import json
+
     p = tmp_path / "m.json"
     assert hio.load_json(p) == {}
-    p.write_text("{not json")
-    assert hio.load_json(p) == {}
     assert hio.load_json(p, default={"x": 1}) == {"x": 1}
+    p.write_text("{not json")
+    with pytest.raises(json.JSONDecodeError):
+        hio.load_json(p)
+    with pytest.raises(json.JSONDecodeError):
+        hio.load_json(p, default={"x": 1})
 
 
 def test_cleanup_stale_tmp(tmp_path):

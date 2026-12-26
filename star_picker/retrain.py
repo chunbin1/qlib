@@ -630,7 +630,8 @@ def train_star_on_colab_auto(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Retrain STAR Market / C3 production models")
     parser.add_argument("--local", action="store_true", help="Train locally (requires CUDA unless --allow-cpu)")
-    parser.add_argument("--colab-auto", action="store_true", help="Train on auto-provisioned Colab GPU (L4 -> T4 -> A100)")
+    parser.add_argument("--colab-auto", action="store_true", help="Train on auto-provisioned Colab GPU (default backend unless --win-gpu/--local)")
+    parser.add_argument("--win-gpu", action="store_true", help="Explicitly opt into remote win-gpu SSH training instead of Colab-first")
     parser.add_argument("--gpu-order", default="L4,T4,A100")
     parser.add_argument("--allow-cpu", action="store_true", help="Explicitly allow local CPU fallback")
     parser.add_argument("--tr-only", action="store_true", help="Train only tr_5d (used on remote GPU worker)")
@@ -661,7 +662,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     t_all = time.time()
     _archive_existing(out_dir)
 
-    if args.colab_auto:
+    # Colab-first default per GEMINI.md: unless --local or --win-gpu is explicitly passed, prefer Colab GPU
+    prefer_colab = bool(args.colab_auto) or (
+        not args.local and not args.win_gpu and os.environ.get("CBQ_PREFER_COLAB", "1") != "0"
+    )
+    if prefer_colab:
         gpu_order = [g.strip() for g in args.gpu_order.split(",") if g.strip()]
         res = train_star_on_colab_auto(splits, out_dir, gpu_order=gpu_order)
         meta_payload = {
@@ -687,7 +692,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "tr_5d_skipped_on_colab": True,
             "models": res["models"],
         }
-        (out_dir / "model_meta.json").write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        from cn_data_hub import io as hub_io
+
+        hub_io.save_json_atomic(out_dir / "model_meta.json", meta_payload, indent=2)
         _mirror_models(out_dir)
         print(f"[Retrain] Colab ALL DONE in {time.time() - t_all:.1f}s -> {out_dir}", flush=True)
         return 0
@@ -708,7 +715,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tr_meta = None
     backend_label = args.backend_label or ("local-cuda" if has_cuda else "local-cpu")
     if not args.skip_tr:
-        if not args.local:
+        if args.win_gpu and not args.local:
             tr_meta = try_remote_tr_5d(splits, out_dir)
             if tr_meta is not None:
                 backend_label = "win-gpu"

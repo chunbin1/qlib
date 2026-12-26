@@ -218,11 +218,31 @@ def _assert_training_dataset_no_leakage(
 def train_lightgbm_single(qlib_dir: Path, window: dict[str, Any], out_pkl: Path) -> dict[str, Any]:
     import qlib
     from qlib.constant import REG_CN
+    from qlib.data import D
     from qlib.data.dataset.handler import DataHandlerLP
     from qlib.utils import init_instance_by_config
 
+    from daily_picker.csi300_recommend import _make_vwap_scale_align_processor
+
     t0 = time.time()
     qlib.init(provider_uri=str(qlib_dir), region=REG_CN)
+
+    factor_s: pd.Series | None = None
+    try:
+        fac_df = D.features(
+            D.instruments("csi300"),
+            ["$factor"],
+            start_time=window["train_start"],
+            end_time=window["valid_end"],
+        )
+        if fac_df is not None and not fac_df.empty and "$factor" in fac_df.columns:
+            fac_ser = fac_df["$factor"]
+            if isinstance(fac_ser.index, pd.MultiIndex) and list(fac_ser.index.names) == ["instrument", "datetime"]:
+                factor_s = fac_ser.swaplevel().sort_index()
+            else:
+                factor_s = fac_ser.sort_index()
+    except Exception:
+        factor_s = None
 
     dataset = init_instance_by_config(
         {
@@ -238,6 +258,7 @@ def train_lightgbm_single(qlib_dir: Path, window: dict[str, Any], out_pkl: Path)
                         "fit_start_time": window["fit_start_time"],
                         "fit_end_time": window["fit_end_time"],
                         "instruments": "csi300",
+                        "infer_processors": [_make_vwap_scale_align_processor(factor_s)],
                     },
                 },
                 "segments": {
@@ -576,7 +597,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--valid-days", type=int, default=365, help="验证集跨度自然日数（默认 365）")
     parser.add_argument("--purge-days", type=int, default=7, help="标签防泄露最小自然日隔离间隙（默认 7，强制 ≥7 日且 ≥3 交易日）")
     parser.add_argument("--local", action="store_true", help="强制使用本地 Mac 训练 Transformer（n_jobs=0），不尝试远程 GPU")
-    parser.add_argument("--ssh-host", default="win-gpu", help="远程 GPU SSH 主机别名（默认 win-gpu）")
+    parser.add_argument("--win-gpu", action="store_true", help="显式启用远程 win-gpu SSH 调度（默认不自动探测 win-gpu）")
+    parser.add_argument("--ssh-host", default="win-gpu", help="远程 GPU SSH 主机别名（仅 --win-gpu 时使用）")
     parser.add_argument("--remote-qlib-dir", default="~/code/qlib", help="远程主机 Qlib 目录（默认 ~/code/qlib）")
     parser.add_argument("--qlib-dir", default="~/.qlib/qlib_data/cn_data_csi300", help="本地 Qlib 数据目录")
     parser.add_argument("--models-dir", default=str(picker_dir / "models"), help="模型输出与备份目录")
@@ -672,14 +694,14 @@ def main() -> None:
 
         use_remote = False
         remote_gpu_name = ""
-        if not args.local:
+        if args.win_gpu and not args.local:
             use_remote, remote_gpu_name = probe_remote_gpu(args.ssh_host)
             if use_remote:
                 print(f"[3/4] 检测到远程 GPU 可达：{args.ssh_host} ({remote_gpu_name})", flush=True)
             else:
-                print(f"[3/4] 远程 GPU ({args.ssh_host}) 不可达（{remote_gpu_name}），自动降级至本地 Mac 训练...", flush=True)
+                print(f"[3/4] 远程 GPU ({args.ssh_host}) 不可达（{remote_gpu_name}），自动降级至本地训练...", flush=True)
         else:
-            print("[3/4] 已指定 --local，使用本地 Mac 训练 Transformer（n_jobs=0）...", flush=True)
+            print("[3/4] 未指定 --win-gpu（默认 Colab 优先策略，不自动探测 win-gpu），使用本机训练 Transformer（n_jobs=0）...", flush=True)
 
         if use_remote:
             tr_info = train_transformer_remote(

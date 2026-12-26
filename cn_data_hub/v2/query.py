@@ -198,18 +198,31 @@ def _arrow_table_to_pandas_fast(tbl: pa.Table) -> pd.DataFrame:
 
 
 def _sibling_tables_aligned_fast(t_a: pa.Table, t_b: pa.Table) -> bool:
-    """Fast O(1) endpoint + row-count alignment check for sibling shards built together."""
+    """Exact vectorized C++ (date, code) key alignment check before zero-copy horizontal stitching."""
     n = t_a.num_rows
     if n != t_b.num_rows:
         return False
     if n == 0:
         return True
+    if "date" not in t_a.column_names or "date" not in t_b.column_names:
+        return False
+    if "code" not in t_a.column_names or "code" not in t_b.column_names:
+        return False
     for idx in (0, n // 2, n - 1):
         if t_a.column("date")[idx].as_py() != t_b.column("date")[idx].as_py():
             return False
         if t_a.column("code")[idx].as_py() != t_b.column("code")[idx].as_py():
             return False
-    return True
+    # Full vectorized Arrow equality over all rows prevents silent cross-stock misalignment
+    if not bool(pc.all(pc.equal(t_a.column("date"), t_b.column("date"))).as_py()):
+        return False
+    ca = t_a.column("code")
+    cb = t_b.column("code")
+    if pa.types.is_dictionary(ca.type):
+        ca = ca.cast(pa.string())
+    if pa.types.is_dictionary(cb.type):
+        cb = cb.cast(pa.string())
+    return bool(pc.all(pc.equal(ca, cb)).as_py())
 
 
 def _quantize_matrix_per_date_u8(
@@ -456,7 +469,7 @@ class HubStore:
         *,
         codes: Sequence[str] | None = None,
         value_cols: Sequence[str] | None = None,
-        know_col: str = "first_notice_ts",
+        know_col: str = "first_notice_ts_safe",
         as_of: Any = None,
         strict_lt: bool = True,
         allow_restatement: bool = True,
@@ -794,11 +807,10 @@ class HubStore:
             return active_f_dir
 
         read_specs: list[tuple[str, Path, list[str], bool]] = []
-        for idx_g, (grp_name, g_cols) in enumerate(fg_by_group.items()):
-            read_specs.append((grp_name, _group_base_dir(grp_name) / grp_name, g_cols, (idx_g == 0) or (not use_vectorized_single_filter)))
+        for grp_name, g_cols in fg_by_group.items():
+            read_specs.append((grp_name, _group_base_dir(grp_name) / grp_name, g_cols, True))
         if need_umask_read:
-            inc_k = (len(read_specs) == 0) or (not use_vectorized_single_filter)
-            read_specs.append((UNIVERSE_MASKS_DIRNAME, umask_base_dir / UNIVERSE_MASKS_DIRNAME, umask_proj, inc_k))
+            read_specs.append((UNIVERSE_MASKS_DIRNAME, umask_base_dir / UNIVERSE_MASKS_DIRNAME, umask_proj, True))
 
         loaded_by_name: dict[str, pa.Table] = {}
         if len(read_specs) == 1:
@@ -858,8 +870,8 @@ class HubStore:
             if force_keyed_join:
                 all_aligned = False
             elif use_vectorized_single_filter:
-                all_aligned = all(other_tbl.num_rows == first_tbl.num_rows for _, other_tbl, _ in component_tables[1:])
-                if umask_tbl is not None and umask_tbl.num_rows != first_tbl.num_rows:
+                all_aligned = all(_sibling_tables_aligned_fast(first_tbl, other_tbl) for _, other_tbl, _ in component_tables[1:])
+                if all_aligned and umask_tbl is not None and not _sibling_tables_aligned_fast(first_tbl, umask_tbl):
                     all_aligned = False
                 if all_aligned and first_tbl.num_rows > 0:
                     dt_col = first_tbl.column("date")

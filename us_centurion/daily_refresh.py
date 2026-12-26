@@ -913,12 +913,14 @@ def _norm_ymd(raw: str | None) -> str | None:
 
 
 def _cs_rank_norm_single_day(df: pd.DataFrame, cols: list[str]) -> np.ndarray:
+    """Symmetric cross-sectional rank in [-1, +1]; single-event days map to neutral 0.0 (never +1.0)."""
+    from us_data_hub.v1.pit_common import pit_cs_rank_centered
+
     out = np.zeros((len(df), len(cols)), dtype=np.float32)
     for j, c in enumerate(cols):
         if c not in df.columns:
             continue
-        rk = df[c].rank(pct=True)
-        out[:, j] = (rk * 2.0 - 1.0).fillna(0.0).to_numpy(dtype=np.float32)
+        out[:, j] = pit_cs_rank_centered(df[c]).to_numpy(dtype=np.float32)
     return out
 
 

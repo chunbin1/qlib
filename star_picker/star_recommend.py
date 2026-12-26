@@ -655,15 +655,13 @@ def generate_picks(
     bst_plus = lgb.Booster(model_file=str(resolved_models_dir / "lgb_star_plus_5d.txt"))
     lgb_plus_scores = pd.Series(bst_plus.predict(day_feats[plus_cols]), index=day_feats.index, name="star_plus_score")
 
-    # 2. Transformer 5d inference (optional graceful degradation)
+    # 2. Transformer 5d inference (optional graceful degradation); mine_rank computed after active liq_pool filter
     tr_scores = score_tr_5d(resolved_models_dir, meta, target_date)
     if tr_scores is not None:
         tr_aligned = tr_scores.reindex(day_feats.index)
-        mine_rank = 0.5 * lgb_pure_scores.rank(pct=True) + 0.5 * tr_aligned.rank(pct=True)
         has_tr = True
     else:
         tr_aligned = pd.Series(np.nan, index=day_feats.index)
-        mine_rank = lgb_pure_scores.rank(pct=True)
         has_tr = False
 
     # 3. Market data for price, 20d amount, 60d Sharpe momentum, and MA20/60 regime
@@ -720,6 +718,18 @@ def generate_picks(
     roc60_pct = ((c_ff / c_ff.shift(60) - 1.0) * 100.0).loc[target_ts].reindex(day_feats.index)
 
     is_st_s = resolve_star_is_st(day_feats.index, target_ts, names, data_dir=data_dir)
+    # Match backtest elimination rate: compute mine_rank & 0.35 quantile strictly within active non-suspended, non-ST pool!
+    active_non_st = (~is_suspended) & (~is_st_s)
+    liq_pool_mask = (liq_pct >= 0.50) & active_non_st
+    if has_tr:
+        lgb_rk = lgb_pure_scores.where(active_non_st).rank(pct=True)
+        tr_rk = tr_aligned.where(active_non_st).rank(pct=True)
+        mine_rank = 0.5 * lgb_rk + 0.5 * tr_rk
+    else:
+        mine_rank = lgb_pure_scores.where(active_non_st).rank(pct=True)
+    pool_mine_vals = mine_rank.where(liq_pool_mask).dropna()
+    mine_cut = float(pool_mine_vals.quantile(0.35)) if len(pool_mine_vals) >= 10 else 0.35
+
     out_df = pd.DataFrame(
         {
             "code": day_feats.index,
@@ -729,13 +739,13 @@ def generate_picks(
             "change_pct": chg_1d.round(2).values,
             "amount_20d_wan": amt20_wan.round(1).values,
             "liq_pct": liq_pct.round(4).values,
-            "in_liq30": ((liq_pct >= 0.70) & (~is_suspended) & (~is_st_s)).values,
-            "in_liq50": ((liq_pct >= 0.50) & (~is_suspended) & (~is_st_s)).values,
+            "in_liq30": ((liq_pct >= 0.70) & active_non_st).values,
+            "in_liq50": liq_pool_mask.values,
             "lgb_score": lgb_pure_scores.round(5).values,
             "tr_score": tr_aligned.round(5).values,
             "star_plus_score": lgb_plus_scores.round(5).values,
             "mine_rank_pct": mine_rank.round(4).values,
-            "is_mine_safe": (mine_rank >= 0.35).values,
+            "is_mine_safe": ((mine_rank >= mine_cut) & active_non_st).fillna(False).values,
             "mom60_sharpe": mom60_day.round(4).values,
             "roc60_pct": roc60_pct.round(2).values,
         }
@@ -755,9 +765,11 @@ def generate_picks(
 
     star50_info = fetch_star50_latest(skip_fetch=skip_fetch)
 
+    from cn_data_hub import io as hub_io
+
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / f"picks_{target_date}.csv"
-    out_df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    hub_io.write_csv_atomic(csv_path, out_df, index=False, encoding="utf-8-sig")
 
     degraded_reasons: list[str] = []
     if not has_tr:

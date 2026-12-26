@@ -444,7 +444,12 @@ def build_insider_features(
 
     df = insider_df
     if len(df) > 0:
-        sub = df[df["symbol"].isin(sym_to_idx) & df["code"].isin(["P", "S"])].copy()
+        from us_data_hub.v1.pit_common import build_symbol_alias_map, canonicalize_symbol_series
+
+        alias_map = build_symbol_alias_map(symbols)
+        canon_sym = canonicalize_symbol_series(df["symbol"].astype(str), alias_map, set(symbols))
+        sub = df.assign(symbol=canon_sym)
+        sub = sub[sub["symbol"].isin(sym_to_idx) & sub["code"].isin(["P", "S"])].copy()
         if len(sub) > 0:
             sub["_fd"] = sub["filing_date"].map(_to_date)
             sub = sub.dropna(subset=["_fd"])
@@ -711,7 +716,12 @@ def build_earnings_sue_features(
     log_an_mat = np.full((n_td, n_sym), np.nan, dtype=np.float32)
     cycle_win_mat = np.full((n_td, n_sym), np.nan, dtype=np.float32)
 
-    sub = earnings_df[earnings_df["symbol"].isin(sym_to_idx)].copy()
+    from us_data_hub.v1.pit_common import build_symbol_alias_map, canonicalize_symbol_series
+
+    alias_map = build_symbol_alias_map(symbols)
+    canon_sym = canonicalize_symbol_series(earnings_df["symbol"].astype(str), alias_map, set(symbols))
+    sub = earnings_df.assign(symbol=canon_sym)
+    sub = sub[sub["symbol"].isin(sym_to_idx)].copy()
     sub["_ed"] = sub["date"].map(_to_date)
     sub = sub.dropna(subset=["_ed", "eps", "eps_consensus"])
     if cutoff_date is not None:

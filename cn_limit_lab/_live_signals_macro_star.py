@@ -119,6 +119,7 @@ def build_pure_ranked_daily_signals_star(
                     "rank": int(rk_map.get(c, 0)),
                     "close": round(float(rc_row[c]), 2),
                     "board": infer_cn_board_label(qc, "stock"),
+                    "in_open_pool": bool(el_row[c]),
                     "buy_eligible": bool(el_row[c]),
                     "hold_safe": bool(hok_row[c]),
                     "industry_id": iid,
@@ -915,16 +916,19 @@ def export_star_c3_k6_catalyst_etf(
         first_valid_live_score_date=min_safe_star_dt,
     )
 
-    p1 = cs_rank_pct(oof_plus, star_liq30)
-    p2 = cs_rank_pct(oof_d20, star_liq30)
-    p3 = cs_rank_pct(oof_pure, star_liq30)
+    hold_ok = ((c_store.amount_yuan > 0) & (~c_store.is_st) & (~c_store.exact_pit_fin_risk)).fillna(False)
+    star_hold_mask = (star_liq30 | hold_ok).fillna(False)
+
+    p1 = cs_rank_pct(oof_plus, star_hold_mask)
+    p2 = cs_rank_pct(oof_d20, star_hold_mask)
+    p3 = cs_rank_pct(oof_pure, star_hold_mask)
     v4_sig = (0.55 * p1 + 0.25 * p2 + 0.20 * p3).astype("float32")
 
     pf = c_store.pit_feats
     cat_b = (
-        0.35 * cs_rank_pct(pf["pit_roe_chg"], star_liq30).fillna(0.5)
-        + 0.35 * cs_rank_pct(pf["pit_ocf_to_np"], star_liq30).fillna(0.5)
-        + 0.30 * cs_rank_pct(pf["pit_np_accel"], star_liq30).fillna(0.5)
+        0.35 * cs_rank_pct(pf["pit_roe_chg"], star_hold_mask).fillna(0.5)
+        + 0.35 * cs_rank_pct(pf["pit_ocf_to_np"], star_hold_mask).fillna(0.5)
+        + 0.30 * cs_rank_pct(pf["pit_np_accel"], star_hold_mask).fillna(0.5)
     ).astype("float32")
     v4_cat_sig = (0.80 * v4_sig + 0.20 * cat_b).where(v4_sig.notna()).astype("float32")
     # 顺手将最近 5 个交易日的科创板 C3 同源三模型集成 v4_sig 及 3 个子分支追加至信号健康目录
@@ -959,17 +963,15 @@ def export_star_c3_k6_catalyst_etf(
         except Exception as exc:
             print(f"[WARN] Failed appending signal health scores for cn_star_c3: {exc}", file=sys.stderr, flush=True)
     buy_elig = (star_liq30 & v4_cat_sig.notna()).fillna(False)
-    hold_ok = ((c_store.amount_yuan > 0) & (~c_store.is_st) & (~c_store.exact_pit_fin_risk)).fillna(False)
 
     exp_therm = build_sentiment_thermometer_exposure(fw["sentiment"], mode="thermometer_weekly_panic")
     etf_raw = build_causal_defensive_etf_choice(c_store)
     is_reb_etf = pd.Series((np.arange(len(c_store.cal)) % 5) == 0, index=c_store.cal)
     etf_choice = etf_raw.where(is_reb_etf).ffill().fillna("CASH")
 
-    # Stateful daily target portfolio tracking (`K=6, hold_buffer=15, rebal_freq=5, max_per_ind=2`)
+    # Stateful daily target portfolio tracking (`K=6, hold_buffer=15, fixed 5d anchor matching catalyst_engine.py:1550`)
     sim_start_i = int(cal.searchsorted(pd.Timestamp("2023-01-03")))
     held_codes: list[str] = []
-    reb_step = 0
     picks_by_date: dict[str, list[dict[str, Any]]] = {}
     sc_exp_map: dict[str, float] = {}
     def_exp_map: dict[str, float] = {}
@@ -990,7 +992,12 @@ def export_star_c3_k6_catalyst_etf(
 
         cands = [c for c in star_cols if bool(el_row[c]) and np.isfinite(sig_row[c]) and np.isfinite(rc_row[c]) and float(rc_row[c]) > 0]
         cands.sort(key=lambda c: (-float(sig_row[c]), c))
-        rk_map = {c: i + 1 for i, c in enumerate(cands)}
+        hold_cands = [
+            c for c in star_cols
+            if (bool(el_row[c]) or bool(hok_row[c])) and np.isfinite(sig_row[c]) and np.isfinite(rc_row[c]) and float(rc_row[c]) > 0
+        ]
+        hold_cands.sort(key=lambda c: (-float(sig_row[c]), c))
+        rk_map = {c: i + 1 for i, c in enumerate(hold_cands)}
 
         sc_exp = float(np.clip(exp_therm.iloc[t], 0.0, 1.0))
         rem_exp = round(max(0.0, 1.0 - sc_exp), 6)
@@ -999,8 +1006,9 @@ def export_star_c3_k6_catalyst_etf(
         if sc_exp <= 1e-6:
             held_codes = []
         elif cands:
-            do_reb = (reb_step % 5 == 0) or (len(held_codes) == 0)
-            reb_step += 1
+            # Fixed trading-day anchor `(t - sim_start_i) % 5 == 0` matching catalyst_engine.py:1550
+            # (eliminates rebalance phase drift after sc_exp==0 empty-exposure days!)
+            do_reb = ((t - sim_start_i) % 5 == 0) or (len(held_codes) == 0)
             if do_reb:
                 kept: list[str] = []
                 ind_cnt: dict[int, int] = {}

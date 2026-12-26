@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import os
+import sys
 import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -342,7 +343,8 @@ def main() -> None:
     mats["earn_gap_decay"] = pd.DataFrame(earn_gap_decay, index=calendar, columns=stock_cols)
     mats["earn_pead_score"] = pd.DataFrame(earn_pead_score, index=calendar, columns=stock_cols)
 
-    # PIT 252d co-mention spillover (peer returns + peer FinBERT)
+    # PIT 252d co-mention spillover (peer returns + peer FinBERT); strictly require univ_s[ti, :] == True on both ends!
+    univ_arr = univ_s.to_numpy(dtype=bool)
     r5_arr = mats["mom_5d"].fillna(0.0).to_numpy(dtype=np.float64)
     r20_arr = mats["mom_20d"].fillna(0.0).to_numpy(dtype=np.float64)
     fb5_arr = mats["fb_sent_5d"].fillna(0.0).to_numpy(dtype=np.float64)
@@ -354,7 +356,8 @@ def main() -> None:
     win_edges: deque[tuple[int, list[tuple[int, int]]]] = deque()
     adj: dict[int, Counter[int]] = defaultdict(Counter)
     for ti in range(T):
-        pairs = co_mentions.get(ti, [])
+        raw_pairs = co_mentions.get(ti, [])
+        pairs = [(i1, i2) for i1, i2 in raw_pairs if univ_arr[ti, i1] and univ_arr[ti, i2]]
         for i1, i2 in pairs:
             adj[i1][i2] += 1
             adj[i2][i1] += 1
@@ -369,9 +372,11 @@ def main() -> None:
                 if adj[i2][i1] <= 0:
                     del adj[i2][i1]
         for i1, nbrs in adj.items():
+            if not univ_arr[ti, i1]:
+                continue
             ws, s_r5, s_r20, s_f5, s_f20 = 0.0, 0.0, 0.0, 0.0, 0.0
             for j, w in nbrs.items():
-                if w >= 2:
+                if w >= 2 and univ_arr[ti, j]:
                     ws += w
                     s_r5 += w * r5_arr[ti, j]
                     s_r20 += w * r20_arr[ti, j]
@@ -402,8 +407,19 @@ def main() -> None:
     panel["date"] = mi.get_level_values(0).to_numpy()
     panel["symbol"] = mi.get_level_values(1).to_numpy()
 
-    # Merge Group D: 5m microstructure (neutral median filled)
+    # Merge Group D: 5m microstructure (with staleness guard & neutral median filled)
     m5 = pd.read_parquet(CACHE_DIR / "micro_5m.parquet")
+    if not m5.empty and "date" in m5.columns and not panel.empty:
+        m5_max = pd.to_datetime(m5["date"]).max()
+        pan_max = pd.to_datetime(panel["date"]).max()
+        stale_days = int((pan_max - m5_max).days) if (pd.notna(m5_max) and pd.notna(pan_max)) else 999
+        if stale_days > 10:
+            print(
+                f"[Features][WARN][STALE_MICRO_5M] micro_5m.parquet max_date={m5_max.date()} lags panel "
+                f"max_date={pan_max.date()} by {stale_days} calendar days (>10d).",
+                file=sys.stderr,
+                flush=True,
+            )
     m5_keep = [
         "date", "symbol",
         "m5_late_early_diff_5d", "m5_late_early_diff_20d",

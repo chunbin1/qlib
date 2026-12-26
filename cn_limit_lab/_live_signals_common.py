@@ -195,8 +195,13 @@ def to_qmt_code(code: str) -> str:
 
 
 def lot_size_for_code(code: str) -> int:
+    from cn_data_hub.codes import min_buy_lot_size
+
     q = to_qlib_code(code)
-    return 200 if q.startswith(("SH688", "SH689")) else 100
+    try:
+        return min_buy_lot_size(q)
+    except ValueError:
+        return 200 if q.startswith(("SH688", "SH689")) else 100
 
 
 def infer_cn_board_label(code: str, asset_type: str = "stock") -> str:

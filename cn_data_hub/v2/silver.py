@@ -124,22 +124,9 @@ def compute_adj_open_panel(
 
 
 def board_daily_limit_ratio(code: str, trade_ts: pd.Timestamp, is_st: bool) -> float:
-    """Return exact A-share board-aware daily price-limit ratio on ``trade_ts``.
-
-    Main Board (SH60/SZ00) ST stocks use 5% strictly before ``2026-07-06`` and 10% on/after ``2026-07-06``.
-    """
-    b = hub_codes.board(code)
-    if b == "star":
-        return 0.20
-    if b == "chinext":
-        return 0.20 if trade_ts >= CHINEXT_REFORM_DATE else 0.10
-    if b == "bj":
-        return 0.30
-    if b == "index":
-        return 0.0
-    if is_st and trade_ts < MAIN_ST_5PCT_END_DATE:
-        return 0.05
-    return 0.10
+    """Return exact A-share board-aware daily price-limit ratio on ``trade_ts`` (delegates to ``cn_data_hub.codes``)."""
+    ratio = hub_codes.daily_limit_ratio(code, trade_date=trade_ts, is_st=bool(is_st))
+    return 0.0 if ratio is None else float(ratio)
 
 
 def _normalize_namechange_code(raw: Any, default_exchange: str | None = None) -> str | None:
@@ -1514,6 +1501,96 @@ def append_daily_equities(
                 is_multi_day_span = len(new_dates_cal) > 1
                 latest_new_date_str = new_dates_cal[-1].strftime("%Y-%m-%d") if len(new_dates_cal) > 0 else end_dt
 
+                # Auto-fetch post-close quote_supplement when not explicitly provided on live day
+                eff_quote_supplement: dict[str, dict[str, Any]] = (
+                    {hub_codes.normalize_code(k): dict(v) for k, v in quote_supplement.items()}
+                    if quote_supplement
+                    else {}
+                )
+                if not eff_quote_supplement and latest_new_date_str >= today_str and hasattr(hub_chain, "snapshots"):
+                    try:
+                        snaps = hub_chain.snapshots(target_codes)
+                        if isinstance(snaps, Mapping):
+                            for s_code, s_obj in snaps.items():
+                                norm_sc = hub_codes.normalize_code(s_code)
+                                q_rec: dict[str, Any] = {"date": latest_new_date_str}
+                                tp_s = getattr(s_obj, "turnover_pct", None)
+                                if tp_s is None and isinstance(s_obj, Mapping):
+                                    tp_s = s_obj.get("turn_pct", s_obj.get("turnover_pct"))
+                                if tp_s is not None and math.isfinite(float(tp_s)):
+                                    q_rec["turn_pct"] = float(tp_s)
+                                fs_s = getattr(s_obj, "float_shares", None)
+                                if fs_s is None and isinstance(s_obj, Mapping):
+                                    fs_s = s_obj.get("float_shares")
+                                if fs_s is not None and math.isfinite(float(fs_s)) and float(fs_s) > 0:
+                                    q_rec["float_shares"] = float(fs_s)
+                                cmv_s = getattr(s_obj, "circ_mv", None)
+                                if cmv_s is None and isinstance(s_obj, Mapping):
+                                    cmv_s = s_obj.get("circ_mv")
+                                if cmv_s is not None and math.isfinite(float(cmv_s)) and float(cmv_s) > 0:
+                                    q_rec["circ_mv"] = float(cmv_s)
+                                if len(q_rec) > 1:
+                                    eff_quote_supplement[norm_sc] = q_rec
+                    except Exception as exc:
+                        warnings_out.append(f"quote_supplement_auto_fetch_failed:{exc}")
+
+                # Precompute causal PIT exact_pit_fin_risk from Silver PIT ledger when available
+                pit_risk_by_code_date: dict[tuple[str, pd.Timestamp], bool] = {}
+                pit_ledger_path = sdir / SILVER_PIT_YJBB_RELPATH
+                if pit_ledger_path.is_file() and len(new_dates_cal) > 0:
+                    try:
+                        pit_df = pd.read_parquet(pit_ledger_path)
+                        know_c = "first_notice_ts_safe" if "first_notice_ts_safe" in pit_df.columns else "first_notice_ts"
+                        if not pit_df.empty and know_c in pit_df.columns and "code" in pit_df.columns:
+                            pit_df = pit_df[pit_df["code"].isin(set(target_codes))].copy()
+                            if not pit_df.empty:
+                                pit_df["_kt"] = pd.to_datetime(pit_df[know_c], errors="coerce").dt.tz_localize(None)
+                                pit_df = pit_df.dropna(subset=["_kt"])
+                                rpt_col = "report_date" if "report_date" in pit_df.columns else ("quarter" if "quarter" in pit_df.columns else None)
+                                if rpt_col is not None:
+                                    pit_df["_rd"] = pd.to_datetime(pit_df[rpt_col], errors="coerce").dt.tz_localize(None)
+                                    pit_df = pit_df.sort_values(["code", "_kt", "_rd"], kind="mergesort")
+                                else:
+                                    pit_df = pit_df.sort_values(["code", "_kt"], kind="mergesort")
+                                for p_code, p_grp in pit_df.groupby("code", sort=False):
+                                    kt_arr = p_grp["_kt"].to_numpy(dtype="datetime64[ns]")
+                                    bps_arr = pd.to_numeric(p_grp["bps"], errors="coerce").to_numpy(dtype=np.float64) if "bps" in p_grp.columns else np.full(len(p_grp), np.nan)
+                                    np_arr = pd.to_numeric(p_grp["np"], errors="coerce").to_numpy(dtype=np.float64) if "np" in p_grp.columns else np.full(len(p_grp), np.nan)
+                                    rev_arr = pd.to_numeric(p_grp["rev"], errors="coerce").to_numpy(dtype=np.float64) if "rev" in p_grp.columns else np.full(len(p_grp), np.nan)
+                                    rd_arr = p_grp["_rd"].to_numpy() if "_rd" in p_grp.columns else None
+                                    for dt_i in new_dates_cal:
+                                        # Strictly causal: know_ts < trade_date
+                                        idx_r = int(np.searchsorted(kt_arr, np.datetime64(dt_i), side="left")) - 1
+                                        if idx_r < 0:
+                                            continue
+                                        # Pick highest report_date among causally known filings (prevents late Q4 overwriting Q1)
+                                        if rd_arr is not None:
+                                            sub_rd = rd_arr[: idx_r + 1]
+                                            valid_rd = ~pd.isna(sub_rd)
+                                            if valid_rd.any():
+                                                best_i = int(np.flatnonzero(valid_rd)[np.argmax(sub_rd[valid_rd])])
+                                            else:
+                                                best_i = idx_r
+                                        else:
+                                            best_i = idx_r
+                                        bps_v = bps_arr[best_i]
+                                        np_v = np_arr[best_i]
+                                        rev_v = rev_arr[best_i]
+                                        if rd_arr is not None and pd.notna(rd_arr[best_i]):
+                                            mo_i = pd.Timestamp(rd_arr[best_i]).month
+                                            mult = {3: 4.0, 6: 2.0, 9: 4.0 / 3.0, 12: 1.0}.get(mo_i, 1.0)
+                                        else:
+                                            mult = 1.0
+                                        ann_np = np_v * mult if math.isfinite(np_v) else float("nan")
+                                        ann_rev = rev_v * mult if math.isfinite(rev_v) else float("nan")
+                                        risk_flag = bool(
+                                            (math.isfinite(bps_v) and bps_v <= 0.0)
+                                            or (math.isfinite(ann_np) and ann_np < 0.0 and math.isfinite(ann_rev) and ann_rev < 3e8)
+                                        )
+                                        pit_risk_by_code_date[(str(p_code), dt_i)] = risk_flag
+                    except Exception as exc:
+                        warnings_out.append(f"pit_risk_recompute_failed:{exc}")
+
                 for code in target_codes:
                     df_raw = bars_res.bars.get(code)
                     anc = anchors.get(code)
@@ -1579,7 +1656,7 @@ def append_daily_equities(
                         if (code in uni_info and getattr(uni_info[code], "name", None))
                         else None
                     )
-                    q_supp = quote_supplement.get(code) if quote_supplement else None
+                    q_supp = eff_quote_supplement.get(code) if eff_quote_supplement else None
                     code_is_multi_day = is_multi_day_span or (len(sub_new) > 1)
                     code_has_nc = (nc_st_panel is not None) and (code in nc_covered_codes)
 
@@ -1607,14 +1684,53 @@ def append_daily_equities(
                         af_val = ac_val / rc_val
                         ao_val = ro_val * af_val
 
+                        pre_val = (
+                            float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else float("nan")
+                        )
+                        ref_close = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
+
+                        # Ex-split/bonus share-count continuity guard: when preclose drops sharply vs prev_rc
+                        # (e.g. 10转10 bonus issue where prev_rc/preclose ~= 2.0), scale cur_fs before turn_pct fallback
+                        # so circ_mv does not get halved when turnover < 0.20% or quote_supplement is unavailable.
+                        split_ratio = (
+                            (prev_rc / pre_val)
+                            if (
+                                math.isfinite(prev_rc)
+                                and prev_rc > 0
+                                and math.isfinite(pre_val)
+                                and pre_val > 0
+                                and abs(pre_val - prev_rc) / prev_rc > 1e-4
+                            )
+                            else 1.0
+                        )
+                        fs_refreshed_from_quote = False
                         tp_val = float("nan")
-                        if q_supp and str(q_supp.get("date", "")) == d_str and q_supp.get("turn_pct") is not None:
-                            tp_cand = float(q_supp["turn_pct"])
-                            if math.isfinite(tp_cand) and tp_cand >= 0:
-                                tp_val = tp_cand
+                        if q_supp and str(q_supp.get("date", "")) == d_str:
+                            if q_supp.get("turn_pct") is not None:
+                                tp_cand = float(q_supp["turn_pct"])
+                                if math.isfinite(tp_cand) and tp_cand >= 0:
+                                    tp_val = tp_cand
+                            if (not math.isfinite(cur_fs) or cur_fs <= 0) and q_supp.get("float_shares") is not None:
+                                fs_cand = float(q_supp["float_shares"])
+                                if math.isfinite(fs_cand) and fs_cand > 0:
+                                    cur_fs = fs_cand
+                                    fs_refreshed_from_quote = True
+                            elif (not math.isfinite(cur_fs) or cur_fs <= 0) and q_supp.get("circ_mv") is not None and rc_val > 0:
+                                cmv_cand = float(q_supp["circ_mv"])
+                                if math.isfinite(cmv_cand) and cmv_cand > 0:
+                                    cur_fs = cmv_cand / rc_val
+                                    fs_refreshed_from_quote = True
                         if math.isfinite(tp_val) and tp_val >= 0.20 and vol_val > 0:
                             cur_fs = vol_val / (tp_val / 100.0)
-                        elif not math.isfinite(tp_val) and math.isfinite(cur_fs) and cur_fs > 0 and vol_val > 0:
+                            fs_refreshed_from_quote = True
+                        elif (
+                            not fs_refreshed_from_quote
+                            and split_ratio > 1.05
+                            and math.isfinite(cur_fs)
+                            and cur_fs > 0
+                        ):
+                            cur_fs = cur_fs * split_ratio
+                        if not math.isfinite(tp_val) and math.isfinite(cur_fs) and cur_fs > 0 and vol_val > 0:
                             tp_val = (vol_val / cur_fs) * 100.0
 
                         cmv_val = (rc_val * cur_fs) if (math.isfinite(cur_fs) and cur_fs > 0) else float("nan")
@@ -1625,10 +1741,7 @@ def append_daily_equities(
                             first_new_ts = pd.Timestamp(str(sub_new.iloc[0]["date"]))
                             ld_val = int((d_ts - first_new_ts).days)
 
-                        pre_val = (
-                            float(row.preclose) if hasattr(row, "preclose") and pd.notna(row.preclose) else float("nan")
-                        )
-                        ref_close = pre_val if (math.isfinite(pre_val) and pre_val > 0) else prev_rc
+                        row_pit_risk = pit_risk_by_code_date.get((code, d_ts), cur_risk)
 
                         # Strictly causal per-day ST resolution (zero multi-day look-ahead overwrite!)
                         is_live_day = d_str >= today_str
@@ -1715,7 +1828,7 @@ def append_daily_equities(
                                 "limit_up_close": bool(lu_close),
                                 "limit_down_close": bool(ld_close),
                                 "industry_id": np.int16(cur_ind),
-                                "exact_pit_fin_risk": bool(cur_risk),
+                                "exact_pit_fin_risk": bool(row_pit_risk),
                             }
                         )
                         prev_rc = rc_val

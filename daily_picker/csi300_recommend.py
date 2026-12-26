@@ -270,6 +270,7 @@ def align_vwap0_dataframe(
     for _inst, pos_idx in groups.items():
         pos_arr = np.asarray(pos_idx, dtype=np.int64)
         hist_buf: list[float] = []
+        case_b_jump_anchor: float | None = None
         for p in pos_arr:
             v = float(vals[p])
             if not (np.isfinite(v) and v > 0.0):
@@ -285,11 +286,21 @@ def align_vwap0_dataframe(
                     else:
                         v = v * prev_med
                     vals[p] = v
+                    case_b_jump_anchor = None
                 # Case B: Historical VWAP0 was hfq/hfq (~1.0), today flipped to raw/hfq (far from 1.0)
                 elif (0.85 <= prev_med <= 1.15) and (v < 0.75 or v > 1.30) and rel_diff > 0.25:
                     if abs(f_val - 1.0) > 1e-4 and (0.85 <= v * f_val <= 1.15):
                         v = v * f_val
                         vals[p] = v
+                    else:
+                        # Factor missing/1.0 (e.g. csi300_csv rows): anchor the scale jump causally
+                        # so sliding median never flips back in reverse after 11 trading days!
+                        if case_b_jump_anchor is None or abs(v / case_b_jump_anchor - 1.0) > 0.35:
+                            case_b_jump_anchor = v
+                        v = (v / case_b_jump_anchor) * prev_med
+                        vals[p] = v
+                else:
+                    case_b_jump_anchor = None
             hist_buf.append(v)
 
     out[target_col] = vals.astype(out[target_col].dtype if pd.api.types.is_float_dtype(out[target_col].dtype) else np.float32)
@@ -1207,6 +1218,10 @@ def main() -> None:
         df = enriched_df.sort_values(["v3_v1_open50_rank", "avg_rank"]).reset_index(drop=True)
         primary_col = "v3_v1_open50_rank"
         primary_score_col = "v3_v1_open50_score"
+        # Persist the final --blend re-sorted table atomically back to picks_{eval_date}.csv!
+        from cn_data_hub import io as hub_io
+
+        hub_io.write_csv_atomic(csv_path, df, index=False, encoding="utf-8-sig")
 
     report_md = format_markdown_report(
         eval_date=eval_date,

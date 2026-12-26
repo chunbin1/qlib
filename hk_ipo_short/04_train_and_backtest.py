@@ -13,6 +13,7 @@ import argparse
 import datetime
 import json
 import os
+from typing import Any
 import warnings
 import lightgbm as lgb
 import numpy as np
@@ -315,7 +316,6 @@ def run_rebalance_backtest(
     valid_horizon_dates = sorted(sub.loc[sub["bench_fwd_20d"].notna(), "date"].unique())
     rebal_dates = valid_horizon_dates[start_offset::HOLDING_DAYS]
 
-    period_borrow = borrow_fee_annual * (HOLDING_DAYS / 252.0)
     rt_cost = 2.0 * ONE_WAY_TX_COST
 
     prev_longs = {}
@@ -774,11 +774,12 @@ def generate_live_signals(df):
     base_tr = (df["date"] <= train_cutoff) & df["liquid"] & (df["is_shortable"] == 1)
     if "exit_date_20d" in df.columns:
         exit_ts = pd.to_datetime(df["exit_date_20d"].replace("", pd.NA), errors="coerce")
-        base_tr = base_tr & (exit_ts.isna() | (exit_ts <= latest_dt))
+        base_tr = base_tr & exit_ts.notna() & (exit_ts <= latest_dt)
 
     # Align strictly to latest_dt so every stock in the cross-section shares the exact same as-of date
     recent = df[df["date"] == latest_dt].copy()
     recent["is_stale_quote"] = (recent["is_traded"].fillna(0.0) < 0.5).astype(int)
+    active_m = recent["is_stale_quote"] == 0
 
     tr_clip = df.loc[base_tr & df["target_clip"].notna()]
     tr_shrp = df.loc[base_tr & df["target_sharpe"].notna()]
@@ -788,12 +789,15 @@ def generate_live_signals(df):
     p_rid_shrp = _fit_ridge_pair(tr_shrp, recent, "target_sharpe")
     p_lgb_shrp, _ = _fit_lgb_pair(tr_shrp, recent, "target_sharpe", seed=int(latest_dt.year) + 100)
 
-    recent["live_score_lgb"] = (
-        0.25 * cs_rank_pct(pd.Series(p_lgb_clip, index=recent.index))
-        + 0.25 * cs_rank_pct(pd.Series(p_rid_clip, index=recent.index))
-        + 0.25 * cs_rank_pct(pd.Series(p_lgb_shrp, index=recent.index))
-        + 0.25 * cs_rank_pct(pd.Series(p_rid_shrp, index=recent.index))
-    )
+    # Compute cross-sectional percentile rank strictly on active tradable stocks (exclude ffill delisted/halted zombies!)
+    recent["live_score_lgb"] = np.nan
+    if bool(active_m.any()):
+        recent.loc[active_m, "live_score_lgb"] = (
+            0.25 * cs_rank_pct(pd.Series(p_lgb_clip, index=recent.index).loc[active_m])
+            + 0.25 * cs_rank_pct(pd.Series(p_rid_clip, index=recent.index).loc[active_m])
+            + 0.25 * cs_rank_pct(pd.Series(p_lgb_shrp, index=recent.index).loc[active_m])
+            + 0.25 * cs_rank_pct(pd.Series(p_rid_shrp, index=recent.index).loc[active_m])
+        )
 
     tr_sq = df.loc[base_tr & df["squeeze_label_15pct"].notna()]
     lgb_sq = lgb.LGBMClassifier(

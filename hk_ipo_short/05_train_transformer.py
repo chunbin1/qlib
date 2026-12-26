@@ -147,8 +147,8 @@ def build_transformer_live_masks(
 
     if "exit_date_20d" in df.columns:
         exit_ts = pd.to_datetime(df["exit_date_20d"].replace("", pd.NA), errors="coerce")
-        tr_no_leak = exit_ts.isna() | (exit_ts < val_start)
-        va_no_leak = exit_ts.isna() | (exit_ts <= latest_dt)
+        tr_no_leak = exit_ts.notna() & (exit_ts < val_start)
+        va_no_leak = exit_ts.notna() & (exit_ts <= latest_dt)
     else:
         tr_no_leak = True
         va_no_leak = True
@@ -309,14 +309,23 @@ def build_sequences(df):
     z_mat = np.zeros((len(df), len(FEATURES)), dtype=np.float32)
     grp_indices = df.groupby("date", sort=False).indices
     raw_vals = df[FEATURES].to_numpy(dtype=np.float32, copy=True)
+    is_traded_arr = (
+        (df["is_traded"].fillna(0.0).to_numpy(dtype=np.float32) >= 0.5)
+        if "is_traded" in df.columns
+        else np.ones(len(df), dtype=bool)
+    )
 
     for idxs in grp_indices.values():
         sub = raw_vals[idxs]
-        med = np.nanmedian(sub, axis=0)
+        # Compute daily cross-sectional median/std strictly on active tradable stocks (exclude ffill zombies!)
+        act = is_traded_arr[idxs]
+        ref_sub = sub[act] if int(act.sum()) >= 5 else sub
+        med = np.nanmedian(ref_sub, axis=0)
         med = np.where(np.isnan(med), 0.0, med)
-        filled = np.where(np.isnan(sub), med, sub)
-        std = np.std(filled, axis=0)
+        ref_filled = np.where(np.isnan(ref_sub), med, ref_sub)
+        std = np.std(ref_filled, axis=0)
         safe_std = np.where(std < 1e-6, 1.0, std)
+        filled = np.where(np.isnan(sub), med, sub)
         z = np.clip((filled - med) / safe_std, -3.0, 3.0)
         z = np.where(std < 1e-6, 0.0, z)
         z_mat[idxs] = z
@@ -664,13 +673,9 @@ def main():
     p8 = phase20_summary["v2_tri_8pct"]
     print(f"\n=== 20-Phase Robustness (V2 Tri-Model 8% Fee): ALL Ann={p8.get('ann_ret_pct')}% Sh={p8.get('sharpe')} DD={p8.get('max_dd_pct')}% | 21-25 Ann={p8.get('ann_2021_2025_pct')}% Sh={p8.get('sharpe_2021_2025')} ===")
 
-    # Live Transformer + Ensemble predictions strictly aligned on latest_dt (dynamic embargo)
+    # Live Transformer + Ensemble predictions strictly aligned on latest_dt (purged via build_transformer_live_masks!)
     latest_dt = df["date"].max()
-    val_end = latest_dt - pd.Timedelta(days=45)
-    val_start = val_end - pd.Timedelta(days=135)
-    train_end = val_start - pd.Timedelta(days=45)
-    tr_live_mask = (df["date"] <= train_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
-    va_live_mask = (df["date"] >= val_start) & (df["date"] <= val_end) & df["liquid"] & (df["is_shortable"] == 1) & has_seq & df["target_clip"].notna()
+    tr_live_mask, va_live_mask = build_transformer_live_masks(df, has_seq, latest_dt=latest_dt)
     tr_idx, va_idx = np.where(tr_live_mask)[0], np.where(va_live_mask)[0]
 
     recent_mask = (df["date"] == latest_dt) & has_seq
@@ -690,11 +695,17 @@ def main():
 
     _save_live_models(live_models, live_seeds, str(latest_dt.date()))
 
-    # Merge with live Tabular V2 predictions (same single trading date latest_dt)
+    # Merge with live Tabular V2 predictions (same single trading date latest_dt); rank active tradable subset only!
     live_lgb_df, _ = bt04.generate_live_signals(df)
     tf_map = dict(zip(df.loc[recent_idx, "symbol"], np.mean(live_tf_preds, axis=0)))
     live_lgb_df["live_score_tf"] = live_lgb_df["symbol"].map(tf_map)
-    live_lgb_df["live_ens_rank"] = (2.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df["live_score_lgb"]) + (1.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df["live_score_tf"])
+    act_live = live_lgb_df["is_stale_quote"] == 0 if "is_stale_quote" in live_lgb_df.columns else pd.Series(True, index=live_lgb_df.index)
+    live_lgb_df["live_ens_rank"] = np.nan
+    if bool(act_live.any()):
+        live_lgb_df.loc[act_live, "live_ens_rank"] = (
+            (2.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df.loc[act_live, "live_score_lgb"])
+            + (1.0 / 3.0) * bt04.cs_rank_pct(live_lgb_df.loc[act_live, "live_score_tf"])
+        )
 
     bt_map["V2 Temporal Transformer (20D) + 2800.HK"].to_csv(os.path.join(OUT_DIR, "backtest_tf_all.csv"), index=False)
     bt_map["V2 Tri-Model + 2800.HK Hedge (8% Fee)"].to_csv(os.path.join(OUT_DIR, "backtest_ens_all.csv"), index=False)

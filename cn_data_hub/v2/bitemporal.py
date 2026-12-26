@@ -254,7 +254,7 @@ def _build_code_causal_frontier(
 def pit_asof_join(
     events_df: pd.DataFrame,
     calendar_dates: Sequence[Any] | pd.DatetimeIndex | pd.Series | pd.DataFrame,
-    know_col: str = "first_notice_ts",
+    know_col: str = "first_notice_ts_safe",
     strict_lt: bool = True,
     *,
     code_col: str = "code",
@@ -299,7 +299,10 @@ def pit_asof_join(
         strict_lt = True
 
     if know_col not in events_df.columns:
-        raise KeyError(f"events_df missing required knowledge timestamp column {know_col!r}")
+        if know_col == "first_notice_ts_safe" and "first_notice_ts" in events_df.columns:
+            know_col = "first_notice_ts"
+        else:
+            raise KeyError(f"events_df missing required knowledge timestamp column {know_col!r}")
     if code_col not in events_df.columns:
         raise KeyError(f"events_df missing required instrument column {code_col!r}")
 

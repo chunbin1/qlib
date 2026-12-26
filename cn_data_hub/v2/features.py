@@ -2677,6 +2677,79 @@ def build_u8_feature_mirror(
     return u8_meta
 
 
+def update_daily_u8_mirror(
+    features_dir: Path | str = DEFAULT_FEATURES_DIR,
+    out_u8_dir: Path | str = DEFAULT_FEATURES_U8_DIR,
+    *,
+    target_years: Sequence[int] | None = None,
+    max_workers: int = 6,
+) -> dict[str, Any]:
+    """Incrementally update ``features_u8/`` for touched hot year shard(s) + universe_masks & market_regime."""
+    t0 = time.perf_counter()
+    f_dir = Path(features_dir).expanduser()
+    u8_dir = Path(out_u8_dir).expanduser()
+    lock_root = u8_dir.parent if u8_dir.name.startswith("features") else u8_dir
+    hub_root_cand = f_dir.parent if f_dir.name == "features" else f_dir
+    yrs_filter = {int(y) for y in target_years} if target_years else {default_hot_year(hub_root_cand)}
+
+    jobs: list[tuple[str, Path, Path, tuple[str, ...]]] = []
+    for grp_name in FEATURE_GROUP_DIRS:
+        g_src = f_dir / grp_name
+        if not g_src.is_dir():
+            continue
+        cols = FEATURE_GROUP_COLUMNS[grp_name]
+        for shard_p in sorted(g_src.glob("year=*.parquet")):
+            yr = parse_shard_year(shard_p)
+            if yr is None or yr not in yrs_filter:
+                continue
+            jobs.append((grp_name, shard_p, u8_dir / grp_name / shard_p.name, cols))
+
+    updated_shards = 0
+    with hub_io.StoreLock(lock_root, name=".hub_v2_features_u8.lock"):
+        u8_dir.mkdir(parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+            futs = [pool.submit(_build_single_u8_shard, s_p, d_p, cols) for _, s_p, d_p, cols in jobs]
+            for fut in futs:
+                fut.result()
+                updated_shards += 1
+
+        um_src = f_dir / UNIVERSE_MASKS_DIRNAME
+        if um_src.is_dir():
+            (u8_dir / UNIVERSE_MASKS_DIRNAME).mkdir(parents=True, exist_ok=True)
+            for sp in sorted(um_src.glob("year=*.parquet")):
+                yr = parse_shard_year(sp)
+                if yr is not None and yr in yrs_filter:
+                    write_feature_shard_atomic(
+                        pq.read_table(sp),
+                        u8_dir / UNIVERSE_MASKS_DIRNAME / sp.name,
+                        schema=UNIVERSE_MASK_SCHEMA,
+                    )
+
+        reg_src = f_dir / MARKET_REGIME_RELPATH
+        if reg_src.is_file():
+            write_feature_shard_atomic(
+                pq.read_table(reg_src),
+                u8_dir / MARKET_REGIME_RELPATH,
+                schema=MARKET_REGIME_SCHEMA,
+            )
+
+        meta_p = u8_dir / FEATURES_U8_META_FILENAME
+        prev_meta = hub_io.load_json(meta_p, default={})
+        if not isinstance(prev_meta, dict):
+            prev_meta = {}
+        prev_meta["updated_at_utc"] = utc_now_iso()
+        prev_meta["last_incremental_years"] = sorted(yrs_filter)
+        prev_meta["last_incremental_shards"] = updated_shards
+        prev_meta["last_incremental_runtime_seconds"] = round(time.perf_counter() - t0, 2)
+        hub_io.save_json_atomic(meta_p, prev_meta, indent=2)
+        return {
+            "status": "ok",
+            "updated_years": sorted(yrs_filter),
+            "updated_shards": updated_shards,
+            "runtime_seconds": prev_meta["last_incremental_runtime_seconds"],
+        }
+
+
 __all__ = [
     "ALL_STOCK_FEATURE_COLS",
     "CHINEXT_REFORM_DATE",
@@ -2713,5 +2786,6 @@ __all__ = [
     "feature_group_schema",
     "load_silver_window",
     "update_daily_features",
+    "update_daily_u8_mirror",
     "write_feature_shard_atomic",
 ]

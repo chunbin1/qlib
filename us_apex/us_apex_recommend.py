@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-CACHE_DIR = Path("~/.qlib/us_apex_cache").expanduser()
+CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 OUT_DIR = Path(__file__).resolve().parent
 
 
@@ -69,9 +69,12 @@ def main() -> None:
     day_df["apex_score"] = 0.50 * z_rule + day_df["apex_score"]
     top_df = day_df.nlargest(args.k, "apex_score").copy().reset_index(drop=True)
 
-    # Regime & Vol-Scale
-    ms = pd.read_parquet(CACHE_DIR / "market_state.parquet")
-    r_ms = ms.loc[as_of] if as_of in ms.index else ms.iloc[-1]
+    # Regime & Vol-Scale (strictly causal: never peek beyond as_of!)
+    ms = pd.read_parquet(CACHE_DIR / "market_state.parquet").sort_index()
+    ms_causal = ms.loc[:as_of]
+    if ms_causal.empty:
+        raise ValueError(f"market_state.parquet has no causal rows <= as_of={as_of}")
+    r_ms = ms_causal.iloc[-1]
     if r_ms["spy_above_sma200"] > 0.0 or (r_ms["spy_sma50_200"] > -0.03 and r_ms["spy_mom_20d"] > 0.02):
         regime, L_base, S_mult = "RiskOn", 1.35, 0.35
     elif r_ms["spy_above_sma200"] < -0.02 and r_ms["spy_sma50_200"] < 0.0 and r_ms["spx_breadth_200"] < 0.45:

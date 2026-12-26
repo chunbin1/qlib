@@ -319,7 +319,13 @@ def run_ablation_suite(preds: pd.DataFrame) -> str:
 
     dv_m = preds.pivot(index="date", columns="symbol", values="raw_log_dv_20d").reindex(oos_dates).ffill().fillna(15.0)
     beta_m = preds.pivot(index="date", columns="symbol", values="beta_spy_60").reindex(oos_dates).ffill().fillna(1.0)
-    ret1_m = preds.pivot(index="date", columns="symbol", values="fwd_open_1").reindex(oos_dates).fillna(0.0)
+    ret1_m = m06.build_stock_ret1_open_matrix(
+        preds.pivot(index="date", columns="symbol", values="fwd_open_1"),
+        wide_open,
+        wide_close,
+        oos_dates,
+    )
+    tradable_open_m = wide_open.shift(-1).notna().reindex(index=oos_dates, columns=ret1_m.columns).fillna(False)
     ret1_close_m = (wide_close.shift(-2) / wide_close.shift(-1) - 1.0)[ret1_m.columns].reindex(oos_dates).fillna(0.0)
 
     for col in [
@@ -370,7 +376,7 @@ def run_ablation_suite(preds: pd.DataFrame) -> str:
         for sname in sig_names:
             sm = sig_mats[sname]
             for rf, buf in scheds:
-                res = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, mode, "dv_cap12", hedge, tv, use_gld=use_gld)
+                res = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, mode, "dv_cap12", hedge, tv, use_gld=use_gld, tradable_open_m=tradable_open_m)
                 n = res["net"]
                 yr = res["yearly"]
                 log(
@@ -383,9 +389,9 @@ def run_ablation_suite(preds: pd.DataFrame) -> str:
     for sname in sig_names:
         sm = sig_mats[sname]
         for rf, buf in [(20, 10), (10, 15)]:
-            r_2x = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, True, 12.0, 4.0, 0.0150)
-            r_3x = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, True, 20.0, 6.0, 0.0200)
-            r_dl = m06.run_apex_sim(sm, dv_m, beta_m, ret1_close_m, etf_close_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, True, 6.0, 2.0, 0.0085)
+            r_2x = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, True, 12.0, 4.0, 0.0150, tradable_open_m=tradable_open_m)
+            r_3x = m06.run_apex_sim(sm, dv_m, beta_m, ret1_m, etf_open_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, True, 20.0, 6.0, 0.0200, tradable_open_m=tradable_open_m)
+            r_dl = m06.run_apex_sim(sm, dv_m, beta_m, ret1_close_m, etf_close_r, ms, 15, buf, rf, "adaptive", "dv_cap12", "IWM", 0.22, True, 6.0, 2.0, 0.0085, tradable_open_m=tradable_open_m)
             log(
                 f"  {sname:<15} (rf={rf:2d},b={buf:2d}): 2x={r_2x['net']['cagr']*100:+6.2f}%({r_2x['net']['sharpe']:.2f}), "
                 f"3x={r_3x['net']['cagr']*100:+6.2f}%({r_3x['net']['sharpe']:.2f}), "

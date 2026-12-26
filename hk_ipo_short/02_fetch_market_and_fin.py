@@ -365,15 +365,18 @@ def build_stock_panel(
             if t_res > t_sched:
                 early_exit_arr[i_t] = 1.0
         else:
-            # Unresumed through dataset end: settle at last traded close with full borrow fee up to sample end or 18m delisting cap
+            # Unresumed through dataset end: settle at last traded close with full borrow fee up to sample end or 18m delisting cap.
+            # Mark exit_date_20d="" (NaT) so downstream Purge strictly excludes unresolved terminal halts from training!
             t_last_tr = int(last_traded_up_to[n_rows - 1])
             exit_px = float(real_close_np[t_last_tr])
             t_end_eff = min(n_rows - 1, t_last_tr + HKEX_DELIST_HALT_DAYS)
             early_exit_arr[i_t] = 1.0
+            unresumed_terminal = True
 
         fwd_ret_arr[i_t] = exit_px / entry_px - 1.0
         actual_hold_arr[i_t] = float(max(20, t_end_eff - t_entry))
-        exit_dt_list[i_t] = str(dates_str_np[t_end_eff])
+        exit_dt_list[i_t] = "" if locals().get("unresumed_terminal") else str(dates_str_np[t_end_eff])
+        unresumed_terminal = False
         # Compute benchmark return over the EXACT matching holding span [t_entry, t_end_eff]
         # (so deferred suspension exits are measured against contemporaneous HSI return, not fixed 20d!)
         if (

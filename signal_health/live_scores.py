@@ -60,29 +60,28 @@ def append_live_scores(
     if part.empty:
         return None
 
+    from cn_data_hub import io as hub_io
+
     out_dir = Path(score_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = live_scores_path(strategy_id, out_dir)
 
-    if out_path.exists():
-        try:
+    with hub_io.StoreLock(out_dir, name=f".{strategy_id}_live_scores.lock", timeout_sec=60.0):
+        if out_path.exists():
+            # Fail-Closed on corrupt/unreadable existing history (NEVER silently overwrite & wipe!)
             old = pd.read_parquet(out_path)
             if "date" in old.columns:
                 old["date"] = pd.to_datetime(old["date"]).dt.normalize()
                 old = old[old["date"] != dt]
             combined = pd.concat([old, part], ignore_index=True) if not old.empty else part
-        except Exception:
+        else:
             combined = part
-    else:
-        combined = part
 
-    combined = combined.sort_values(["date", "symbol"]).drop_duplicates(
-        subset=["date", "symbol"], keep="last"
-    ).reset_index(drop=True)
+        combined = combined.sort_values(["date", "symbol"]).drop_duplicates(
+            subset=["date", "symbol"], keep="last"
+        ).reset_index(drop=True)
 
-    tmp_path = out_dir / f".{out_path.name}.{os.getpid()}.tmp"
-    combined.to_parquet(tmp_path, index=False)
-    os.replace(tmp_path, out_path)
+        hub_io.write_parquet_atomic(combined, out_path, index=False)
     return out_path
 
 

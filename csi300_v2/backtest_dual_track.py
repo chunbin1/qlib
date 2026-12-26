@@ -241,13 +241,10 @@ MAIN_ST_5PCT_END_DATE = pd.Timestamp("2026-07-06")
 
 
 def _board_limit_threshold(code: str, dt: pd.Timestamp, is_st: bool = False) -> float:
-    if code.startswith("SH68"):
-        return 0.195
-    if code.startswith("SZ30"):
-        return 0.195 if dt >= CHINEXT_20PCT_DATE else 0.095
-    if is_st and dt < MAIN_ST_5PCT_END_DATE:
-        return 0.045
-    return 0.095
+    from cn_data_hub.codes import daily_limit_ratio
+
+    ratio = daily_limit_ratio(code, trade_date=dt, is_st=is_st)
+    return 0.0 if ratio is None else max(0.0, float(ratio) - 0.005)
 
 
 def build_limit_thresh_matrix(
@@ -255,21 +252,21 @@ def build_limit_thresh_matrix(
     instruments: list[str],
     is_st_mat: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Build board- and ST-aware limit threshold matrix ``(T, N)``.
+    """Build board- and ST-aware limit threshold matrix ``(T, N)`` via canonical ``cn_data_hub.codes``."""
+    from cn_data_hub.codes import board as hub_board
 
-    Main Board (SH60/SZ00) ST stocks use 5% limit threshold (``0.045``) strictly before
-    ``2026-07-06`` and 10% (``0.095``) on/after ``2026-07-06``. STAR (SH68) uses 20%
-    (``0.195``), ChiNext (SZ30) uses 20% on/after ``2020-08-24``.
-    """
     T, N = len(cal), len(instruments)
     limit_thresh = np.full((T, N), 0.095, dtype=np.float64)
     pre_st_reform = np.asarray(cal < MAIN_ST_5PCT_END_DATE, dtype=bool)
     for j, code in enumerate(instruments):
-        if code.startswith("SH68"):
+        b = hub_board(code)
+        if b == "star":
             limit_thresh[:, j] = 0.195
-        elif code.startswith("SZ30"):
+        elif b == "chinext":
             limit_thresh[cal >= CHINEXT_20PCT_DATE, j] = 0.195
-        elif is_st_mat is not None and code.startswith(("SH60", "SZ00")):
+        elif b == "bj":
+            limit_thresh[:, j] = 0.295
+        elif is_st_mat is not None and b in ("main_sh", "main_sz"):
             st_5pct_mask = is_st_mat[:, j].astype(bool) & pre_st_reform
             limit_thresh[st_5pct_mask, j] = 0.045
     return limit_thresh
@@ -394,10 +391,10 @@ def load_market_data(
         mask = (cal >= s_dt) & (cal <= e_dt)
         in_universe[mask, j] = True
 
-    # Load Qlib OHLCV + VWAP for all historical CSI 300 stocks (unfiltered by active interval so held stocks leaving CSI 300 can still be priced/sold!)
+    # Load Qlib OHLCV + VWAP + factor for all historical CSI 300 stocks (unfiltered by active interval so held stocks leaving CSI 300 can still be priced/sold!)
     feats = D.features(
         instruments,
-        ["$open", "$high", "$low", "$close", "$vwap", "$volume"],
+        ["$open", "$high", "$low", "$close", "$vwap", "$volume", "$factor"],
         start_time=start_date,
         end_time=end_date,
     )
@@ -426,6 +423,13 @@ def load_market_data(
     vwap_px[d_idx[ok], i_idx[ok]] = feats["$vwap"].to_numpy(dtype=np.float64)[ok]
     vol_vals = feats["$volume"].to_numpy(dtype=np.float64)[ok]
     volume[d_idx[ok], i_idx[ok]] = np.where(np.isfinite(vol_vals), vol_vals, 0.0)
+    factor_mat = np.full((T, N), np.nan, dtype=np.float64)
+    if "$factor" in feats.columns:
+        fac_vals = feats["$factor"].to_numpy(dtype=np.float64)[ok]
+        factor_mat[d_idx[ok], i_idx[ok]] = np.where(np.isfinite(fac_vals) & (fac_vals > 0), fac_vals, 1.0)
+    else:
+        factor_mat[:] = 1.0
+    safe_fac = np.where(np.isfinite(factor_mat) & (factor_mat > 0), factor_mat, 1.0)
 
     # Compute previous valid close strictly before day t
     prev_close = np.full((T, N), np.nan, dtype=np.float64)
@@ -436,16 +440,16 @@ def load_market_data(
         last_c[valid_c] = close_px[t, valid_c]
 
     # Load PIT is_st matrix for Main Board 5% limit threshold (before 2026-07-06), fusing panels/is_st.parquet
-    # and Main Board one-word ±5% price fallback for uncovered codes (e.g. SH60* when only sz_change_name exists)
+    # and Main Board one-word ±5% price fallback using true unadjusted raw OHLC (adjusted / $factor)!
     is_st_mat = resolve_pit_is_st_matrix(
         cal,
         instruments,
         namechange_sources=namechange_sources,
         is_st_panel_path=is_st_panel_path,
-        raw_open=pd.DataFrame(open_px, index=cal, columns=instruments),
-        raw_high=pd.DataFrame(high_px, index=cal, columns=instruments),
-        raw_low=pd.DataFrame(low_px, index=cal, columns=instruments),
-        raw_close=pd.DataFrame(close_px, index=cal, columns=instruments),
+        raw_open=pd.DataFrame(open_px / safe_fac, index=cal, columns=instruments),
+        raw_high=pd.DataFrame(high_px / safe_fac, index=cal, columns=instruments),
+        raw_low=pd.DataFrame(low_px / safe_fac, index=cal, columns=instruments),
+        raw_close=pd.DataFrame(close_px / safe_fac, index=cal, columns=instruments),
     )
 
     # Board- and ST-aware limit threshold matrix (5% for Main Board ST before 2026-07-06)
@@ -675,7 +679,6 @@ def compute_regime_exposures(bench_regime: pd.DataFrame) -> dict[str, tuple[np.n
     ma120 = bench_regime["ma120"].to_numpy(dtype=np.float64)
     vol20 = bench_regime["vol20"].to_numpy(dtype=np.float64)
     breadth60 = bench_regime["breadth_ma60"].to_numpy(dtype=np.float64)
-    T = len(close)
 
     above_60 = close > ma60
     above_120 = close > ma120
