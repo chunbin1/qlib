@@ -226,7 +226,8 @@ def _lookup_profiles_batch(raw_dir: Path, symbols: Sequence[str]) -> dict[str, s
             str(r.symbol).strip().upper(): str(r.companyName or "").strip()
             for r in df.itertuples(index=False)
         }
-    except Exception:
+    except Exception as exc:
+        print(f"[score_single_ticker][WARN] failed to load company name map: {exc}", file=sys.stderr)
         return {}
 
 
@@ -481,7 +482,8 @@ def _lookup_profile(raw_dir: Path, sym: str) -> dict[str, Any]:
             "company_name": str(row.get("companyName") or "").strip(),
             "is_etf": bool(row.get("isEtf")) if pd.notna(row.get("isEtf")) else False,
         }
-    except Exception:
+    except Exception as exc:
+        print(f"[score_single_ticker][WARN] failed to load single ticker profile: {exc}", file=sys.stderr)
         return {"company_name": "", "is_etf": False}
 
 

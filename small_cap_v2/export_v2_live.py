@@ -52,6 +52,10 @@ from catboost import CatBoostRegressor
 from catboost.utils import get_gpu_device_count
 from scipy.stats import rankdata
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
 from small_cap_v2._export_v2_io import (
     ANCHOR_DATE,
     CAT_MODELS as CAT_MODELS,
@@ -384,7 +388,8 @@ def _assert_actual_live_gaps(
 def _detect_cuda_gpu() -> bool:
     try:
         return int(get_gpu_device_count()) > 0
-    except Exception:
+    except Exception as exc:
+        print(f"[export_v2_live][WARN] CUDA GPU probe failed: {exc}", file=sys.stderr)
         return False
 
 

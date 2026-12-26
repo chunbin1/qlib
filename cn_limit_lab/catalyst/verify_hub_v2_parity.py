@@ -24,14 +24,11 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import pandas as pd
 
-THIS_DIR = Path(__file__).resolve().parent
-if str(THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(THIS_DIR))
-REPO_ROOT = THIS_DIR.parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
-from catalyst_engine import (
+from cn_limit_lab.catalyst.catalyst_engine import (
     AccountSimConfig,
     CatalystStore,
     PortfolioConfig,
@@ -44,7 +41,7 @@ from catalyst_engine import (
     run_catalyst_lot_backtest,
 )
 from evaluate_catalyst_final import build_pure_rule_catalyst_score
-from hub_v2_loader import build_feature_workspace_from_hub, load_catalyst_store_from_hub
+from cn_limit_lab.catalyst.hub_v2_loader import build_feature_workspace_from_hub, load_catalyst_store_from_hub
 
 
 def _weekly_etf_choice(store: CatalystStore) -> pd.Series:

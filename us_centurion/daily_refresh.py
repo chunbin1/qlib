@@ -229,7 +229,8 @@ def _load_symbol_5m_day(
         return None
     try:
         bdf = pd.read_csv(p, usecols=["date", "open", "high", "low", "close", "volume"])
-    except Exception:
+    except Exception as exc:
+        print(f"[us_centurion][WARN] failed to read daily CSV {p}: {exc}", file=sys.stderr)
         return None
     if bdf.empty:
         return None
@@ -938,7 +939,8 @@ def _apex_cache_ready(expected_d: str, apex_cache: Path | None = None) -> bool:
             mx = pd.to_datetime(dates_s).max()
             if pd.isna(mx) or mx.strftime("%Y-%m-%d") < expected_d:
                 return False
-        except Exception:
+        except Exception as exc:
+            print(f"[us_centurion][WARN] failed to verify panel date freshness: {exc}", file=sys.stderr)
             return False
     return True
 

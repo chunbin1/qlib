@@ -19,11 +19,11 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import pandas as pd
 
-THIS_DIR = Path(__file__).resolve().parent
-if str(THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(THIS_DIR))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
 
-from catalyst_engine import build_feature_workspace, is_20cm_code, is_star_code, load_catalyst_store
+from cn_limit_lab.catalyst.catalyst_engine import build_feature_workspace, is_20cm_code, is_star_code, load_catalyst_store
 
 
 def main() -> None:

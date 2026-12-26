@@ -229,4 +229,41 @@ def test_qp3_20_stage5_pad_mask_consistent_and_export_v2_modularized() -> None:
     tree = ast.parse("\n".join(v2_lines))
     assert tree is not None
     assert (REPO_ROOT / "small_cap/README.md").is_file()
-    assert (REPO_ROOT / "daily_picker/README.md").is_file()
+    daily_readme = (REPO_ROOT / "daily_picker/README.md").read_text(encoding="utf-8")
+    assert len(daily_readme.splitlines()) >= 100
+    assert "V1 生产兼容层" in daily_readme
+
+
+def test_cr49_standalone_export_v2_cli_skip_fetch_and_catalyst_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR #49: export_v2_live.py runs standalone, retrain_v2.sh ships _export_v2_io.py, skip_fetch=True stays offline, no catalyst sys.path.insert(0)."""
+    # 1. Standalone CLI invocation of small_cap_v2/export_v2_live.py --help must succeed
+    env = {**os.environ, "KMP_DUPLICATE_LIB_OK": "TRUE", "OMP_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "small_cap_v2/export_v2_live.py"), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"export_v2_live.py --help failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+    assert "_export_v2_io.py" in (REPO_ROOT / "small_cap_v2/retrain_v2.sh").read_text(encoding="utf-8")
+
+    # 2. small_cap/micro_recommend.py load_stock_names(..., skip_fetch=True) must NOT touch akshare
+    micro_rec = _load_module("micro_recommend_cr49", "small_cap/micro_recommend.py")
+    monkeypatch.setitem(sys.modules, "akshare", None)  # would raise ImportError if touched
+    assert micro_rec.load_stock_names(names_path=tmp_path / "missing.json", skip_fetch=True) == {}
+
+    # 3. Zero THIS_DIR/CAT_CODE sys.path.insert(0) in cn_limit_lab/catalyst/ & audit_catalyst.py
+    for rel in (
+        "cn_limit_lab/catalyst/hub_v2_loader.py",
+        "cn_limit_lab/catalyst/evaluate_catalyst_final.py",
+        "cn_limit_lab/catalyst/build_catalyst_colab_dataset.py",
+        "cn_limit_lab/catalyst/run_catalyst_experiments.py",
+        "cn_limit_lab/catalyst/verify_hub_v2_parity.py",
+        "cn_limit_lab/audit/audit_catalyst.py",
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "sys.path.insert(0" not in src, f"Residual sys.path.insert(0) in {rel}"

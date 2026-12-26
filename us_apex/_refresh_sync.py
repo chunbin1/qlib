@@ -227,7 +227,8 @@ def _cache_ready_for(
             mx = pd.to_datetime(dates_s).max()
             if pd.isna(mx) or mx.strftime("%Y-%m-%d") < expected_date:
                 return False
-        except Exception:
+        except Exception as exc:
+            print(f"[us_apex][WARN] failed to check cached parquet freshness: {exc}", file=sys.stderr)
             return False
     return True
 
@@ -312,7 +313,8 @@ def _fast_last_ymd(path: Path, fallback_reader=None) -> str:
         try:
             bars = fallback_reader(path)
             return bars[-1].date[:8] if bars else ""
-        except Exception:
+        except Exception as exc:
+            print(f"[us_apex][WARN] fallback bar reader failed for {path}: {exc}", file=sys.stderr)
             return ""
     return ""
 
@@ -691,7 +693,8 @@ def _candidate_etf_csv_paths(sym: str, cbq_data_dir: Path) -> list[Path]:
 def _load_clean_etf_daily_df(path: Path) -> pd.DataFrame | None:
     try:
         df = pd.read_csv(path)
-    except Exception:
+    except Exception as exc:
+        print(f"[us_apex][WARN] failed to read ETF daily CSV {path}: {exc}", file=sys.stderr)
         return None
     if df.empty or "date" not in df.columns:
         return None

@@ -50,6 +50,7 @@ def load_stock_names(
                 return {str(k).upper(): str(v).strip() for k, v in data.items() if v}
         except Exception as exc:
             print(f"[WARN] failed to read local stock names cache {path}: {exc}", file=sys.stderr)
+    if skip_fetch:
         return {}
     try:
         import akshare as ak

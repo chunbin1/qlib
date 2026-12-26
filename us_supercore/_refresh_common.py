@@ -406,7 +406,8 @@ def _sync_model_meta_dates(
         return
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        print(f"[us_supercore][WARN] failed to read meta file {meta_p}: {exc}", file=sys.stderr)
         return
     if not isinstance(meta, dict):
         return

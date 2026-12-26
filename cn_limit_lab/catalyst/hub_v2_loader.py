@@ -24,9 +24,6 @@ import pyarrow as pa
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
-THIS_DIR = Path(__file__).resolve().parent
-if str(THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(THIS_DIR))
 
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.catalyst.catalyst_engine import (

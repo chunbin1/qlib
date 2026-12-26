@@ -259,7 +259,8 @@ def _models_need_retrain(force: bool) -> bool:
         else:
             now_dt = datetime.now()
         return (now_dt - trained_at) > timedelta(days=RETRAIN_MAX_DAYS)
-    except Exception:
+    except Exception as exc:
+        print(f"[us_apex][WARN] failed to parse trained_at timestamp; treating model as stale: {exc}", file=sys.stderr)
         return True
 
 
@@ -370,7 +371,8 @@ def _read_lock_meta(lock_fh) -> dict[str, Any] | None:
             return None
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except Exception as exc:
+        print(f"[us_apex][WARN] failed to parse JSON payload: {exc}", file=sys.stderr)
         return None
 
 

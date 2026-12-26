@@ -29,12 +29,12 @@ ML_CACHE = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
 RAW_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
 OUT_JSON = Path("~/.qlib/cn_limit_lab_cache/audit/audit_catalyst.json").expanduser()
 
-sys.path.insert(0, str(REPO / "cn_limit_lab/audit"))
-sys.path.insert(0, str(CAT_CODE))
+if str(REPO) not in sys.path:
+    sys.path.append(str(REPO))
 
-import audit_utils as au
-import catalyst_engine as ce
-import evaluate_catalyst_final as ecf
+from cn_limit_lab.audit import audit_utils as au
+from cn_limit_lab.catalyst import catalyst_engine as ce
+from cn_limit_lab.catalyst import evaluate_catalyst_final as ecf
 
 
 def scan_security() -> dict[str, Any]:

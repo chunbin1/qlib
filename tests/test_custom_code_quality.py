@@ -123,12 +123,17 @@ def test_production_scripts_have_no_silent_broad_except() -> None:
                 continue
             if not _is_broad_exception(node.type):
                 continue
-            if len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Continue)):
-                action = "pass" if isinstance(node.body[0], ast.Pass) else "continue"
+            if len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Continue, ast.Return)):
+                if isinstance(node.body[0], ast.Pass):
+                    action = "pass"
+                elif isinstance(node.body[0], ast.Continue):
+                    action = "continue"
+                else:
+                    action = f"return ({ast.unparse(node.body[0])})"
                 violations.append(f"{rel}:{node.lineno}: silent broad except -> {action}")
 
     assert not violations, (
-        "Silent broad `except (Exception|BaseException): pass|continue` found in production scripts:\n"
+        "Silent broad `except (Exception|BaseException): pass|continue|return` found in production scripts:\n"
         + "\n".join(violations)
     )
 

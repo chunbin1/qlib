@@ -141,7 +141,7 @@ if [[ "$PREFER_COLAB" != "1" && "${CBQ_DISABLE_REMOTE_GPU:-0}" != "1" ]] && ssh 
   fi
 
   ssh "${SSH_OPTS[@]}" win-gpu "rm -rf $REMOTE_TMP && mkdir -p $REMOTE_TMP/data $REMOTE_TMP/out ~/code/qlib/small_cap_v2"
-  scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR/export_v2_live.py" "win-gpu:~/code/qlib/small_cap_v2/export_v2_live.py"
+  scp -q "${SSH_OPTS[@]}" "$SCRIPT_DIR/export_v2_live.py" "$SCRIPT_DIR/_export_v2_io.py" "win-gpu:~/code/qlib/small_cap_v2/"
   scp -q "${SSH_OPTS[@]}" \
     "$DATA_DIR/small_cap_v2_dataset.parquet" \
     "$DATA_DIR/small_cap_v2_meta.json" \

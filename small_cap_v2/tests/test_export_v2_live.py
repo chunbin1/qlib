@@ -93,25 +93,31 @@ def _make_synthetic_panels(n_days: int = 220, n_stocks: int = 35, seed: int = 7)
 
 
 def test_export_v2_live_qlib_free_standalone_imports() -> None:
-    """Verify export_v2_live.py has ZERO qlib/torch imports and only allowed standalone dependencies."""
+    """Verify export_v2_live.py & _export_v2_io.py have ZERO qlib/torch imports and only allowed standalone dependencies."""
     allowed_third_party = {"numpy", "pandas", "pyarrow", "scipy", "lightgbm", "catboost", "cn_data_hub"}
     allowed_all = set(sys.stdlib_module_names) | allowed_third_party
+    io_path = EXPORT_PATH.parent / "_export_v2_io.py"
+    assert io_path.is_file()
 
-    tree = ast.parse(EXPORT_PATH.read_text(encoding="utf-8"))
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                found.add(a.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, "Relative imports forbidden in standalone export_v2_live.py"
-            if node.module:
-                found.add(node.module.split(".")[0])
+    for target_path in (EXPORT_PATH, io_path):
+        tree = ast.parse(target_path.read_text(encoding="utf-8"))
+        found: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    found.add(a.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                assert node.level == 0, f"Relative imports forbidden in standalone {target_path.name}"
+                if node.module:
+                    # Allow only internal split submodule small_cap_v2._export_v2_io
+                    if target_path == EXPORT_PATH and node.module == "small_cap_v2._export_v2_io":
+                        continue
+                    found.add(node.module.split(".")[0])
 
-    forbidden = found - allowed_all
-    assert not forbidden, f"Forbidden imports in export_v2_live.py: {sorted(forbidden)}"
-    assert "qlib" not in found
-    assert "torch" not in found
+        forbidden = found - allowed_all
+        assert not forbidden, f"Forbidden imports in {target_path.name}: {sorted(forbidden)}"
+        assert "qlib" not in found
+        assert "torch" not in found
 
 
 def test_base42_feature_parity_vs_build_dataset_synthetic() -> None:
