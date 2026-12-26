@@ -46,6 +46,10 @@ DEFAULT_US_HUB_ROOT = Path(
 ).expanduser()
 
 EMBARGO_TD = 42  # H=40 open-to-open forward label -> strict >= 42 trading-day embargo
+EMBARGO_TD_H10 = 12  # H=10 open-to-open forward label -> strict >= 12 trading-day embargo
+HORIZON_TD_H40 = 40
+HORIZON_TD_H10 = 10
+MASTER_5S_SEEDS: tuple[int, ...] = (42, 1042, 2042, 3042, 4042)
 TRAIN_START_DATE = "2015-06-01"
 
 
@@ -194,12 +198,15 @@ def train_us_apex_live_fold_local(
     *,
     backend_label: str = "local-cuda",
     embargo_td: int = EMBARGO_TD,
+    embargo_td_h10: int = EMBARGO_TD_H10,
     n_jobs: int = 8,
     epochs: int = 20,
+    seeds_5s: Sequence[int] = MASTER_5S_SEEDS,
 ) -> dict[str, Any]:
-    """Train US Apex live fold (LGB_Mono, Cat_Mono, ablations, MASTER-FactorGate) locally on CUDA/CPU."""
+    """Train US Apex live fold (LGB_Mono, Cat_Mono, ablations, MASTER-FactorGate 1s + 5s H40/H10)."""
     import lightgbm as lgb
     from catboost import CatBoostRegressor
+    import pyarrow.parquet as pq
     import torch
     import torch.nn as nn
 
@@ -207,14 +214,23 @@ def train_us_apex_live_fold_local(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[US-Apex:{backend_label}] Loading panel={panel_path.name} (device={device})", flush=True)
 
-    need_cols = list(dict.fromkeys(["date", "symbol", "fwd_open_40", "fwd_open_1", "vol_20d", "log_dv_20d", *FEATS_16]))
+    avail_cols = set(pq.ParquetFile(panel_path).schema.names)
+    if "fwd_open_10" not in avail_cols:
+        raise ValueError(f"Panel {panel_path} missing required `fwd_open_10` column for master_h10_5s.pt")
+    need_cols = list(
+        dict.fromkeys(
+            ["date", "symbol", "fwd_open_40", "fwd_open_10", "fwd_open_1", "vol_20d", "log_dv_20d", *FEATS_16]
+        )
+    )
     df = pd.read_parquet(panel_path, columns=need_cols)
     df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
     df = df[df["date"] >= pd.Timestamp(TRAIN_START_DATE)].sort_values(["date", "symbol"]).reset_index(drop=True)
 
     all_dates = pd.DatetimeIndex(np.sort(df["date"].unique()))
     cutoffs = compute_dynamic_apex_cutoff(all_dates, embargo_td=embargo_td)
+    cutoffs_h10 = compute_dynamic_apex_cutoff(all_dates, embargo_td=embargo_td_h10)
     train_end_ts = pd.Timestamp(cutoffs["train_end"])
+    train_end_h10_ts = pd.Timestamp(cutoffs_h10["train_end"])
 
     # 1) Monotone Trees (LGB_Mono, Cat_Mono, LGB_NoFB, LGB_No5m) — exact parity with 04_train_monotone_qlib.py
     df_norm = _cs_rank_norm(df, FEATS_16)
@@ -301,12 +317,13 @@ def train_us_apex_live_fold_local(
     mkt_z = ((m_df - m_df.expanding(20).mean()) / (m_df.expanding(20).std().replace(0, 1.0) + 1e-6)).clip(-3.0, 3.0).fillna(0.0).to_numpy(dtype=np.float32)
 
     m_feats = [f for f, _ in MASTER_SPEC_12]
-    df_m = df[["date", "symbol", "fwd_open_40", *m_feats]].copy()
+    df_m = df[["date", "symbol", "fwd_open_40", "fwd_open_10", *m_feats]].copy()
     for c, sgn in MASTER_SPEC_12:
         rk = df_m.groupby("date")[c].rank(pct=True)
         df_m[c] = ((rk * 2.0 - 1.0) * sgn).fillna(0.0).astype(np.float32)
 
-    df_m["y_ex"] = build_cs_excess_target(df_m, col="fwd_open_40", clip_bound=0.40)
+    df_m["y_ex_h40"] = build_cs_excess_target(df_m, col="fwd_open_40", clip_bound=0.40)
+    df_m["y_ex_h10"] = build_cs_excess_target(df_m, col="fwd_open_10", clip_bound=0.25)
 
     syms = np.sort(df_m["symbol"].unique())
     T, N, F = len(all_dates), len(syms), len(m_feats)
@@ -314,68 +331,140 @@ def train_us_apex_live_fold_local(
     si = pd.Index(syms).get_indexer(df_m["symbol"])
 
     X_grid = np.zeros((T, N, F), dtype=np.float32)
-    Y_grid = np.zeros((T, N), dtype=np.float32)
-    V_grid = np.zeros((T, N), dtype=bool)
-
+    A_grid = np.zeros((T, N), dtype=bool)
     X_grid[ti, si] = df_m[m_feats].to_numpy(dtype=np.float32)
-    y_vals = df_m["y_ex"].to_numpy(dtype=np.float32)
-    V_grid[ti, si] = np.isfinite(y_vals)
-    Y_grid[ti, si] = np.nan_to_num(y_vals, nan=0.0)
+    A_grid[ti, si] = True
 
-    train_end_idx = int(all_dates.get_loc(train_end_ts))
-    all_tr_t = [t for t in range(train_end_idx + 1) if int(V_grid[t].sum()) >= 50]
-    if len(all_tr_t) < 120:
-        raise ValueError(f"Insufficient valid MASTER-FactorGate training days ({len(all_tr_t)})")
-    tr_days, va_days = split_train_val_with_embargo(all_tr_t, embargo_td=EMBARGO_TD, horizon_td=40)
-
-    torch.manual_seed(42)
-    np.random.seed(42)
-    model = MASTERFactorGateNet(d_feat=F, d_mkt=len(mkt_cols)).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=2e-3)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     X_t = torch.from_numpy(X_grid).float().to(device)
-    Y_t = torch.from_numpy(Y_grid).float().to(device)
-    V_t = torch.from_numpy(V_grid).to(device)
+    A_t = torch.from_numpy(A_grid).to(device)
     M_t = torch.from_numpy(mkt_z).float().to(device)
 
-    best_val = float("inf")
-    best_state = None
-    bad_ep = 0
-    for _ep in range(epochs):
-        model.train()
-        perm = np.random.permutation(tr_days)
-        for i in range(0, len(perm), 64):
-            b = torch.tensor(perm[i : i + 64], device=device)
-            opt.zero_grad()
-            sc = model(X_t[b], M_t[b], ~V_t[b])
-            loss = batched_topk_ic_loss(sc, Y_t[b], V_t[b])
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
-        sched.step()
+    seed_list = [int(s) for s in seeds_5s]
+    if len(seed_list) < 2:
+        raise ValueError(f"seeds_5s must contain >= 2 distinct seeds, got {seed_list}")
 
-        model.eval()
-        with torch.inference_mode():
-            vb = torch.tensor(va_days, device=device)
-            vsc = model(X_t[vb], M_t[vb], ~V_t[vb])
-            v_loss = float(batched_topk_ic_loss(vsc, Y_t[vb], V_t[vb]).item())
-        if v_loss < best_val:
-            best_val = v_loss
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    def _assert_state_finite(sd: dict[str, torch.Tensor], tag: str) -> None:
+        for k, v in sd.items():
+            if torch.is_tensor(v) and v.is_floating_point() and not torch.isfinite(v).all():
+                raise RuntimeError(f"Non-finite weight tensor in {tag}:{k}")
+
+    def _train_master_multi_seed(
+        y_col: str,
+        cutoff_ts: pd.Timestamp,
+        *,
+        horizon_td: int,
+        emb_td: int,
+        tag: str,
+    ) -> tuple[list[dict[str, torch.Tensor]], list[float]]:
+        y_grid = np.zeros((T, N), dtype=np.float32)
+        v_grid = np.zeros((T, N), dtype=bool)
+        y_vals = df_m[y_col].to_numpy(dtype=np.float32)
+        v_grid[ti, si] = np.isfinite(y_vals)
+        y_grid[ti, si] = np.nan_to_num(y_vals, nan=0.0)
+
+        end_idx = int(all_dates.get_loc(cutoff_ts))
+        all_tr_t = [t for t in range(end_idx + 1) if int(v_grid[t].sum()) >= 50]
+        if len(all_tr_t) < 120:
+            raise ValueError(f"Insufficient valid MASTER-FactorGate training days for {tag} ({len(all_tr_t)})")
+        tr_days, va_days = split_train_val_with_embargo(all_tr_t, embargo_td=emb_td, horizon_td=horizon_td)
+
+        Y_t = torch.from_numpy(y_grid).float().to(device)
+        V_t = torch.from_numpy(v_grid).to(device)
+        vb = torch.tensor(va_days, device=device)
+
+        states: list[dict[str, torch.Tensor]] = []
+        val_losses: list[float] = []
+        for sd_val in seed_list:
+            torch.manual_seed(sd_val)
+            np.random.seed(sd_val)
+            model = MASTERFactorGateNet(d_feat=F, d_mkt=len(mkt_cols)).to(device)
+            opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=2e-3)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+
+            best_val = float("inf")
+            best_state: dict[str, torch.Tensor] | None = None
             bad_ep = 0
-        else:
-            bad_ep += 1
-            if bad_ep >= 5:
-                break
+            for _ep in range(epochs):
+                model.train()
+                perm = np.random.permutation(tr_days)
+                for i in range(0, len(perm), 64):
+                    b = torch.tensor(perm[i : i + 64], device=device)
+                    opt.zero_grad()
+                    sc = model(X_t[b], M_t[b], ~A_t[b])
+                    loss = batched_topk_ic_loss(sc, Y_t[b], V_t[b])
+                    if not torch.isfinite(loss):
+                        raise RuntimeError(f"Non-finite loss in {tag} seed={sd_val}")
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+                sched.step()
+
+                model.eval()
+                with torch.inference_mode():
+                    vsc = model(X_t[vb], M_t[vb], ~A_t[vb])
+                    v_loss = float(batched_topk_ic_loss(vsc, Y_t[vb], V_t[vb]).item())
+                if np.isfinite(v_loss) and v_loss < best_val:
+                    best_val = v_loss
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    bad_ep = 0
+                else:
+                    bad_ep += 1
+                    if bad_ep >= 5:
+                        break
+
+            final_sd = best_state if best_state is not None else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            _assert_state_finite(final_sd, f"{tag}_s{sd_val}")
+            states.append(final_sd)
+            val_losses.append(round(float(best_val), 5))
+            print(f"[US-Apex:{backend_label}] {tag} seed={sd_val} done: val_loss={best_val:.5f}", flush=True)
+        return states, val_losses
+
+    h40_states, h40_vlosses = _train_master_multi_seed(
+        "y_ex_h40", train_end_ts, horizon_td=HORIZON_TD_H40, emb_td=int(cutoffs["embargo_td"]), tag="master_h40_5s"
+    )
+    h10_states, h10_vlosses = _train_master_multi_seed(
+        "y_ex_h10", train_end_h10_ts, horizon_td=HORIZON_TD_H10, emb_td=int(cutoffs_h10["embargo_td"]), tag="master_h10_5s"
+    )
+    best_val = h40_vlosses[0]
 
     trained_at_iso = datetime.now(timezone.utc).isoformat()
     ckpt = {
-        "state_dict": best_state if best_state is not None else {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
+        "state_dict": h40_states[0],
         "mono_spec": MASTER_SPEC_12,
         "mkt_cols": mkt_cols,
+        "horizon_td": HORIZON_TD_H40,
+        "embargo_td": int(cutoffs["embargo_td"]),
         "train_start_date": TRAIN_START_DATE,
         "fold_start": cutoffs["latest_date"],
         "train_end_date": cutoffs["train_end"],
+        "trained_at": trained_at_iso,
+        "backend": backend_label,
+    }
+    ckpt_h40_5s = {
+        "state_dicts": h40_states,
+        "state_dict": h40_states[0],
+        "seeds": seed_list,
+        "mono_spec": MASTER_SPEC_12,
+        "mkt_cols": mkt_cols,
+        "horizon_td": HORIZON_TD_H40,
+        "embargo_td": int(cutoffs["embargo_td"]),
+        "train_start_date": TRAIN_START_DATE,
+        "fold_start": cutoffs["latest_date"],
+        "train_end_date": cutoffs["train_end"],
+        "trained_at": trained_at_iso,
+        "backend": backend_label,
+    }
+    ckpt_h10_5s = {
+        "state_dicts": h10_states,
+        "state_dict": h10_states[0],
+        "seeds": seed_list,
+        "mono_spec": MASTER_SPEC_12,
+        "mkt_cols": mkt_cols,
+        "horizon_td": HORIZON_TD_H10,
+        "embargo_td": int(cutoffs_h10["embargo_td"]),
+        "train_start_date": TRAIN_START_DATE,
+        "fold_start": cutoffs_h10["latest_date"],
+        "train_end_date": cutoffs_h10["train_end"],
         "trained_at": trained_at_iso,
         "backend": backend_label,
     }
@@ -387,25 +476,41 @@ def train_us_apex_live_fold_local(
         "fold_start": cutoffs["latest_date"],
         "train_end": cutoffs["train_end"],
         "train_end_date": cutoffs["train_end"],
+        "train_end_h10": cutoffs_h10["train_end"],
         "latest_date": cutoffs["latest_date"],
         "embargo_td": cutoffs["embargo_td"],
+        "embargo_td_h10": cutoffs_h10["embargo_td"],
         "backend": backend_label,
         "trained_at": trained_at_iso,
     }
     live_meta = {
-        "schema_version": "us_apex_live_v1",
+        "schema_version": "us_apex_live_v2",
         "strategy_key": "us_apex",
         "trained_at": trained_at_iso,
         "train_start": cutoffs["train_start"],
         "train_end": cutoffs["train_end"],
         "train_end_date": cutoffs["train_end"],
+        "train_end_h10": cutoffs_h10["train_end"],
         "latest_date": cutoffs["latest_date"],
         "embargo_td": cutoffs["embargo_td"],
+        "embargo_td_h10": cutoffs_h10["embargo_td"],
+        "seeds_5s": seed_list,
         "backend": backend_label,
         "device": str(device),
         "val_loss_master_gate": round(best_val, 5),
+        "val_loss_master_h40_5s": h40_vlosses,
+        "val_loss_master_h10_5s": h10_vlosses,
         "elapsed_sec": round(time.time() - t0, 2),
-        "artifacts": ["lgb_mono.txt", "cat_mono.cbm", "lgb_nofb.txt", "lgb_no5m.txt", "master_gate.pt", "trees_meta.json"],
+        "artifacts": [
+            "lgb_mono.txt",
+            "cat_mono.cbm",
+            "lgb_nofb.txt",
+            "lgb_no5m.txt",
+            "master_gate.pt",
+            "master_h40_5s.pt",
+            "master_h10_5s.pt",
+            "trees_meta.json",
+        ],
     }
 
     # Atomic stage -> install
@@ -417,6 +522,8 @@ def train_us_apex_live_fold_local(
         ("lgb_nofb.txt", lambda p: m_nf.booster_.save_model(str(p))),
         ("lgb_no5m.txt", lambda p: m_n5.booster_.save_model(str(p))),
         ("master_gate.pt", lambda p: torch.save(ckpt, p)),
+        ("master_h40_5s.pt", lambda p: torch.save(ckpt_h40_5s, p)),
+        ("master_h10_5s.pt", lambda p: torch.save(ckpt_h10_5s, p)),
         ("trees_meta.json", lambda p: p.write_text(json.dumps(trees_meta, ensure_ascii=False, indent=2), encoding="utf-8")),
         ("us_apex_live_meta.json", lambda p: p.write_text(json.dumps(live_meta, ensure_ascii=False, indent=2), encoding="utf-8")),
     ):
@@ -532,12 +639,31 @@ def run_us_apex_on_colab_auto(
         with tarfile.open(out_tar, "r:gz") as tf:
             tf.extractall(extracted)
 
-        req_weights = ("lgb_mono.txt", "cat_mono.cbm", "lgb_nofb.txt", "lgb_no5m.txt", "master_gate.pt")
+        req_weights = (
+            "lgb_mono.txt",
+            "cat_mono.cbm",
+            "lgb_nofb.txt",
+            "lgb_no5m.txt",
+            "master_gate.pt",
+            "master_h40_5s.pt",
+            "master_h10_5s.pt",
+        )
         req_metas = ("trees_meta.json", "us_apex_live_meta.json")
         for req in (*req_weights, *req_metas):
             fp = extracted / req
             if not fp.is_file() or fp.stat().st_size == 0:
                 raise RuntimeError(f"Missing or empty US Apex artifact from Colab: {req}")
+
+        # Verify every downloaded PyTorch checkpoint is finite & multi-seed before atomic install
+        from us_supercore._refresh_common import verify_pt_checkpoint_finite
+        import torch
+
+        for pt_name in ("master_gate.pt", "master_h40_5s.pt", "master_h10_5s.pt"):
+            verify_pt_checkpoint_finite(extracted / pt_name)
+        for multi_name in ("master_h40_5s.pt", "master_h10_5s.pt"):
+            bundle = torch.load(extracted / multi_name, map_location="cpu", weights_only=False)
+            if len(bundle.get("state_dicts") or []) < 5:
+                raise RuntimeError(f"Downloaded {multi_name} has fewer than 5 seed state_dicts!")
 
         out_dir.mkdir(parents=True, exist_ok=True)
         install_order = [

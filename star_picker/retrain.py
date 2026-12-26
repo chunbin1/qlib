@@ -76,7 +76,7 @@ def _init_qlib() -> None:
         if repo_str not in sys.path:
             sys.path.append(repo_str)
 
-    qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN)
+    qlib.init(provider_uri=str(QLIB_DATA_DIR), region=REG_CN, kernels=1)
 
 
 def compute_strict_splits() -> dict[str, str | int]:
@@ -127,7 +127,9 @@ def _mirror_models(models_dir: Path) -> None:
 
 
 def train_lgb_models(splits: dict[str, Any], out_dir: Path, *, device_label: str = "local-cpu") -> dict[str, Any]:
-    sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
+    dp_dir = str(REPO_ROOT / "daily_picker")
+    if dp_dir not in sys.path:
+        sys.path.append(dp_dir)
     import train_star_lgb_experiments as lgb_exp
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -425,7 +427,7 @@ try:
     # 1. lgb_dual20_pure_5d
     t1 = time.time()
     dates = pd.to_datetime(dual_df["date"])
-    is_star = dual_df["code"].astype(str).str.upper().str.startswith("SH688")
+    is_star = dual_df["code"].astype(str).str.upper().str.startswith(("SH688", "SH689"))
     tr_m = (dates >= pd.Timestamp(splits["train_start_dual20"])) & (dates <= pd.Timestamp(splits["train_end"])) & dual_df["Y_5D_RANK"].notna()
     va_m = (dates >= pd.Timestamp(splits["valid_start"])) & (dates <= pd.Timestamp(splits["valid_end"])) & dual_df["Y_5D_RANK"].notna() & is_star
 
@@ -509,7 +511,9 @@ def train_star_on_colab_auto(
         colab_upload_bytes_parallel,
     )
 
-    sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
+    dp_dir = str(REPO_ROOT / "daily_picker")
+    if dp_dir not in sys.path:
+        sys.path.append(dp_dir)
     import train_star_lgb_experiments as lgb_exp
 
     t0 = time.time()
