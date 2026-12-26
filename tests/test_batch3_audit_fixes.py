@@ -253,8 +253,9 @@ def test_cr49_standalone_export_v2_cli_skip_fetch_and_catalyst_imports(
 
     # 2. small_cap/micro_recommend.py load_stock_names(..., skip_fetch=True) must NOT touch akshare
     micro_rec = _load_module("micro_recommend_cr49", "small_cap/micro_recommend.py")
-    monkeypatch.setitem(sys.modules, "akshare", None)  # would raise ImportError if touched
-    assert micro_rec.load_stock_names(names_path=tmp_path / "missing.json", skip_fetch=True) == {}
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "akshare", None)  # would raise ImportError if touched
+        assert micro_rec.load_stock_names(names_path=tmp_path / "missing.json", skip_fetch=True) == {}
 
     # 3. Zero THIS_DIR/CAT_CODE sys.path.insert(0) in cn_limit_lab/catalyst/ & audit_catalyst.py
     for rel in (
@@ -264,6 +265,18 @@ def test_cr49_standalone_export_v2_cli_skip_fetch_and_catalyst_imports(
         "cn_limit_lab/catalyst/run_catalyst_experiments.py",
         "cn_limit_lab/catalyst/verify_hub_v2_parity.py",
         "cn_limit_lab/audit/audit_catalyst.py",
+        "cn_limit_lab/audit/audit_t0_multi_t3.py",
     ):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "sys.path.insert(0" not in src, f"Residual sys.path.insert(0) in {rel}"
+
+    # 4. CR #52: Full package import sweep across cn_limit_lab/{catalyst,micro_limit,t0_multi,audit}/*.py (zero ModuleNotFoundError)
+    import importlib
+
+    for subpkg in ("catalyst", "micro_limit", "t0_multi", "audit"):
+        for py_file in sorted((REPO_ROOT / "cn_limit_lab" / subpkg).glob("*.py")):
+            if py_file.stem == "__init__":
+                continue
+            mod_name = f"cn_limit_lab.{subpkg}.{py_file.stem}"
+            mod = importlib.import_module(mod_name)
+            assert mod is not None

@@ -28,8 +28,13 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 import numpy as np
 import pandas as pd
 
-from hub_v2_loader import load_fast_market_store_from_hub
-from micro_limit_engine import (
+import sys
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
+from cn_limit_lab.micro_limit.hub_v2_loader import load_fast_market_store_from_hub
+from cn_limit_lab.micro_limit.micro_limit_engine import (
     AccountSimConfig,
     FastMarketStore,
     PortfolioSpec,
@@ -41,9 +46,9 @@ from micro_limit_engine import (
     precompute_daily_orders,
     run_account_lot_sim,
 )
-from run_axis_a_rules import build_rule_family_signals
-from run_axis_b_hybrid import pivot_pred_col
-from run_axis_c_asymmetry import build_causal_etf_sleeve_weights, overlay_twostage_panic_vbottom
+from cn_limit_lab.micro_limit.run_axis_a_rules import build_rule_family_signals
+from cn_limit_lab.micro_limit.run_axis_b_hybrid import pivot_pred_col
+from cn_limit_lab.micro_limit.run_axis_c_asymmetry import build_causal_etf_sleeve_weights, overlay_twostage_panic_vbottom
 
 
 def _compare_numeric_arrays(a: np.ndarray, b: np.ndarray) -> dict[str, Any]:

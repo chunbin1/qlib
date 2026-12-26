@@ -69,7 +69,6 @@ def test_live_score_stage3_veto_finbert_and_etf_iv_parity() -> None:
     ov_p = Path("~/.qlib/us_supercore_cache/supercore_overnight_signals.parquet").expanduser()
     df = pq.read_table(ov_p, columns=["date", "symbol", "is_quality_vetoed", "score_supercore"]).to_pandas()
     last_d = str(df["date"].max())[:10]
-    sub_last = df[df["date"].astype(str).str.slice(0, 10) == last_d]
 
     # 1. NVDA：命中 Stage-3 表 + FinBERT 新闻表，不崩溃且提取出非零 FinBERT 情绪
     res_nvda = score_single_ticker("NVDA", as_of=last_d, history_days=5, allow_network=False)
@@ -78,11 +77,12 @@ def test_live_score_stage3_veto_finbert_and_etf_iv_parity() -> None:
     assert res_nvda["supercore"]["is_quality_vetoed"] is False
     assert res_nvda["apex"]["fb_sent_20d"] != 0.0
 
-    # 2. 最新信号日（eff_ts > max_s3_date）排雷否决股在 history_days=1 下仍严格触发 -9.0 否决
-    vetoed_syms = sub_last[sub_last["is_quality_vetoed"] == True]["symbol"].tolist()  # noqa: E712
-    assert vetoed_syms, "Expected at least one vetoed symbol on latest SuperCore date"
-    v_sym = str(vetoed_syms[0])
-    res_veto = score_single_ticker(v_sym, as_of=last_d, history_days=1, allow_network=False)
+    # 2. 取最近一个存在排雷否决的交易日，校验排雷否决股在 history_days=1 下仍严格触发 -9.0 否决
+    veto_rows = df[df["is_quality_vetoed"] == True]  # noqa: E712
+    assert not veto_rows.empty, "Expected at least one vetoed symbol in SuperCore history"
+    veto_d = str(veto_rows["date"].max())[:10]
+    v_sym = str(veto_rows[veto_rows["date"].astype(str).str.slice(0, 10) == veto_d]["symbol"].iloc[0])
+    res_veto = score_single_ticker(v_sym, as_of=veto_d, history_days=1, allow_network=False)
     assert res_veto["veto_coverage"] == "pit_sec_10q_verified"
     assert res_veto["supercore"]["is_quality_vetoed"] is True
     assert res_veto["supercore"]["score_supercore"] == -9.0

@@ -219,7 +219,7 @@ def run_hithink_5y_ths_industry_track(store: CatalystStore, fw: dict[str, Any], 
     # Project onto 5,464 stocks; for 243 delisted stocks missing from 2026 THS snapshot, seamlessly fallback
     # to their causal PIT `yjbb` industry percentile so delisted stocks suffer ZERO exclusion survivorship!
     pit_rk_pct = cs_rank_pct(fw["stock_ind_score"], fw["hygiene"])
-    from evaluate_catalyst_final import resolve_ths_static_industry_valid_from
+    from cn_limit_lab.catalyst.evaluate_catalyst_final import resolve_ths_static_industry_valid_from
 
     valid_from_ts = resolve_ths_static_industry_valid_from(hdir)
     valid_gate_mask = cal >= valid_from_ts
@@ -290,7 +290,7 @@ def run_hithink_morning_auction_track(
     stat_path = hdir / "hithink_limit_stats_202512_202612.parquet"
     bench_path = hdir / "hithink_auction_bench_2024_2026.parquet"
 
-    from catalyst_engine import load_m5_c_0935_panel
+    from cn_limit_lab.catalyst.catalyst_engine import load_m5_c_0935_panel
 
     cal = store.cal
     codes = store.codes

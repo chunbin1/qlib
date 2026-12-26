@@ -17,7 +17,12 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 
-from micro_limit_engine import (
+import sys
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
+from cn_limit_lab.micro_limit.micro_limit_engine import (
     AccountSimConfig,
     PortfolioSpec,
     build_eligibility_and_pools,
@@ -26,7 +31,7 @@ from micro_limit_engine import (
     precompute_daily_orders,
     run_account_lot_sim,
 )
-from run_axis_a_rules import build_rule_family_signals, pack_row, print_table
+from cn_limit_lab.micro_limit.run_axis_a_rules import build_rule_family_signals, pack_row, print_table
 
 
 def main() -> None:

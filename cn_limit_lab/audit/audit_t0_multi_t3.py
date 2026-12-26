@@ -21,9 +21,8 @@ ML_CACHE = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
 OUT_JSON = Path("~/.qlib/cn_limit_lab_cache/audit/audit_t0_multi_final.json").expanduser()
 
 sys.path.append(str(REPO))
-sys.path.insert(0, str(REPO / "cn_limit_lab/audit"))
 
-import audit_utils as au
+from cn_limit_lab.audit import audit_utils as au
 from cn_limit_lab.t0_multi import run_pillar_t3_meta as t3
 
 

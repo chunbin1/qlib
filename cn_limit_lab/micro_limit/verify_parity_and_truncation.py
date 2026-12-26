@@ -14,7 +14,12 @@ os.environ.setdefault("OMP_NUM_THREADS", "4")
 import numpy as np
 import pandas as pd
 
-from micro_limit_engine import (
+import sys
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
+from cn_limit_lab.micro_limit.micro_limit_engine import (
     ANCHOR_DATE,
     AccountSimConfig,
     PortfolioSpec,

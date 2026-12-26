@@ -40,7 +40,7 @@ from cn_limit_lab.catalyst.catalyst_engine import (
     load_catalyst_store,
     run_catalyst_lot_backtest,
 )
-from evaluate_catalyst_final import build_pure_rule_catalyst_score
+from cn_limit_lab.catalyst.evaluate_catalyst_final import build_pure_rule_catalyst_score
 from cn_limit_lab.catalyst.hub_v2_loader import build_feature_workspace_from_hub, load_catalyst_store_from_hub
 
 

@@ -27,7 +27,12 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 import numpy as np
 import pandas as pd
 
-from micro_limit_engine import (
+import sys
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
+
+from cn_limit_lab.micro_limit.micro_limit_engine import (
     IS_END,
     IS_START,
     OOS_END,
@@ -43,9 +48,9 @@ from micro_limit_engine import (
     precompute_daily_orders,
     run_account_lot_sim,
 )
-from run_axis_a_rules import build_pit_hygiene_rank, build_rule_family_signals, pack_row, print_table
-from run_axis_b_hybrid import compute_tail_spread_diag, pivot_pred_col
-from run_axis_c_asymmetry import (
+from cn_limit_lab.micro_limit.run_axis_a_rules import build_pit_hygiene_rank, build_rule_family_signals, pack_row, print_table
+from cn_limit_lab.micro_limit.run_axis_b_hybrid import compute_tail_spread_diag, pivot_pred_col
+from cn_limit_lab.micro_limit.run_axis_c_asymmetry import (
     build_causal_etf_sleeve_weights,
     export_standard_parquet,
     is_asymmetry_objective,
