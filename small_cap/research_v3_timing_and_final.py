@@ -130,14 +130,18 @@ def build_timed_weights(
 
 
 def load_other_strategies_2023_2026() -> tuple[pd.Series, pd.Series]:
-    """Load CSI300 (rank50_top20) and STAR Market (star_dual5d_liq30_t20) NAVs for 2023-2026."""
+    """Load CSI300 (rank50_top20) and STAR Market (star_dual5d_liq30_t20) OOS NAVs (2023-present)."""
+    from cn_limit_lab._live_signals_common import resolve_summary_window
+
     d_csi = json.loads(CSI300_SUMMARY.read_text())
-    s_csi = d_csi["windows"]["2023-2026"]["series"]
+    _, win_csi = resolve_summary_window(d_csi, prefer="oos")
+    s_csi = win_csi["series"]
     csi_dates = pd.to_datetime(s_csi["dates"])
     csi_nav = pd.Series(s_csi["strategies"]["rank50_top20"]["nav"], index=csi_dates, name="CSI300_Rank50_T20")
 
     d_star = json.loads(STAR_SUMMARY.read_text())
-    s_star = d_star["windows"]["2023-2026"]["strategies"]["star_dual5d_liq30_t20"]["series"]
+    _, win_star = resolve_summary_window(d_star, prefer="oos")
+    s_star = win_star["strategies"]["star_dual5d_liq30_t20"]["series"]
     star_dates = pd.to_datetime([x["date"] for x in s_star])
     star_nav = pd.Series([x["nav"] for x in s_star], index=star_dates, name="STAR_Dual5d_T20")
     return csi_nav, star_nav

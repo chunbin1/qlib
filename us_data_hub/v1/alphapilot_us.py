@@ -147,43 +147,65 @@ def _to_date(val: Any) -> date | None:
 def download_alphapilot_raw(
     raw_dir: Path | str | None = None,
     *,
-    years_kline: range = range(2016, 2027),
-    years_events: range = range(2015, 2027),
+    years_kline: range | None = None,
+    years_events: range | None = None,
     max_workers: int = 4,
+    refresh_active: bool = False,
 ) -> Path:
-    """Download AlphaPilot US Parquet datasets into isolated `raw_dir` (idempotent)."""
+    """Download AlphaPilot US Parquet datasets into isolated `raw_dir` (idempotent & 2027+ year-dynamic).
+
+    - Dynamically spans up to `current_year` (no hardcoded 2026 ceiling).
+    - Tolerates HTTP 404 for the brand-new `current_year` shard in early January before upstream publishes it.
+    - When `refresh_active=True`, uses conditional `curl -z` to refresh single-file tables and active
+      current/prior year shards without re-downloading frozen historical years.
+    """
+    cur_yr = date.today().year
+    eff_years_kline = years_kline if years_kline is not None else range(2016, cur_yr + 1)
+    eff_years_events = years_events if years_events is not None else range(2015, cur_yr + 1)
     raw_path = Path(raw_dir).expanduser() if raw_dir else (DEFAULT_STAGE4_DIR / "raw")
     raw_path.mkdir(parents=True, exist_ok=True)
 
-    tasks: list[tuple[str, Path]] = []
+    # (url, dst, is_active, allow_404)
+    tasks: list[tuple[str, Path, bool, bool]] = []
     for single in ("earnings/us", "ciks/us", "shares/us", "splits/us", "dividends/us", "profile/us"):
         dst = raw_path / f"{single.replace('/', '_')}.parquet"
-        tasks.append((f"{ALPHAPILOT_BASE_URL}/{single}.parquet", dst))
+        tasks.append((f"{ALPHAPILOT_BASE_URL}/{single}.parquet", dst, True, False))
 
     for part, yrs in (
-        ("treasury/1d/us", years_events),
-        ("macro/1d/us", years_events),
-        ("insider/us", years_events),
-        ("kline/1d/us", years_kline),
+        ("treasury/1d/us", eff_years_events),
+        ("macro/1d/us", eff_years_events),
+        ("insider/us", eff_years_events),
+        ("kline/1d/us", eff_years_kline),
     ):
         d = raw_path / part.replace("/", "_")
         d.mkdir(parents=True, exist_ok=True)
         for y in yrs:
-            tasks.append((f"{ALPHAPILOT_BASE_URL}/{part}/{y}.parquet", d / f"{y}.parquet"))
+            tasks.append(
+                (f"{ALPHAPILOT_BASE_URL}/{part}/{y}.parquet", d / f"{y}.parquet", y >= cur_yr - 1, y >= cur_yr)
+            )
 
-    def _fetch(item: tuple[str, Path]) -> str:
-        url, dst = item
-        if dst.exists() and dst.stat().st_size > 0:
+    def _fetch(item: tuple[str, Path, bool, bool]) -> str:
+        url, dst, is_active, allow_404 = item
+        if dst.exists() and dst.stat().st_size > 0 and not (refresh_active and is_active):
             return f"skip:{dst.name}"
         tmp = dst.with_suffix(".parquet.tmp")
-        subprocess.run(
-            ["curl", "-fSL", "--retry", "5", "--retry-delay", "2", "-o", str(tmp), url],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        os.replace(tmp, dst)
-        return f"ok:{dst.name}"
+        cmd = ["curl", "-fSL", "--retry", "5", "--retry-delay", "2"]
+        if refresh_active and is_active and dst.exists() and dst.stat().st_size > 0:
+            cmd.extend(["-z", str(dst)])
+        cmd.extend(["-o", str(tmp), url])
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            if tmp.exists():
+                tmp.unlink()
+            if allow_404 and ("404" in res.stderr or res.returncode == 22):
+                return f"not_yet_published:{dst.name}"
+            raise RuntimeError(f"Failed downloading {url}: {res.stderr.strip()[:200]}")
+        if tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dst)
+            return f"ok:{dst.name}"
+        if tmp.exists():
+            tmp.unlink()
+        return f"unchanged:{dst.name}"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
         list(ex.map(_fetch, tasks))

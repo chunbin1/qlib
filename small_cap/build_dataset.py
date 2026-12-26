@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -41,13 +42,13 @@ YJBB_DIR = CACHE_DIR / "yjbb"
 PANELS_DIR = CACHE_DIR / "panels"
 
 START_DATE = "2019-01-01"
-END_DATE = "2026-11-30"
+END_DATE = os.getenv("SMALL_CAP_END_DATE") or datetime.now().strftime("%Y-%m-%d")
 
 TX_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 TX_WINDOWS = [
     ("2019-01-01", "2021-08-31"),
     ("2021-09-01", "2024-04-30"),
-    ("2024-05-01", "2026-12-01"),
+    ("2024-05-01", END_DATE),
 ]
 
 _thread_local = threading.local()
@@ -197,7 +198,8 @@ def _nearest_trading_days(cal: pd.DatetimeIndex) -> list[str]:
     anchors = ["01-05", "04-01", "05-06", "05-15", "06-01", "07-05", "10-10", "11-05"]
     cal_strs = cal.strftime("%Y-%m-%d").tolist()
     snap_dates: list[str] = []
-    for yr in range(2019, 2027):
+    end_yr = max(int(END_DATE[:4]), int(cal[-1].year) if len(cal) else int(END_DATE[:4]))
+    for yr in range(2019, end_yr + 1):
         for mmdd in anchors:
             target = f"{yr}-{mmdd}"
             if target > END_DATE:
@@ -236,11 +238,13 @@ def step_yjbb() -> None:
     import akshare as ak
 
     YJBB_DIR.mkdir(parents=True, exist_ok=True)
+    today_ymd = datetime.now().strftime("%Y%m%d")
+    end_yr = max(int(END_DATE[:4]), datetime.now().year)
     quarters: list[str] = []
-    for yr in range(2019, 2027):
+    for yr in range(2019, end_yr + 1):
         for mmdd in ["0331", "0630", "0930", "1231"]:
             q = f"{yr}{mmdd}"
-            if q >= "20191231" and q <= "20260930":
+            if "20191231" <= q <= today_ymd:
                 quarters.append(q)
 
     pending = [q for q in quarters if not (YJBB_DIR / f"{q}.parquet").exists()]

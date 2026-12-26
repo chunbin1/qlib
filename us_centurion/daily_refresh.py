@@ -100,14 +100,9 @@ class StaleSignalError(RuntimeError):
 
 
 def _is_us_trading_day(d: date) -> bool:
-    cbq_src = CBQ_ROOT / "src"
-    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
-        sys.path.insert(0, str(cbq_src))
-    try:
-        from cb_quant import ib_data  # type: ignore[import-not-found]
-        return bool(ib_data.is_trading_day(d.strftime("%Y%m%d")))
-    except Exception:
-        return d.weekday() < 5
+    from us_data_hub.calendar import is_us_trading_day
+
+    return is_us_trading_day(d)
 
 
 def _expected_post_close_date(as_of: str | None = None, *, now_et: datetime | None = None) -> str:
@@ -215,21 +210,9 @@ def _resolve_5m_dirs(
 
 
 def _is_nyse_early_close(ymd: str) -> bool:
-    cbq_src = CBQ_ROOT / "src"
-    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
-        sys.path.insert(0, str(cbq_src))
-    try:
-        from cb_quant import news_core  # type: ignore[import-not-found]
+    from us_data_hub.calendar import is_nyse_early_close
 
-        fn = getattr(news_core, "is_early_close_day", None)
-        if callable(fn):
-            return bool(fn(ymd))
-        early_set = getattr(news_core, "NYSE_EARLY_CLOSE_DAYS", None)
-        if early_set is not None:
-            return ymd in early_set
-    except (ImportError, AttributeError, OSError, TypeError, ValueError) as exc:
-        print(f"[WARN] 查询 NYSE 半日市日历失败（{ymd}，按常规收盘处理）：{exc}", file=sys.stderr, flush=True)
-    return False
+    return is_nyse_early_close(ymd)
 
 
 def _load_symbol_5m_day(
@@ -338,8 +321,8 @@ def _reconcile_pool_mkt_b1(
                                 scanned.append(float(r_b1))
                     if len(scanned) >= 20:
                         b1_pool_vals = scanned
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[WARN] 扫描 wide_univ_mask 补算 mkt_b1 失败（{target_ymd}，改用 SPY 兜底）：{exc}", file=sys.stderr, flush=True)
 
     eff_mkt_b1: float | None = None
     if len(b1_pool_vals) >= 20:
@@ -424,11 +407,13 @@ def _predict_day_ensemble(
 
 def _causal_z_from_hist(hist_df: pd.DataFrame, raw_vals: np.ndarray, col: str) -> np.ndarray:
     if hist_df.empty or col not in hist_df.columns:
-        return np.zeros_like(raw_vals, dtype=np.float32)
+        raise ValueError(f"因果 Z-score 历史参考表为空或缺少列 {col!r}（fail-closed，拒绝返回全 0）")
     d_mu = float(hist_df.groupby("d")[col].mean().mean())
     d_sd = float(hist_df.groupby("d")[col].std().mean())
-    if not np.isfinite(d_sd) or d_sd <= 1e-6:
-        d_sd = 1.0
+    if not np.isfinite(d_sd):
+        d_sd = float(hist_df[col].std())
+    if not np.isfinite(d_mu) or not np.isfinite(d_sd) or d_sd <= 1e-6:
+        raise ValueError(f"因果 Z-score 历史参考列 {col!r} 统计量无效 (mu={d_mu}, sd={d_sd})")
     return ((raw_vals - d_mu) / (d_sd + 1e-6)).astype(np.float32)
 
 
@@ -439,14 +424,15 @@ def _merge_idempotent_parquet(
     *,
     key_cols: list[str],
     sort_cols: list[str],
+    keep: str = "first",
 ) -> tuple[pd.DataFrame, int]:
-    """幂等增量追加：严格对齐 dtype、按 key_cols 去重、按 sort_cols 排序、校验 dtype 一致后原子写盘。"""
+    """幂等 Append-Only 增量追加：严格对齐 dtype、默认 keep='first' 保护历史已冻结记录不被重训覆写。"""
     if new_df.empty:
         return old_df, 0
     aligned_new = _align_df_to_schema(new_df, old_df)
     merged = pd.concat([old_df, aligned_new], ignore_index=True)
     merged = (
-        merged.drop_duplicates(subset=key_cols, keep="last")
+        merged.drop_duplicates(subset=key_cols, keep=keep)
         .sort_values(sort_cols, kind="mergesort")
         .reset_index(drop=True)
     )
@@ -507,8 +493,14 @@ def archive_post_close_intraday_signals(
     max_vg_d = str(vg_old["d"].astype(str).max()) if (vg_old is not None and not vg_old.empty) else ""
     floor_d = min(d for d in (max_cent_d, max_vg_d) if d) if (max_cent_d or max_vg_d) else ""
 
-    # 收集需归档的日期：包括近期已落盘的 live_0935_bars_<YYYYMMDD>.json 与目标日 target_ymd
-    cand_dates: set[str] = {target_ymd}
+    # 收集需归档的日期：Append-Only 仅处理尚未归档且严格大于各自训练截止日的新增日期
+    existing_cent_dates = set(cent_old["d"].astype(str).unique()) if (cent_old is not None and not cent_old.empty) else set()
+    existing_vg_dates = set(vg_old["d"].astype(str).unique()) if (vg_old is not None and not vg_old.empty) else set()
+    cand_dates: set[str] = set()
+    if (cent_old is not None and target_ymd not in existing_cent_dates) or (
+        vg_old is not None and target_ymd not in existing_vg_dates
+    ):
+        cand_dates.add(target_ymd)
     for bp in sorted(c_dir.glob("live_0935_bars_*.json")):
         stem_d = bp.stem.removeprefix("live_0935_bars_")
         if len(stem_d) == 8 and stem_d.isdigit() and stem_d <= target_ymd and (not floor_d or stem_d > floor_d):
@@ -674,11 +666,14 @@ def archive_post_close_intraday_signals(
         ev_done["entry_status"] = ev_done["sym"].map(lambda s: str(m5_metrics[s]["entry_status"]))
         ev_done["is_unfilled"] = ev_done["sym"].map(lambda s: bool(m5_metrics[s]["is_unfilled"]))
 
-        # 1) 增量追加 centurion_intraday_signals.parquet
+        # 1) 增量追加 centurion_intraday_signals.parquet (Append-Only + 严禁重训回写样本内日期)
+        from us_centurion._post_close_helpers import require_columns
+
         c_meta_p = m_dir / "centurion_live_meta.json"
         pi_p = c_dir / "preds_intraday_wf.parquet"
         if (
             cent_old is not None
+            and dv not in existing_cent_dates
             and c_meta_p.is_file()
             and pi_p.is_file()
             and (m_dir / "lgb_0940.txt").is_file()
@@ -686,13 +681,17 @@ def archive_post_close_intraday_signals(
             and (m_dir / "gate_0940_5s.pt").is_file()
         ):
             c_meta = json.loads(c_meta_p.read_text(encoding="utf-8"))
+            c_train_end = _norm_ymd(str(c_meta.get("train_end_intraday") or ""))
+            if c_train_end and dv <= c_train_end:
+                raise ValueError(
+                    f"拒绝用重训后 Centurion 日内权重归档样本内日期 {dv} (<= train_end_intraday={c_train_end})"
+                )
             feats_0940 = list(c_meta.get("feats_0940") or [])
             c_mkt_cols = list(c_meta.get("mkt_cols") or [])
             if feats_0940 and c_mkt_cols:
                 c_df = ev_done.copy()
+                require_columns(c_df, list(dict.fromkeys(feats_0940 + c_mkt_cols)), context=f"Centurion post_close 09:40 ({dv})")
                 for col in dict.fromkeys(feats_0940 + c_mkt_cols):
-                    if col not in c_df.columns:
-                        c_df[col] = 0.0
                     c_df[col] = pd.to_numeric(c_df[col], errors="coerce").fillna(0.0).astype(np.float32)
                 c_mkt_mat = np.clip(c_df[c_mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
                 p_cat, p_lgb, p_gate = _predict_day_ensemble(
@@ -732,10 +731,11 @@ def archive_post_close_intraday_signals(
                 )
                 cent_appended += n_c
 
-        # 2) 增量追加 vanguard_intraday_signals.parquet
+        # 2) 增量追加 vanguard_intraday_signals.parquet (Append-Only + 严禁样本内回写 + LONG 异常不静默吞错)
         vp_p = c_dir / "vanguard_preds_wf.parquet"
         if (
             vg_old is not None
+            and dv not in existing_vg_dates
             and v_meta_p.is_file()
             and vp_p.is_file()
             and (m_dir / "vanguard_short_lgb.txt").is_file()
@@ -744,14 +744,26 @@ def archive_post_close_intraday_signals(
         ):
             import pyarrow.parquet as pq
 
+            v_train_end = _norm_ymd(str(v_meta.get("live_train_end") or ""))
+            if v_train_end and dv <= v_train_end:
+                raise ValueError(
+                    f"拒绝用重训后 Vanguard 权重归档样本内日期 {dv} (<= live_train_end={v_train_end})"
+                )
             feats_sh = list(v_meta.get("feats_short") or [])
             feats_lg = list(v_meta.get("feats_long") or [])
             v_mkt_cols = list(v_meta.get("mkt_cols") or [])
             if feats_sh and v_mkt_cols:
                 v_df = ev_done.copy()
-                for col in dict.fromkeys(feats_sh + feats_lg + v_mkt_cols):
-                    if col not in v_df.columns:
-                        v_df[col] = 0.0
+                long_mode = str(v_meta.get("long_mode") or "s_long_catrev")
+                has_long_models = (
+                    bool(feats_lg)
+                    and (m_dir / "vanguard_long_lgb.txt").is_file()
+                    and (m_dir / "vanguard_long_cat.cbm").is_file()
+                    and (m_dir / "vanguard_long_gate_5s.pt").is_file()
+                )
+                req_v_cols = list(dict.fromkeys(feats_sh + (feats_lg if has_long_models else []) + v_mkt_cols))
+                require_columns(v_df, req_v_cols, context=f"Vanguard post_close ({dv})")
+                for col in req_v_cols:
                     v_df[col] = pd.to_numeric(v_df[col], errors="coerce").fillna(0.0).astype(np.float32)
                 v_mkt_mat = np.clip(v_df[v_mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
                 p_cat_s, p_lgb_s, p_gate_s = _predict_day_ensemble(
@@ -782,38 +794,24 @@ def archive_post_close_intraday_signals(
                     min_days=10,
                 )
 
-                long_mode = str(v_meta.get("long_mode") or "s_long_catrev")
-                has_long_models = (
-                    bool(feats_lg)
-                    and (m_dir / "vanguard_long_lgb.txt").is_file()
-                    and (m_dir / "vanguard_long_cat.cbm").is_file()
-                    and (m_dir / "vanguard_long_gate_5s.pt").is_file()
-                )
                 if has_long_models:
-                    try:
-                        p_cat_l, p_lgb_l, p_gate_l = _predict_day_ensemble(
-                            v_df,
-                            feats_lg,
-                            v_mkt_mat,
-                            m_dir / "vanguard_long_lgb.txt",
-                            m_dir / "vanguard_long_cat.cbm",
-                            m_dir / "vanguard_long_gate_5s.pt",
-                            train_mod,
-                        )
-                        lg_dom = vmod._long_domain_mask(vh, long_mode=long_mode) if not vh.empty else pd.Series(dtype=bool)
-                        v_df["ml_z_long"] = vmod.compute_causal_z_for_day(
-                            vh,
-                            {"pred_cat_long": p_cat_l, "pred_lgb_long": p_lgb_l, "pred_gate_long": p_gate_l},
-                            ("pred_cat_long", "pred_lgb_long", "pred_gate_long"),
-                            domain_mask=lg_dom,
-                            min_days=10,
-                        )
-                    except Exception as lg_exc:
-                        warn_lg = f"日期 {dv} vanguard_long 推理不可用（已跳过 LONG 腿，继续归档 SHORT 腿）：{lg_exc}"
-                        print(f"[WARN] {warn_lg}", file=sys.stderr, flush=True)
-                        skipped_warnings.append(warn_lg)
-                        has_long_models = False
-                        v_df["ml_z_long"] = np.full(len(v_df), -99.0, dtype=np.float32)
+                    p_cat_l, p_lgb_l, p_gate_l = _predict_day_ensemble(
+                        v_df,
+                        feats_lg,
+                        v_mkt_mat,
+                        m_dir / "vanguard_long_lgb.txt",
+                        m_dir / "vanguard_long_cat.cbm",
+                        m_dir / "vanguard_long_gate_5s.pt",
+                        train_mod,
+                    )
+                    lg_dom = vmod._long_domain_mask(vh, long_mode=long_mode) if not vh.empty else pd.Series(dtype=bool)
+                    v_df["ml_z_long"] = vmod.compute_causal_z_for_day(
+                        vh,
+                        {"pred_cat_long": p_cat_l, "pred_lgb_long": p_lgb_l, "pred_gate_long": p_gate_l},
+                        ("pred_cat_long", "pred_lgb_long", "pred_gate_long"),
+                        domain_mask=lg_dom,
+                        min_days=10,
+                    )
                 else:
                     v_df["ml_z_long"] = np.full(len(v_df), -99.0, dtype=np.float32)
 
@@ -999,21 +997,31 @@ def run_post_close(
 
     appended_rows = 0
     if not new_dp.empty:
-        trees = pd.read_parquet(trees_p, columns=["date", "symbol", "pred_lgb_mono", "pred_cat_mono"])
-        mg = pd.read_parquet(mg_p, columns=["date", "symbol", "pred_master_gate"])
-        trees["date_dt"] = pd.to_datetime(trees["date"])
-        mg["date_dt"] = pd.to_datetime(mg["date"])
-        new_dp = new_dp.merge(trees[["date_dt", "symbol", "pred_lgb_mono", "pred_cat_mono"]], on=["date_dt", "symbol"], how="left")
-        new_dp = new_dp.merge(mg[["date_dt", "symbol", "pred_master_gate"]], on=["date_dt", "symbol"], how="left")
+        from us_centurion._post_close_helpers import (
+            attach_authentic_h40_h10_5s,
+            compute_exact_zero_ml_rule,
+            require_columns,
+        )
 
-        if "zero_ml_rule" not in new_dp.columns:
-            rk_m = new_dp.groupby("date_dt")["idio_mom_20d"].rank(pct=True).fillna(0.5)
-            rk_fb = new_dp.groupby("date_dt")["fb_sent_20d"].rank(pct=True).fillna(0.5) if "fb_sent_20d" in new_dp.columns else 0.5
-            new_dp["zero_ml_rule"] = (0.6 * rk_m + 0.4 * rk_fb).astype(np.float32)
-        if "pred_master_h40_5s" not in new_dp.columns:
-            new_dp["pred_master_h40_5s"] = new_dp["pred_master_gate"]
-        if "pred_master_h10_5s" not in new_dp.columns:
-            new_dp["pred_master_h10_5s"] = new_dp["pred_master_gate"]
+        trees = pd.read_parquet(trees_p, columns=["date", "symbol", "pred_lgb_mono", "pred_cat_mono"])
+        mg = pd.read_parquet(mg_p)
+        trees["date_dt"] = pd.to_datetime(trees["date"]).dt.normalize()
+        mg["date_dt"] = pd.to_datetime(mg["date"]).dt.normalize()
+        new_dp["date_dt"] = pd.to_datetime(new_dp["date_dt"]).dt.normalize()
+        new_dp = new_dp.merge(trees[["date_dt", "symbol", "pred_lgb_mono", "pred_cat_mono"]], on=["date_dt", "symbol"], how="left")
+        if "pred_master_gate" in mg.columns:
+            new_dp = new_dp.merge(mg[["date_dt", "symbol", "pred_master_gate"]], on=["date_dt", "symbol"], how="left")
+
+        if "zero_ml_rule" not in new_dp.columns or new_dp["zero_ml_rule"].isna().all():
+            new_dp["zero_ml_rule"] = compute_exact_zero_ml_rule(new_dp, date_col="date_dt")
+
+        new_dp = attach_authentic_h40_h10_5s(
+            new_dp,
+            panel_full=panel,
+            apex_cache=APEX_CACHE,
+            models_dir=MODELS_DIR,
+            mg_df=mg,
+        )
 
         req_upstream = ("zero_ml_rule", "pred_master_h40_5s", "pred_master_h10_5s", "pred_lgb_mono", "pred_cat_mono")
         missing_or_empty = [c for c in req_upstream if c not in new_dp.columns or new_dp[c].isna().all()]
@@ -1026,10 +1034,9 @@ def run_post_close(
         cat_5 = CatBoostRegressor()
         cat_5.load_model(str(MODELS_DIR / "cat_h5.cbm"))
 
+        require_columns(new_dp, feats_h5, context="Centurion post_close H=5")
         for c in feats_h5:
-            if c not in new_dp.columns:
-                new_dp[c] = 0.0
-            new_dp[c] = new_dp[c].fillna(0.0).astype(np.float32)
+            new_dp[c] = pd.to_numeric(new_dp[c], errors="coerce").fillna(0.0).astype(np.float32)
         new_dp["d"] = new_dp["date_dt"].dt.strftime("%Y%m%d")
         x_new = np.zeros((len(new_dp), len(feats_h5)), dtype=np.float32)
         pos_map = {idx: pos for pos, idx in enumerate(new_dp.index)}
@@ -1395,10 +1402,11 @@ def run_morning_0935(
             day_df = _attach_v25_d1_features_for_morning(
                 day_df, target_d, feats_0940, mkt_cols, live_strict=live_strict
             )
+        from us_centurion._post_close_helpers import require_columns
+
         all_needed_cols = list(dict.fromkeys(feats_0940 + feats_long + mkt_cols))
+        require_columns(day_df, all_needed_cols, context=f"Centurion/Vanguard morning 09:35 ({target_d})")
         for c in all_needed_cols:
-            if c not in day_df.columns:
-                day_df[c] = 0.0
             day_df[c] = pd.to_numeric(day_df[c], errors="coerce").fillna(0.0).astype(np.float32)
 
         if "news_ok" in day_df.columns:
@@ -1444,14 +1452,8 @@ def run_morning_0935(
                 raise RuntimeError(f"Non-finite gate predictions produced by {gate_path.name}")
             return pred_c, pred_l, pred_g
 
-        def _causal_z_from_hist(hist_df: pd.DataFrame, raw_vals: np.ndarray, col: str) -> np.ndarray:
-            if hist_df.empty or col not in hist_df.columns:
-                return np.zeros_like(raw_vals, dtype=np.float32)
-            d_mu = float(hist_df.groupby("d")[col].mean().mean())
-            d_sd = float(hist_df.groupby("d")[col].std().mean())
-            if not np.isfinite(d_sd) or d_sd <= 1e-6:
-                d_sd = 1.0
-            return ((raw_vals - d_mu) / (d_sd + 1e-6)).astype(np.float32)
+        def _causal_z_from_hist_morning(hist_df: pd.DataFrame, raw_vals: np.ndarray, col: str) -> np.ndarray:
+            return _causal_z_from_hist(hist_df, raw_vals, col)
 
         if not use_vanguard_models:
             p_cat, p_lgb, p_gate = _predict_ensemble(
@@ -1468,9 +1470,9 @@ def run_morning_0935(
             pi_hist = pi_hist[(pi_hist["gap_z"].abs() >= 1.1) | (pi_hist["rvol5"] >= 1.6) | (pi_hist["pre_cnt"] > 0)]
 
             ml_z = (
-                0.45 * _causal_z_from_hist(pi_hist, p_cat, "pred_cat_sh940")
-                + 0.30 * _causal_z_from_hist(pi_hist, p_lgb, "pred_lgb_sh940")
-                + 0.25 * _causal_z_from_hist(pi_hist, p_gate, "pred_gate_sh940")
+                0.45 * _causal_z_from_hist_morning(pi_hist, p_cat, "pred_cat_sh940")
+                + 0.30 * _causal_z_from_hist_morning(pi_hist, p_lgb, "pred_lgb_sh940")
+                + 0.25 * _causal_z_from_hist_morning(pi_hist, p_gate, "pred_gate_sh940")
             ).astype(np.float32)
             day_df["ml_z"] = ml_z
             mom5 = day_df["mom_5d"].fillna(0.0) if "mom_5d" in day_df.columns else pd.Series(0.0, index=day_df.index)

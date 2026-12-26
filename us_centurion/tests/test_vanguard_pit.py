@@ -364,9 +364,16 @@ def test_daily_refresh_morning_0935_vanguard_long_and_news_ok_sandbox(tmp_path: 
     ).to_parquet(tmp_cache / "vanguard_preds_wf.parquet", index=False)
 
     bars_json_path = tmp_path / "bars_0935.json"
+    _base_feats = {
+        "rel_b1": 0.004, "beta60": 1.1, "mom_20d": 0.02, "mom_60d": 0.05, "tug_5d": 0.1,
+        "fb_sent_20d": 0.1, "earn_pead_score": 0.0, "m5_late_early_diff_20d_fill": 0.0,
+        "m5_amihud_20d_fill": 0.0, "pre_fbm": 0.0, "pre_earn": 0.0, "pre_anal": 0.0,
+        "spx_breadth_50": 0.65,
+    }
     bars_payload = [
         # 1. Valid L_DipHammer LONG with news_ok=True -> MUST emit LONG candidate with stop_price < entry_px
         {
+            **_base_feats,
             "sym": "NVDA", "bar_date": "2026-12-15", "prev_feature_date": "2026-12-14", "news_ok": True,
             "open_1d": 130.0, "open_0940": 130.65, "vol20": 0.02, "dv20": 9e7,
             "gap": -0.024, "gap_z": -1.2, "rvol5": 2.1, "cloc5": 0.80, "b1_ret": 0.005, "b1_z": 0.25,
@@ -375,6 +382,7 @@ def test_daily_refresh_morning_0935_vanguard_long_and_news_ok_sandbox(tmp_path: 
         },
         # 2. L_DipHammer shape BUT news_ok=False -> MUST BE SKIPPED (prevent catching falling knife on news outage!)
         {
+            **_base_feats,
             "sym": "AMD", "bar_date": "2026-12-15", "prev_feature_date": "2026-12-14", "news_ok": False,
             "open_1d": 120.0, "open_0940": 120.60, "vol20": 0.02, "dv20": 9e7,
             "gap": -0.024, "gap_z": -1.2, "rvol5": 2.1, "cloc5": 0.80, "b1_ret": 0.005, "b1_z": 0.25,
@@ -383,6 +391,7 @@ def test_daily_refresh_morning_0935_vanguard_long_and_news_ok_sandbox(tmp_path: 
         },
         # 3. S2 Overheat shape BUT news_ok=False -> MUST BE SKIPPED!
         {
+            **_base_feats,
             "sym": "TSLA", "bar_date": "2026-12-15", "prev_feature_date": "2026-12-14", "news_ok": False,
             "open_1d": 400.0, "open_0940": 398.8, "vol20": 0.02, "dv20": 9e7,
             "gap": 0.05, "gap_z": 2.5, "rvol5": 2.2, "cloc5": 0.10, "b1_ret": -0.003, "b1_z": -0.15,
@@ -391,6 +400,7 @@ def test_daily_refresh_morning_0935_vanguard_long_and_news_ok_sandbox(tmp_path: 
         },
         # 4. S3 Extreme Gap with news_ok=False -> Pure price action, MUST STILL EMIT SHORT with stop_price > entry_px!
         {
+            **_base_feats,
             "sym": "SMCI", "bar_date": "2026-12-15", "prev_feature_date": "2026-12-14", "news_ok": False,
             "open_1d": 50.0, "open_0940": 49.75, "vol20": 0.02, "dv20": 9e7,
             "gap": 0.07, "gap_z": 3.5, "rvol5": 2.5, "cloc5": 0.10, "b1_ret": -0.005, "b1_z": -0.25,

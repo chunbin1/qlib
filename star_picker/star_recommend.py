@@ -135,6 +135,23 @@ def predict_tr_5d_range(
     start_date: str,
     end_date: str,
 ) -> pd.Series | None:
+    if bool(meta.get("tr_5d_skipped_on_colab")):
+        print(
+            "[STAR Picks][WARN][DEGRADED] model_meta marks tr_5d_skipped_on_colab=True; "
+            "refusing to mix stale cross-generation tr_5d.pkl.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    models_block = meta.get("models")
+    if isinstance(models_block, dict) and "tr_5d" not in models_block:
+        print(
+            "[STAR Picks][WARN][DEGRADED] model_meta.models lacks 'tr_5d'; "
+            "refusing to mix mismatched tr_5d.pkl.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
     tr_path = models_dir / "tr_5d.pkl"
     if not tr_path.is_file():
         return None
@@ -261,6 +278,8 @@ def extend_star_rolling_preds(
     end_date: str | None = None,
     recompute_dates: set[str] | None = None,
     init_qlib: bool = True,
+    allow_insample: bool = False,
+    allow_overwrite: bool = False,
 ) -> list[str]:
     """Incrementally append live-fold OOS predictions to STAR rolling `pred_*.pkl`.
 
@@ -299,6 +318,7 @@ def extend_star_rolling_preds(
 
     model_specs = (
         ("lgb_dual20_pure_5d", rdir / "pred_lgb_dual20_pure_5d.pkl"),
+        ("lgb_dual20_plus_20d", rdir / "pred_lgb_dual20_plus_20d.pkl"),
         ("lgb_star_plus_5d", rdir / "pred_lgb_star_plus_5d.pkl"),
         ("tr_5d", rdir / "pred_tr_5d.pkl"),
     )
@@ -339,23 +359,35 @@ def extend_star_rolling_preds(
     all_target_idx = pd.DatetimeIndex(sorted_all)
 
     valid_end_raw = meta.get("valid_end")
-    if valid_end_raw:
-        try:
-            valid_end_ts = pd.Timestamp(str(valid_end_raw)).normalize()
-        except Exception:
-            valid_end_ts = None
-        if valid_end_ts is not None:
-            overlap_dates = [ts.strftime("%Y-%m-%d") for ts in sorted_all if ts.normalize() <= valid_end_ts]
-            if overlap_dates:
-                print(
-                    f"[STAR Rolling][警告] STAR OOS 预测续接日期包含 <= 模型验证截止日 ({valid_end_ts.strftime('%Y-%m-%d')}) 的样本内区间：{overlap_dates}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+    first_live_raw = meta.get("first_valid_live_score_date")
+    min_safe_ts: pd.Timestamp | None = None
+    if first_live_raw:
+        ts_fl = pd.to_datetime(first_live_raw, errors="coerce")
+        if pd.notna(ts_fl):
+            min_safe_ts = pd.Timestamp(ts_fl).tz_localize(None).normalize()
+    elif valid_end_raw:
+        ts_ve = pd.to_datetime(valid_end_raw, errors="coerce")
+        if pd.notna(ts_ve):
+            purge_td = int(meta.get("purge_trading_days", 7) or 7)
+            ve_pos = int(cal.searchsorted(pd.Timestamp(ts_ve).tz_localize(None).normalize(), side="right")) - 1
+            safe_pos = ve_pos + purge_td
+            if 0 <= safe_pos < len(cal):
+                min_safe_ts = cal[safe_pos].normalize()
+            else:
+                min_safe_ts = pd.Timestamp(ts_ve).tz_localize(None).normalize() + pd.Timedelta(days=purge_td + 3)
+
+    if min_safe_ts is not None:
+        overlap_dates = [ts.strftime("%Y-%m-%d") for ts in sorted_all if ts.normalize() < min_safe_ts]
+        if overlap_dates and not allow_insample:
+            raise ValueError(
+                f"Anti-backfill hard guard blocked STAR rolling extension for in-sample/purge dates "
+                f"{overlap_dates[:5]} (< first_valid_live_score_date={min_safe_ts.strftime('%Y-%m-%d')}); "
+                "pass allow_insample=True only for explicit diagnostics."
+            )
 
     generated: dict[str, pd.DataFrame] = {}
 
-    if "lgb_dual20_pure_5d" in needed_models or "lgb_star_plus_5d" in needed_models:
+    if any(k in needed_models for k in ("lgb_dual20_pure_5d", "lgb_dual20_plus_20d", "lgb_star_plus_5d")):
         s_pos = cal.get_indexer([start_ts], method="pad")[0]
         hist_start = cal[max(0, s_pos - 140)].strftime("%Y-%m-%d")
         star_df, _ = lgb_exp.load_panel("star_market", hist_start, end_str, include_custom=True)
@@ -366,6 +398,15 @@ def extend_star_rolling_preds(
             bst_pure = lgb.Booster(model_file=str(resolved_models_dir / "lgb_dual20_pure_5d.txt"))
             s_pure = pd.Series(bst_pure.predict(sub_feats[pure_cols]), index=sub_feats.index, name="score")
             generated["lgb_dual20_pure_5d"] = _normalize_pred_df(s_pure, dtype=np.float32)
+
+        if "lgb_dual20_plus_20d" in needed_models:
+            d20_mpath = resolved_models_dir / "lgb_dual20_plus_20d.txt"
+            d20_fpath = resolved_models_dir / "lgb_dual20_plus_20d_features.json"
+            if d20_mpath.is_file() and d20_fpath.is_file():
+                d20_cols = json.loads(d20_fpath.read_text(encoding="utf-8"))
+                bst_d20 = lgb.Booster(model_file=str(d20_mpath))
+                s_d20 = pd.Series(bst_d20.predict(sub_feats[d20_cols]), index=sub_feats.index, name="score")
+                generated["lgb_dual20_plus_20d"] = _normalize_pred_df(s_d20, dtype=np.float32)
 
         if "lgb_star_plus_5d" in needed_models:
             plus_cols = json.loads((resolved_models_dir / "lgb_star_plus_5d_features.json").read_text(encoding="utf-8"))
@@ -397,9 +438,14 @@ def extend_star_rolling_preds(
             raise ValueError(f"NaN predictions generated for STAR {key} in {start_str}..{end_str}")
 
         old_dates = existing.index.get_level_values(0)
-        keep_mask = (~old_dates.isin(target_set)) | (old_dates <= base_end_ts)
-        merged = pd.concat([existing.loc[keep_mask], new_slice], axis=0)
-        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        if allow_overwrite:
+            keep_mask = (~old_dates.isin(target_set)) | (old_dates <= base_end_ts)
+            merged = pd.concat([existing.loc[keep_mask], new_slice], axis=0)
+            merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        else:
+            # Append-Only: never overwrite already-recorded frozen OOS or live dates
+            merged = pd.concat([existing, new_slice], axis=0)
+            merged = merged[~merged.index.duplicated(keep="first")].sort_index()
         merged["score"] = merged["score"].astype(orig_dtype)
 
         _write_pickle_atomic(merged, pkl_path)
@@ -713,11 +759,20 @@ def generate_picks(
     csv_path = out_dir / f"picks_{target_date}.csv"
     out_df.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
+    degraded_reasons: list[str] = []
+    if not has_tr:
+        if bool(meta.get("tr_5d_skipped_on_colab")):
+            degraded_reasons.append("tr_5d_skipped_on_colab")
+        else:
+            degraded_reasons.append("missing_or_mismatched_tr_5d")
+
     meta_out = {
         "date": target_date,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "model_version": meta.get("version"),
         "has_tr_5d": has_tr,
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
         "regime": regime,
         "regime_label": regime_label,
         "target_exposure": target_exp,

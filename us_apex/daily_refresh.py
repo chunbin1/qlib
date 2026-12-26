@@ -228,9 +228,7 @@ def _run_opt_iv_infer_safe(
     )
 
 
-def _models_need_retrain(force: bool) -> bool:
-    if force:
-        return True
+def _missing_model_artifacts() -> list[str]:
     req = (
         MODELS_DIR / "lgb_mono.txt",
         MODELS_DIR / "cat_mono.cbm",
@@ -241,7 +239,13 @@ def _models_need_retrain(force: bool) -> bool:
         CACHE_DIR / "pred_monotone_trees.parquet",
         CACHE_DIR / "pred_master_gate.parquet",
     )
-    if not all(p.is_file() for p in req):
+    return [str(p) for p in req if not p.is_file()]
+
+
+def _models_need_retrain(force: bool) -> bool:
+    if force:
+        return True
+    if _missing_model_artifacts():
         return True
     try:
         meta = json.loads((MODELS_DIR / "trees_meta.json").read_text(encoding="utf-8"))
@@ -272,10 +276,19 @@ def _incremental_infer() -> None:
     panel = pd.read_parquet(CACHE_DIR / "us_apex_panel.parquet")
     panel["date"] = pd.to_datetime(panel["date"])
     sub_panel = panel[panel["date"] >= pd.Timestamp(fold_start)].copy()
-    if "raw_vol_20d" not in sub_panel.columns:
-        sub_panel["raw_vol_20d"] = sub_panel["vol_20d"]
-    if "raw_log_dv_20d" not in sub_panel.columns:
-        sub_panel["raw_log_dv_20d"] = sub_panel["log_dv_20d"]
+    if "raw_vol_20d" not in sub_panel.columns or "raw_log_dv_20d" not in sub_panel.columns:
+        missing_raw = [c for c in ("raw_vol_20d", "raw_log_dv_20d") if c not in sub_panel.columns]
+        # Only fall back to un-normalized raw vol_20d / log_dv_20d when verified raw (non-negative & not [-1,1] ranked)
+        for raw_c, base_c in (("raw_vol_20d", "vol_20d"), ("raw_log_dv_20d", "log_dv_20d")):
+            if raw_c in missing_raw:
+                if base_c not in sub_panel.columns:
+                    raise RuntimeError(f"us_apex_panel 缺少风控原始列 {raw_c}（且无 {base_c}），拒绝静默退化")
+                vals = pd.to_numeric(sub_panel[base_c], errors="coerce").dropna()
+                if vals.empty or float(vals.min()) < 0.0:
+                    raise RuntimeError(
+                        f"us_apex_panel 缺少 {raw_c} 且 {base_c} 含负值（疑似已截面标准化），拒绝冒充原始风控列"
+                    )
+                sub_panel[raw_c] = sub_panel[base_c]
 
     new_trees = m04.predict_trees_from_models(sub_panel, models_dir=MODELS_DIR)
     old_trees = pd.read_parquet(CACHE_DIR / "pred_monotone_trees.parquet")
@@ -446,14 +459,30 @@ def main() -> None:
             if not args.skip_daily_fetch:
                 _sync_recent_daily_bars(exp_target, allow_stale=bool(args.allow_stale))
 
-            need_retrain = _models_need_retrain(args.retrain)
+            retrain_recommended = _models_need_retrain(False)
+            missing_artifacts = _missing_model_artifacts()
+            run_full_retrain = bool(args.retrain)
+            if not run_full_retrain and missing_artifacts:
+                raise FileNotFoundError(
+                    "US Apex 实盘权重或历史 OOF 预测缺失，拒绝在日常刷新中自动触发本地 18 折重训并覆写全历史："
+                    f"{missing_artifacts}。请先在 Colab 运行 us_apex/retrain_us_apex_live.py（或显式传 --retrain）。"
+                )
+            if not run_full_retrain and retrain_recommended:
+                print(
+                    f"[WARN] retrain_recommended=True: US Apex 权重已超过 {RETRAIN_MAX_DAYS} 天，"
+                    "为避免本地 Mac 跑 18 折训练及全表覆写历史实盘分，本次继续增量推理；"
+                    "请择机通过 Colab 运行 us_apex/retrain_us_apex_live.py 刷新单折实盘权重。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
             _run_py(py, US_APEX_DIR / "01_build_universe_and_news_input.py")
             _run_py(py, US_APEX_DIR / "02_run_finbert_gpu.py", ["--incremental"])
-            step03_args = [] if need_retrain else ["--skip-audit"]
+            step03_args = [] if run_full_retrain else ["--skip-audit"]
             _run_py(py, US_APEX_DIR / "03_build_features_and_dump_qlib.py", step03_args)
 
-            if need_retrain:
-                print("[Refresh] Running full model training and saving weights...", flush=True)
+            if run_full_retrain:
+                print("[Refresh] Running explicit --retrain full model training and saving weights...", flush=True)
                 _run_py(py, US_APEX_DIR / "04_train_monotone_qlib.py")
                 _run_py(py, US_APEX_DIR / "05_train_master_gate_gpu.py")
                 _run_opt_iv_infer_safe()

@@ -540,7 +540,12 @@ def test_cr2_persist_live_focal_preds_and_retrain_m1_m2_strict_exit(tmp_path: Pa
     _persist_live_focal_preds(df2, hub_root=hub)
     got2 = pd.read_parquet(out_p)
     assert len(got2) == 2
-    assert float(got2.loc[got2["code"] == "SZ000001", "focal_minesweep_blend"].iloc[0]) == pytest.approx(1.75)
+    # Append-Only anti-backfill: existing frozen 2026-12-15 score (1.25) is preserved by default
+    assert float(got2.loc[got2["code"] == "SZ000001", "focal_minesweep_blend"].iloc[0]) == pytest.approx(1.25)
+    # Explicit allow_overwrite=True permits intentional recomputation
+    _persist_live_focal_preds(df2, hub_root=hub, allow_overwrite=True)
+    got3 = pd.read_parquet(out_p)
+    assert float(got3.loc[got3["code"] == "SZ000001", "focal_minesweep_blend"].iloc[0]) == pytest.approx(1.75)
 
     # Verify retrain_m1.sh refresh_live_signals behavior with fake PYTHON that fails on M2
     script_path = Path(__file__).resolve().parents[1] / "cn_limit_lab" / "micro_limit" / "retrain_m1.sh"

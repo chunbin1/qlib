@@ -744,6 +744,9 @@ def _write_strategy_outputs(
         latest_payload["micro_5m_fallback"] = bool(model_meta["micro_5m_fallback"])
         latest_payload["micro_5m_latest_coverage"] = model_meta.get("micro_5m_latest_coverage")
         latest_payload["micro_5m_max_date"] = model_meta.get("micro_5m_max_date")
+    if isinstance(model_meta, dict) and model_meta.get("degraded"):
+        latest_payload["degraded"] = True
+        latest_payload["degraded_reasons"] = list(model_meta.get("degraded_reasons") or [])
     hub_io.save_json_atomic(out_dir / "latest.json", latest_payload)
     if backtest_payload is not None:
         hub_io.save_json_atomic(out_dir / "backtest_summary.json", backtest_payload)

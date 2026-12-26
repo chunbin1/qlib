@@ -45,6 +45,7 @@ from cn_data_hub.io import StoreLock, load_json, save_json_atomic
 from cn_data_hub.v2.contract import (
     DEFAULT_GDRIVE_FOLDER_NAME,
     DEFAULT_HOT_YEAR,
+    default_hot_year,
     DEFAULT_HUB_ROOT as _CONTRACT_HUB_ROOT,
     FEATURE_GROUP_ALIASES,
     HUB_V2_VERSION,
@@ -349,7 +350,7 @@ def build_manifest(
                 if isinstance(item, dict) and item.get("rel_path"):
                     existing_by_path[str(item["rel_path"])] = item
 
-    eff_hot_year = DEFAULT_HOT_YEAR if hot_year is None else int(hot_year)
+    eff_hot_year = default_hot_year(root) if hot_year is None else int(hot_year)
     files = discover_hub_files(root)
     shards: list[dict[str, Any]] = []
     total_bytes = 0

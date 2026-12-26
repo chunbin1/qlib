@@ -589,6 +589,10 @@ def _write_df_by_year_shards(
         sub = work.loc[years == yr]
         fn = shard_filename(int(yr), hot_year=hot_year)
         write_parquet_zstd_atomic(sub, out_dir / fn, schema=schema)
+        if int(yr) < int(hot_year):
+            stale_ytd = out_dir / f"year={int(yr)}_ytd.parquet"
+            if stale_ytd.is_file():
+                stale_ytd.unlink()
         shard_counts[fn] = int(len(sub))
     return shard_counts
 
@@ -865,6 +869,10 @@ def bootstrap_equities_silver(
         )
         fn = shard_filename(int(yr), hot_year=hot_year)
         write_parquet_zstd_atomic(tbl, eq_out_dir / fn, schema=EQUITY_BAR_SCHEMA)
+        if int(yr) < int(hot_year):
+            stale_ytd = eq_out_dir / f"year={int(yr)}_ytd.parquet"
+            if stale_ytd.is_file():
+                stale_ytd.unlink()
         shard_counts[fn] = int(n_rows)
         total_rows += int(n_rows)
 

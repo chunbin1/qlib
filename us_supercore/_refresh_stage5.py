@@ -448,27 +448,7 @@ def infer_stage5_oos_dates(
     if panel.empty:
         raise SuperCoreRefreshError(f"us_apex_panel.parquet has no rows for target dates {norm_targets}")
 
-    for aux_p in (p_s5_orth, p_dyn, p_ov, p_s3):
-        aux = _read_dates(aux_p)
-        if aux.empty or "symbol" not in aux.columns:
-            continue
-        add_cols = [c for c in aux.columns if c not in panel.columns]
-        if add_cols:
-            panel = panel.merge(aux[["date", "symbol"] + add_cols], on=["date", "symbol"], how="left")
-
-    # Ensure cond_log_dv_20d / blowoff_ext_pen / is_quality_vetoed / is_blowoff_reversal present
-    if "cond_log_dv_20d" not in panel.columns and "log_dv_20d" in panel.columns:
-        panel["cond_log_dv_20d"] = panel["log_dv_20d"]
-    if "blowoff_ext_pen" not in panel.columns:
-        panel["blowoff_ext_pen"] = 0.0
-    if "is_quality_vetoed" not in panel.columns:
-        panel["is_quality_vetoed"] = False
-    if "is_blowoff_reversal" not in panel.columns:
-        panel["is_blowoff_reversal"] = False
-    if "pit_quality_veto_v2" not in panel.columns:
-        panel["pit_quality_veto_v2"] = panel["is_quality_vetoed"]
-
-    # Collect all feature names needed by trees & MASTER-Gate
+    # Collect all feature names needed by trees & MASTER-Gate BEFORE validating upstream completeness
     pt_bundle = torch.load(
         checkpoints_dir / STAGE5_CHAMPION_MG_GROUP / "master_gate_5s.pt",
         map_location="cpu",
@@ -485,14 +465,70 @@ def infer_stage5_oos_dates(
         tree_specs[gname] = spec_g
         all_feats.update(c for c, _ in spec_g)
 
+    # Verify p_dyn freshness before merging (fail closed if dyn_v2 features are required and p_dyn lags target_dates)
+    dyn_required = any(c.startswith(("dyn_", "pit_inv_", "pit_dio_", "pit_gm_", "pit_rev_", "pit_backlog_", "sc_")) or c == "z_demand_fund" for c in all_feats)
+    if dyn_required:
+        if not p_dyn.is_file():
+            raise SuperCoreRefreshError(
+                f"Stage 5 增量推理缺少上游 dyn_v2 信号表 {p_dyn}（fail-closed，拒绝填 0.0）"
+            )
+        dyn_dates_s = pd.to_datetime(pd.read_parquet(p_dyn, columns=["date"])["date"]).dt.normalize()
+        dyn_max_iso = dyn_dates_s.max().strftime("%Y-%m-%d") if not dyn_dates_s.empty else ""
+        if dyn_max_iso < max(norm_targets):
+            raise SuperCoreRefreshError(
+                f"Stage 5 增量推理上游 supercore_dynamic_signals.parquet 滞后 "
+                f"(latest={dyn_max_iso or 'NONE'} < target={max(norm_targets)}，fail-closed)"
+            )
+
+    for aux_p in (p_s5_orth, p_dyn, p_ov, p_s3):
+        aux = _read_dates(aux_p)
+        if aux.empty or "symbol" not in aux.columns:
+            continue
+        add_cols = [c for c in aux.columns if c not in panel.columns]
+        if add_cols:
+            panel = panel.merge(aux[["date", "symbol"] + add_cols], on=["date", "symbol"], how="left")
+
+    # Compute exact causal trend-conditioned features (parity with stage5_supercore_colab.py)
+    if {"cond_log_dv_20d", "blowoff_ext_pen"} & all_feats:
+        req_trend_base = ("date", "mom_252_21", "idio_mom_120d", "high_252_ratio", "log_dv_20d")
+        miss_trend = [c for c in req_trend_base if c not in panel.columns]
+        if miss_trend:
+            raise SuperCoreRefreshError(
+                f"Stage 5 增量推理缺少计算 cond_log_dv_20d / blowoff_ext_pen 所需原始列（fail-closed）：{miss_trend}"
+            )
+        from us_supercore.fundamental_demand import compute_trend_conditioned_features
+
+        panel = compute_trend_conditioned_features(panel)
+
+    # Require authentic veto & blowoff columns (no silent default to False!)
+    if "is_quality_vetoed" not in panel.columns:
+        raise SuperCoreRefreshError(
+            "Stage 5 增量推理缺少 is_quality_vetoed 列（上游 supercore_overnight_signals 未覆盖目标日，fail-closed）"
+        )
+    if "is_blowoff_reversal" not in panel.columns:
+        if dyn_required:
+            raise SuperCoreRefreshError(
+                "Stage 5 增量推理缺少 is_blowoff_reversal 列（上游 supercore_dynamic_signals 未覆盖目标日，fail-closed）"
+            )
+        panel["is_blowoff_reversal"] = False
+    if "pit_quality_veto_v2" not in panel.columns:
+        if p_s5_orth.is_file():
+            raise SuperCoreRefreshError(
+                "Stage 5 增量推理缺少 pit_quality_veto_v2 列（stage5_stock_orth_panel 未覆盖目标日，fail-closed）"
+            )
+        panel["pit_quality_veto_v2"] = panel["is_quality_vetoed"]
+
+    missing_model_feats = [c for c in sorted(all_feats) if c not in panel.columns]
+    if missing_model_feats:
+        raise SuperCoreRefreshError(
+            f"Stage 5 增量推理缺少模型必需特征列（fail-closed，拒绝填 0.0）：{missing_model_feats}"
+        )
+
     rk_df = pd.DataFrame(index=panel.index)
     for c in sorted(all_feats):
-        if c not in panel.columns:
-            rk_df[c] = np.float32(0.0)
-        else:
-            col_num = pd.to_numeric(panel[c], errors="coerce")
-            rk = col_num.groupby(panel["date"], sort=False).rank(pct=True)
-            rk_df[c] = (rk * 2.0 - 1.0).fillna(0.0).astype(np.float32)
+        col_num = pd.to_numeric(panel[c], errors="coerce")
+        rk = col_num.groupby(panel["date"], sort=False).rank(pct=True)
+        rk_df[c] = (rk * 2.0 - 1.0).fillna(0.0).astype(np.float32)
 
     out = panel[["date", "symbol", "is_quality_vetoed", "is_blowoff_reversal", "pit_quality_veto_v2"]].copy()
 

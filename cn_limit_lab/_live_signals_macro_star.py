@@ -29,8 +29,10 @@ from cn_limit_lab._live_signals_common import (
     STRATEGY_SPECS,
     _compute_raw_bar_returns_np,
     infer_cn_board_label,
+    latest_hub_equity_date,
     load_security_names,
     lot_size_for_code,
+    resolve_first_valid_live_score_date,
     to_qlib_code,
     to_qmt_code,
 )
@@ -332,16 +334,18 @@ def export_macro_core5_t0_etf(
         zero_sc = pd.Series(0.0, index=bt_1x["nav"].index)
 
         end_yr = eff_end[:4]
+        w_key_full = f"2020-{end_yr}"
+        w_key_oos = f"2023-{end_yr}"
         windows_out: dict[str, Any] = {}
-        for w_key, w_lbl, w_s in [
-            (f"2020-{end_yr}", f"2020–{end_yr}（7年完整周期·T+0跨资产ETF整手回测）", "2020-01-02"),
-            (f"2023-{end_yr}", f"2023–{end_yr}（纯样本外OOS·T+0跨资产ETF整手回测）", "2023-01-03"),
+        for w_key, w_alias, w_lbl, w_s in [
+            (w_key_full, "full_from_2020", f"2020–{end_yr}（完整周期·T+0跨资产ETF整手回测）", "2020-01-02"),
+            (w_key_oos, "oos_from_2023", f"2023–{end_yr}（纯样本外OOS·T+0跨资产ETF整手回测）", "2023-01-03"),
         ]:
             m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
             m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
             ser = _build_daily_series_payload(bt_1x["nav"], zero_sc, bt_1x["exposure"], csi_s, ew_macro, w_s, eff_end, is_macro_etf=True)
             w_trade_cnt = sum(1 for tr in fresh_trades["trades"] if w_s <= tr["date"] <= eff_end)
-            windows_out[w_key] = {
+            win_entry = {
                 "label": w_lbl,
                 "start_date": w_s,
                 "end_date": eff_end,
@@ -362,10 +366,14 @@ def export_macro_core5_t0_etf(
                     }
                 },
             }
+            windows_out[w_key] = win_entry
+            windows_out[w_alias] = win_entry
         bt_payload = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "engine": "cn_data_hub_v2_etf_lot_sim",
             "default_strategy": strategy_key,
+            "default_window": w_key_full,
+            "default_oos_window": w_key_oos,
             "fee_model": "ETF免印花税 / 买万1.1·卖万1.1 / 默认双边滑点10bps(2x=20bps) / 100份整手",
             "windows": windows_out,
         }
@@ -484,6 +492,137 @@ def _score_live_star_boosters_from_hub(
     return p_plus, p_pure
 
 
+def _score_live_star_boosters_3way_from_hub(
+    live_dates: list[pd.Timestamp],
+    star_codes: list[str],
+    hub_root: Path = DEFAULT_HUB_ROOT,
+    star_models_dir: Path = DEFAULT_STAR_MODELS_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame | None]:
+    """Score 5d boosters AND authentic `lgb_dual20_plus_20d.txt` when installed."""
+    import contextlib
+    import io
+    import lightgbm as lgb
+
+    d20_model_path = star_models_dir / "lgb_dual20_plus_20d.txt"
+    d20_feat_path = star_models_dir / "lgb_dual20_plus_20d_features.json"
+    if not (d20_model_path.is_file() and d20_feat_path.is_file()):
+        p_plus, p_pure = _score_live_star_boosters_from_hub(
+            live_dates, star_codes, hub_root=hub_root, star_models_dir=star_models_dir
+        )
+        return p_plus, p_pure, None
+
+    d_max = max(live_dates)
+    d_start = (min(live_dates) - pd.Timedelta(days=240)).strftime("%Y-%m-%d")
+    d_end = d_max.strftime("%Y-%m-%d")
+    with tempfile.TemporaryDirectory(prefix="hub_v2_star_sb_") as tmp_sb:
+        proj = project_star_picker_view(hub_root, start=d_start, end=d_end, out_dir=Path(tmp_sb))
+        qlib_sb_dir = proj["written"]["qlib_sandbox_dir"]
+        old_cwd = os.getcwd()
+        old_sys_path = list(sys.path)
+        try:
+            clean_sp: list[str] = []
+            for sp in old_sys_path:
+                cand_root = Path(sp if sp else old_cwd)
+                if (cand_root / "qlib" / "data" / "ops.py").is_file() and not any(
+                    (cand_root / "qlib" / "data" / "_libs").glob("rolling*.so")
+                ):
+                    continue
+                clean_sp.append(sp)
+            sys.path[:] = clean_sp
+            os.chdir(tmp_sb)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                import qlib
+                from qlib.constant import REG_CN
+                from qlib.contrib.data.loader import Alpha158DL
+                from qlib.data import D
+
+                qlib.init(provider_uri=str(qlib_sb_dir), region=REG_CN, kernels=1)
+                fields_base, names_base = Alpha158DL.get_feature_config()
+                fields = list(fields_base) + [expr for expr, _ in STAR_CUSTOM_FEATURES]
+                names = list(names_base) + [nm for _, nm in STAR_CUSTOM_FEATURES]
+                raw_df = D.features(D.instruments("star_market"), fields, start_time=d_start, end_time=d_end)
+        finally:
+            os.chdir(old_cwd)
+            sys.path[:] = old_sys_path
+
+    raw_df.columns = names
+    panel_df = raw_df.swaplevel().sort_index()
+    panel_df.index.names = ["datetime", "instrument"]
+    panel_df = panel_df.astype(np.float32)
+    for col in ("ROC5", "ROC20", "AMT_SURGE_20D", "LOG_AMT_20D", "SHARPE_MOM_20D", "GAP_5D", "INTRA_5D"):
+        if col in panel_df.columns:
+            panel_df[f"CS_RANK_{col}"] = panel_df[col].groupby(level=0).rank(pct=True).astype(np.float32)
+
+    pure_cols = json.loads((star_models_dir / "lgb_dual20_pure_5d_features.json").read_text(encoding="utf-8"))
+    plus_cols = json.loads((star_models_dir / "lgb_star_plus_5d_features.json").read_text(encoding="utf-8"))
+    d20_cols = json.loads(d20_feat_path.read_text(encoding="utf-8"))
+    bst_pure = lgb.Booster(model_file=str(star_models_dir / "lgb_dual20_pure_5d.txt"))
+    bst_plus = lgb.Booster(model_file=str(star_models_dir / "lgb_star_plus_5d.txt"))
+    bst_d20 = lgb.Booster(model_file=str(d20_model_path))
+
+    tset = set(pd.DatetimeIndex(live_dates))
+    sub = panel_df.loc[panel_df.index.get_level_values(0).isin(tset)]
+    idx_dt = pd.DatetimeIndex(sorted(tset))
+    p_pure = pd.Series(bst_pure.predict(sub[pure_cols]), index=sub.index).unstack("instrument").reindex(index=idx_dt, columns=star_codes).astype("float32")
+    p_plus = pd.Series(bst_plus.predict(sub[plus_cols]), index=sub.index).unstack("instrument").reindex(index=idx_dt, columns=star_codes).astype("float32")
+    p_d20 = pd.Series(bst_d20.predict(sub[d20_cols]), index=sub.index).unstack("instrument").reindex(index=idx_dt, columns=star_codes).astype("float32")
+    return p_plus, p_pure, p_d20
+
+
+def _persist_live_star_c3_preds(
+    pred_df: pd.DataFrame,
+    *,
+    hub_root: Path,
+    allow_overwrite: bool = False,
+) -> Path | None:
+    """Atomically persist STAR C3 live branch predictions in Append-Only mode (keep='first')."""
+    if pred_df is None or pred_df.empty:
+        return None
+    cols = ["date", "code", "star_plus_5d", "dual20_pure_5d", "dual20_plus_20d"]
+    work = pred_df.copy()
+    for c in cols[2:]:
+        if c not in work.columns:
+            work[c] = np.nan
+    work = work[cols].copy()
+    work["date"] = pd.to_datetime(work["date"]).dt.tz_localize(None)
+    work["code"] = work["code"].astype(str)
+    for c in cols[2:]:
+        work[c] = pd.to_numeric(work[c], errors="coerce").astype(np.float32)
+    has_any = work[cols[2:]].notna().any(axis=1)
+    work = work[has_any].copy()
+    if work.empty:
+        return None
+
+    out_dir = Path(hub_root).expanduser() / "models" / "star_c3_live"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "live_star_c3_preds.parquet"
+    if out_path.is_file():
+        old_df = pd.read_parquet(out_path)
+        old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
+        old_df["code"] = old_df["code"].astype(str)
+        for c in cols[2:]:
+            if c not in old_df.columns:
+                old_df[c] = np.nan
+            old_df[c] = pd.to_numeric(old_df[c], errors="coerce").astype(np.float32)
+        if allow_overwrite:
+            merged = pd.concat([old_df[cols], work], ignore_index=True).drop_duplicates(
+                subset=["date", "code"], keep="last"
+            )
+        else:
+            # Preserve frozen per-branch values (combine_first keeps existing non-nulls, fills only missing)
+            idx_old = old_df[cols].drop_duplicates(subset=["date", "code"], keep="first").set_index(["date", "code"])
+            idx_new = work.drop_duplicates(subset=["date", "code"], keep="first").set_index(["date", "code"])
+            merged = idx_old.combine_first(idx_new).reset_index()[cols]
+    else:
+        merged = work.drop_duplicates(subset=["date", "code"], keep="first")
+
+    merged = merged.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+    tmp_path = out_dir / f".live_star_c3_preds.{os.getpid()}.tmp.parquet"
+    merged.to_parquet(tmp_path, index=False, compression="zstd")
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
 def _fill_star_oof_missing_dates(
     cal: pd.DatetimeIndex,
     star_cols: list[str],
@@ -491,11 +630,22 @@ def _fill_star_oof_missing_dates(
     oof_pure: pd.DataFrame,
     oof_d20: pd.DataFrame,
     mom60_sh_all: pd.DataFrame,
-    score_live_fn: Callable[[list[pd.Timestamp], list[str]], tuple[pd.DataFrame, pd.DataFrame]],
+    score_live_fn: Callable[[list[pd.Timestamp], list[str]], tuple[pd.DataFrame, ...]],
     *,
     eval_start: str = "2023-01-03",
+    allow_d20_mom60_fallback: bool = True,
+    diag_out: dict[str, Any] | None = None,
+    first_valid_live_score_date: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Independently detect and backfill all-NaN dates for each STAR OOF branch without altering existing OOF values."""
+    """Independently detect and backfill all-NaN dates for each STAR OOF branch without altering existing OOF values.
+
+    - Uses authentic `lgb_dual20_plus_20d` predictions whenever `score_live_fn` returns a 3-tuple with non-None `live_d20`.
+    - When `lgb_dual20_plus_20d` is absent and `missing_d20` is non-empty:
+      - If `allow_d20_mom60_fallback=False`, raises `FileNotFoundError` (strict Fail-Closed).
+      - If `allow_d20_mom60_fallback=True`, emits an explicit stderr `[WARN][DEGRADED]` and records
+        `diag_out["degraded"] = True` + `diag_out["degraded_reasons"]` (never silent substitution!).
+    - Enforces `first_valid_live_score_date` anti-backfill hard guard when supplied.
+    """
     eval_cal = cal[cal >= pd.Timestamp(eval_start)]
     if len(eval_cal) == 0 or not star_cols:
         return oof_plus, oof_pure, oof_d20
@@ -504,9 +654,23 @@ def _fill_star_oof_missing_dates(
     missing_pure = list(eval_cal[~oof_pure.loc[eval_cal, star_cols].notna().any(axis=1)])
     missing_d20 = list(eval_cal[~oof_d20.loc[eval_cal, star_cols].notna().any(axis=1)])
 
-    live_booster_dates = sorted(set(missing_plus) | set(missing_pure))
+    live_booster_dates = sorted(set(missing_plus) | set(missing_pure) | (set(missing_d20) if not allow_d20_mom60_fallback else set()))
+    if first_valid_live_score_date is not None:
+        all_req_live = sorted(set(missing_plus) | set(missing_pure) | set(missing_d20))
+        viol = [d for d in all_req_live if d < first_valid_live_score_date]
+        if viol:
+            raise ValueError(
+                f"Anti-backfill gate blocked STAR C3 live scoring for {[d.strftime('%Y-%m-%d') for d in viol[:5]]}: "
+                f"earlier than first_valid_live_score_date={first_valid_live_score_date.strftime('%Y-%m-%d')}"
+            )
+
+    live_d20: pd.DataFrame | None = None
     if live_booster_dates:
-        live_plus, live_pure = score_live_fn(live_booster_dates, star_cols)
+        res_scored = score_live_fn(live_booster_dates, star_cols)
+        if len(res_scored) >= 3:
+            live_plus, live_pure, live_d20 = res_scored[0], res_scored[1], res_scored[2]
+        else:
+            live_plus, live_pure = res_scored[0], res_scored[1]
         if missing_plus:
             idx_plus = pd.DatetimeIndex(missing_plus).intersection(live_plus.index)
             if len(idx_plus):
@@ -517,9 +681,33 @@ def _fill_star_oof_missing_dates(
                 oof_pure.loc[idx_pure, star_cols] = live_pure.loc[idx_pure, star_cols].astype("float32")
 
     if missing_d20:
-        idx_d20 = pd.DatetimeIndex(missing_d20).intersection(mom60_sh_all.index)
-        if len(idx_d20):
-            oof_d20.loc[idx_d20, star_cols] = mom60_sh_all.loc[idx_d20, star_cols].astype("float32")
+        if live_d20 is not None and not live_d20.empty:
+            idx_d20 = pd.DatetimeIndex(missing_d20).intersection(live_d20.index)
+            if len(idx_d20):
+                oof_d20.loc[idx_d20, star_cols] = live_d20.loc[idx_d20, star_cols].astype("float32")
+        else:
+            if not allow_d20_mom60_fallback:
+                raise FileNotFoundError(
+                    "STAR C3 missing authentic lgb_dual20_plus_20d live predictions for "
+                    f"{len(missing_d20)} date(s) (first={missing_d20[0].strftime('%Y-%m-%d')}); "
+                    "refusing silent mom60_sh substitution."
+                )
+            d20_strs = [d.strftime("%Y-%m-%d") for d in missing_d20]
+            print(
+                f"[STAR C3][WARN][DEGRADED] lgb_dual20_plus_20d live model missing for {len(missing_d20)} date(s) "
+                f"({d20_strs[0]}..{d20_strs[-1]}); degrading 20d branch to causal mom60_sh.",
+                file=sys.stderr,
+                flush=True,
+            )
+            if diag_out is not None:
+                diag_out["degraded"] = True
+                reasons = list(diag_out.get("degraded_reasons") or [])
+                reasons.append("missing_lgb_dual20_plus_20d_model:fallback_to_mom60_sh")
+                diag_out["degraded_reasons"] = reasons
+                diag_out["d20_fallback_dates"] = d20_strs
+            idx_d20 = pd.DatetimeIndex(missing_d20).intersection(mom60_sh_all.index)
+            if len(idx_d20):
+                oof_d20.loc[idx_d20, star_cols] = mom60_sh_all.loc[idx_d20, star_cols].astype("float32")
 
     return oof_plus, oof_pure, oof_d20
 
@@ -556,8 +744,7 @@ def export_star_c3_k6_catalyst_etf(
     names = names_map or load_security_names(hub_root)
 
     hs = HubStore(hub_root)
-    eq_dates_tbl = hs.load_bars("equities", columns=["raw_close"], start="2026-11-01", as_arrow=True)
-    max_hub_dt = pd.to_datetime(eq_dates_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+    max_hub_dt = latest_hub_equity_date(hs)
     eff_end = target_date or max_hub_dt
 
     c_store = cat_hub_mod.load_catalyst_store_from_hub(
@@ -593,7 +780,30 @@ def export_star_c3_k6_catalyst_etf(
     oof_d20 = _load_oof_pkl("pred_lgb_dual20_plus_20d.pkl")
     oof_pure = _load_oof_pkl("pred_lgb_dual20_pure_5d.pkl")
 
-    # Independently backfill missing dates per branch (`oof_plus`/`oof_pure` via live boosters; `oof_d20` via causal `mom60_sh`)
+    # Append-Only anti-backfill: overlay frozen historical live STAR C3 predictions FIRST so retrains never rewrite past live scores
+    frozen_c3_path = Path(hub_root).expanduser() / "models" / "star_c3_live" / "live_star_c3_preds.parquet"
+    if frozen_c3_path.is_file():
+        f_df = pd.read_parquet(frozen_c3_path)
+        f_df["date"] = pd.to_datetime(f_df["date"]).dt.tz_localize(None)
+        for col_name, target_df in (("star_plus_5d", oof_plus), ("dual20_pure_5d", oof_pure), ("dual20_plus_20d", oof_d20)):
+            if col_name in f_df.columns:
+                piv = f_df.pivot_table(index="date", columns="code", values=col_name, aggfunc="first").reindex(
+                    index=cal, columns=codes
+                ).astype("float32")
+                target_df.update(piv, overwrite=False)
+
+    s_meta: dict[str, Any] = {}
+    if (DEFAULT_STAR_MODELS_DIR / "model_meta.json").is_file():
+        s_meta = json.loads((DEFAULT_STAR_MODELS_DIR / "model_meta.json").read_text(encoding="utf-8"))
+    star_live_diag: dict[str, Any] = {}
+    min_safe_star_dt = resolve_first_valid_live_score_date(s_meta)
+    eval_cal_star = cal[cal >= pd.Timestamp("2023-01-03")]
+    pre_missing_dates = sorted(
+        set(eval_cal_star[~oof_plus.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+        | set(eval_cal_star[~oof_pure.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+        | set(eval_cal_star[~oof_d20.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+    )
+
     mom60_sh_all = (fw["roc_60"] / (fw["vol20"] * math.sqrt(252.0) + 0.05)).astype("float32")
     oof_plus, oof_pure, oof_d20 = _fill_star_oof_missing_dates(
         cal,
@@ -602,9 +812,27 @@ def export_star_c3_k6_catalyst_etf(
         oof_pure,
         oof_d20,
         mom60_sh_all,
-        lambda dts, cols: _score_live_star_boosters_from_hub(dts, cols, hub_root=hub_root),
+        lambda dts, cols: _score_live_star_boosters_3way_from_hub(dts, cols, hub_root=hub_root),
         eval_start="2023-01-03",
+        allow_d20_mom60_fallback=True,
+        diag_out=star_live_diag,
+        first_valid_live_score_date=min_safe_star_dt,
     )
+    if pre_missing_dates:
+        new_rows: list[pd.DataFrame] = []
+        for dt_ts in pre_missing_dates:
+            df_d = pd.DataFrame(
+                {
+                    "date": dt_ts,
+                    "code": star_cols,
+                    "star_plus_5d": oof_plus.loc[dt_ts, star_cols].to_numpy(dtype=np.float32),
+                    "dual20_pure_5d": oof_pure.loc[dt_ts, star_cols].to_numpy(dtype=np.float32),
+                    "dual20_plus_20d": oof_d20.loc[dt_ts, star_cols].to_numpy(dtype=np.float32),
+                }
+            )
+            new_rows.append(df_d)
+        if new_rows:
+            _persist_live_star_c3_preds(pd.concat(new_rows, ignore_index=True), hub_root=hub_root, allow_overwrite=False)
 
     p1 = cs_rank_pct(oof_plus, star_liq30)
     p2 = cs_rank_pct(oof_d20, star_liq30)
@@ -863,10 +1091,14 @@ def export_star_c3_k6_catalyst_etf(
             "universe": "star_market (SH688* 200+1sh exact lots, ADV>=30M)",
             "oos_range": ["2023-01-03", eff_end],
             "default_strategy": strategy_key,
+            "default_window": w_key_2023,
+            "default_oos_window": w_key_2023,
             "fee_model": "买万1.1(最低5元) / 股票卖万6.1 / ETF免印花税 / 股票30bps·ETF10bps双边滑点 / 科创板200+1股整手",
             "windows": {
                 w_key_2023: win_obj,
                 w_key_2020: win_obj,
+                "oos_from_2023": win_obj,
+                "full_from_2020": win_obj,
             },
         }
 
@@ -897,9 +1129,8 @@ def export_star_c3_k6_catalyst_etf(
         for dt_s in export_dates
     }
 
-    s_meta = {}
-    if (DEFAULT_STAR_MODELS_DIR / "model_meta.json").is_file():
-        s_meta = json.loads((DEFAULT_STAR_MODELS_DIR / "model_meta.json").read_text(encoding="utf-8"))
+    if star_live_diag:
+        s_meta = {**s_meta, **star_live_diag}
     return _write_strategy_outputs(
         strategy_key, spec, export_dates, pure_star_picks_by_date, pure_star_sc_exp_map, pure_star_def_exp_map, names, out_dir,
         model_meta=s_meta, backtest_payload=bt_payload, trades_payload=trades_to_write,

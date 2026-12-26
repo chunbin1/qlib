@@ -171,12 +171,15 @@ class _PriceCache:
     def _load_cn_open_wide(self) -> pd.DataFrame:
         if self._cn_open_wide is not None:
             return self._cn_open_wide
-        files = sorted(self.cn_bars_dir.glob("year=*.parquet"))
-        if not files:
+        from cn_data_hub.v2.contract import read_year_shards_dedup_pandas
+
+        raw = read_year_shards_dedup_pandas(
+            self.cn_bars_dir,
+            columns=["date", "code", "adj_open"],
+        )
+        if raw.empty:
             self._cn_open_wide = pd.DataFrame()
             return self._cn_open_wide
-        parts = [pd.read_parquet(f, columns=["date", "code", "adj_open"]) for f in files]
-        raw = pd.concat(parts, ignore_index=True)
         raw["date"] = _parse_date_col(raw["date"])
         raw["adj_open"] = pd.to_numeric(raw["adj_open"], errors="coerce").astype("float32")
         wide = raw.pivot_table(index="date", columns="code", values="adj_open", aggfunc="last").sort_index()

@@ -51,6 +51,19 @@ FOLDS = [
     ("20260622", "20260608", "20260701", "20261231"),
 ]
 
+
+def build_dynamic_centurion_folds(max_ymd: str | None = None) -> list[tuple[str, str, str, str]]:
+    """Preserve all pre-2027 historical folds verbatim and dynamically append semi-annual folds for > 20261231."""
+    out = list(FOLDS)
+    if not max_ymd or str(max_ymd) <= "20261231":
+        return out
+    end_yr = int(str(max_ymd)[:4])
+    for yr in range(2027, end_yr + 1):
+        out.append((f"{yr - 1}1220", f"{yr - 1}1206", f"{yr}0101", f"{yr}0630"))
+        if str(max_ymd) >= f"{yr}0701":
+            out.append((f"{yr}0620", f"{yr}0606", f"{yr}0701", f"{yr}1231"))
+    return out
+
 # Strictly <= 09:35 ET features (for 09:40 entry)
 FEATS_0940 = [
     "gap_z", "abs_gap_z", "gap_no_news", "rvol5", "cloc5", "b1_z", "rel_b1",
@@ -374,7 +387,7 @@ def main() -> None:
     x_0950_all = _cs_rank_norm(ev_940, FEATS_0950, "d")
     x_1005_all = _cs_rank_norm(ev, FEATS_1005, "d")
 
-    active_folds = list(FOLDS)
+    active_folds = build_dynamic_centurion_folds(str(ev["d"].max()) if len(ev) else None)
     dyn_cutoffs: dict[str, Any] | None = None
     if args.only_live_fold and args.dynamic_live_cutoff:
         dp_dates_only = pd.to_datetime(
@@ -404,7 +417,7 @@ def main() -> None:
             continue
         tr_df = ev_940.loc[m_tr].reset_index(drop=True)
         te_df = ev_940.loc[m_te].reset_index(drop=True)
-        is_last_fold = fi == len(FOLDS) - 1
+        is_last_fold = fi == len(active_folds) - 1
 
         # 1. 09:40 Short Breakdown/Fade (target = sh_0940_20)
         y_940 = np.clip(tr_df["sh_0940_20"].to_numpy(dtype=np.float32), -0.10, 0.15)
@@ -522,7 +535,7 @@ def main() -> None:
         tr_df = dp.loc[m_tr].reset_index(drop=True)
         te_df = dp.loc[m_te].reset_index(drop=True)
         y5 = np.clip(tr_df["y5_cs"].to_numpy(dtype=np.float32), -0.20, 0.20)
-        is_last_fold = fi == len(FOLDS) - 1
+        is_last_fold = fi == len(active_folds) - 1
 
         lgb_5 = lgb.LGBMRegressor(
             n_estimators=280, learning_rate=0.03, num_leaves=23, min_child_samples=250,
@@ -597,7 +610,7 @@ def main() -> None:
     meta = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "device": str(device),
-        "folds": len(FOLDS),
+        "folds": len(active_folds),
         "intraday_rows": len(preds_intra),
         "short_rows": len(preds_short),
         "elapsed_sec": round(time.time() - t0, 1),

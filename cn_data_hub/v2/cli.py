@@ -23,7 +23,11 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from cn_data_hub.v2.contract import DEFAULT_BRONZE_5M_DIR
+from cn_data_hub.v2.contract import (
+    DEFAULT_BRONZE_5M_DIR,
+    default_hot_year,
+    seal_year_shards,
+)
 
 from cn_data_hub.v2.cloud import (
     DEFAULT_COLAB_SCRATCH_DIR,
@@ -566,7 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_m5b.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_5M_DIR))
     p_m5b.add_argument("--start-year", type=int, default=2018)
     p_m5b.add_argument("--emit-start", default="2019-01-02")
-    p_m5b.add_argument("--hot-year", type=int, default=2026)
+    p_m5b.add_argument("--hot-year", type=int, default=None, help="Hot YTD year (default: dynamically derived from hub/calendar)")
     p_m5b.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after build")
     p_m5b.add_argument("--json", action="store_true", dest="cmd_json")
 
@@ -584,7 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_m5_sync.add_argument("--ssh-host", default="win-gpu")
     p_m5_sync.add_argument("--win-python", default=None)
-    p_m5_sync.add_argument("--hot-year", type=int, default=2026)
+    p_m5_sync.add_argument("--hot-year", type=int, default=None, help="Hot YTD year (default: dynamically derived from hub/calendar)")
     p_m5_sync.add_argument("--min-daily-stocks", type=int, default=3500, help="Min complete 48-bar stocks per day gate (0 disables)")
     p_m5_sync.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after sync")
     p_m5_sync.add_argument("--json", action="store_true", dest="cmd_json")
@@ -595,10 +599,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_m5s.add_argument("--end-date", default=None, help="Inclusive end date YYYY-MM-DD (default: latest Hub-v2 equity date)")
     p_m5s.add_argument("--ssh-host", default="win-gpu")
     p_m5s.add_argument("--win-python", default=None)
-    p_m5s.add_argument("--hot-year", type=int, default=2026)
+    p_m5s.add_argument("--hot-year", type=int, default=None, help="Hot YTD year (default: dynamically derived from hub/calendar)")
     p_m5s.add_argument("--min-daily-stocks", type=int, default=3500, help="Min complete 48-bar stocks per day gate (0 disables)")
     p_m5s.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after sync")
     p_m5s.add_argument("--json", action="store_true", dest="cmd_json")
+
+    # seal-year (atomic cold rollover from year=YYYY_ytd.parquet -> year=YYYY.parquet)
+    p_seal = sub.add_parser(
+        "seal-year",
+        help="Atomically seal a completed year's _ytd shards into immutable cold year=YYYY.parquet shards",
+    )
+    p_seal.add_argument("--year", type=int, required=True, help="Calendar year to seal (e.g. 2026)")
+    p_seal.add_argument("--no-manifest", action="store_true", help="Skip rebuilding manifests/manifest.json")
+    p_seal.add_argument("--json", action="store_true", dest="cmd_json")
 
     # sync-daily
     p_sd = sub.add_parser(
@@ -785,17 +798,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "micro-5m":
         from cn_data_hub.v2.micro_5m import build_all_micro_5m, sync_micro_5m, sync_micro_5m_from_xtdata
 
+        eff_hot_year = args.hot_year if args.hot_year is not None else default_hot_year(hub_root)
         if args.micro_5m_cmd == "build":
             res = build_all_micro_5m(
                 bronze_dir=args.bronze_dir,
                 hub_root=hub_root,
                 start_year=args.start_year,
                 emit_start_date=args.emit_start,
-                hot_year=args.hot_year,
+                hot_year=eff_hot_year,
                 log_fn=log_fn,
             )
             if args.update_manifest and res.get("ok"):
-                m = build_manifest(hub_root, preserve_existing=True, write=True, hot_year=args.hot_year)
+                m = build_manifest(hub_root, preserve_existing=True, write=True, hot_year=eff_hot_year)
                 res["manifest_sha256"] = m.get("manifest_sha256")
             _emit(res, as_json=as_json)
             return 0 if res.get("ok") else 1
@@ -808,7 +822,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 providers=args.providers,
                 ssh_host=args.ssh_host,
                 win_python=args.win_python,
-                hot_year=args.hot_year,
+                hot_year=eff_hot_year,
                 min_daily_stocks=args.min_daily_stocks,
                 update_manifest=args.update_manifest,
             )
@@ -821,9 +835,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             end_date=args.end_date,
             ssh_host=args.ssh_host,
             win_python=args.win_python,
-            hot_year=args.hot_year,
+            hot_year=eff_hot_year,
             min_daily_stocks=args.min_daily_stocks,
             update_manifest=args.update_manifest,
+        )
+        _emit(res, as_json=as_json)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "seal-year":
+        res = seal_year_shards(
+            hub_root,
+            year=args.year,
+            update_manifest=not args.no_manifest,
         )
         _emit(res, as_json=as_json)
         return 0 if res.get("ok") else 1

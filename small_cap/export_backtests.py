@@ -186,15 +186,21 @@ def main() -> None:
         },
     ]
 
+    end_dt_str = cal[-1].strftime("%Y-%m-%d")
+    end_yr = end_dt_str[:4]
+    w_full = f"2020-{end_yr}"
+    w_oos = f"2023-{end_yr}"
     windows_cfg = {
-        "2020-2026": ("2020-01-02", "2026-11-26", "2020–2026（7年完整周期）"),
+        w_full: ("2020-01-02", end_dt_str, f"2020–{end_yr}（完整周期）"),
         "2020-2025": ("2020-01-02", "2025-12-31", "2020–2025（6年微盘牛熊）"),
-        "2023-2026": ("2023-01-03", "2026-11-26", "2023–2026（近4年含踩踏与调整）"),
+        w_oos: ("2023-01-03", end_dt_str, f"2023–{end_yr}（纯样本外OOS）"),
     }
 
     summary: dict[str, Any] = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "default_strategy": "micro_ml25_k50_slowrot",
+        "default_window": w_full,
+        "default_oos_window": w_oos,
         "fee_model": "买万1.1 / 卖万6.1 / 默认双边滑点30bps / 真实涨跌停停牌锁仓",
         "windows": {wk: {"label": lbl, "start_date": sd, "end_date": ed, "strategies": {}} for wk, (sd, ed, lbl) in windows_cfg.items()},
     }
@@ -226,7 +232,7 @@ def main() -> None:
                 panels, w_df, slip_rt_bps=float(sbps), defensive_weights=def_w, defensive_ret=csi300_ret if def_w is not None else None
             )
             slip_stress[f"{sbps}bps"] = {
-                "2020-2026": compute_metrics(bt_s["nav"], bt_s["turnover"], bt_s["exposure"], start="2020-01-02", end="2026-11-26"),
+                w_full: compute_metrics(bt_s["nav"], bt_s["turnover"], bt_s["exposure"], start="2020-01-02", end=end_dt_str),
                 "2020-2025": compute_metrics(bt_s["nav"], bt_s["turnover"], bt_s["exposure"], start="2020-01-02", end="2025-12-31"),
             }
 
@@ -271,15 +277,20 @@ def main() -> None:
         t_path.write_text(json.dumps({"strategy": key, "count": len(trades_list), "trades": trades_list}, ensure_ascii=False, default=_json_default), encoding="utf-8")
         exported_files.append(t_path)
 
+    summary["windows"]["full_from_2020"] = summary["windows"][w_full]
+    summary["windows"]["oos_from_2023"] = summary["windows"][w_oos]
     sum_path = OUT_DIR / "backtest_summary.json"
     sum_path.write_text(json.dumps(summary, ensure_ascii=False, default=_json_default), encoding="utf-8")
     exported_files.append(sum_path)
 
-    # --- Build rotation_summary.json (3-strategy 2023-2026 & 2-strategy 2020-2026) ---
+    # --- Build rotation_summary.json (3-strategy OOS & 2-strategy full) ---
     print("[export] Building rotation_summary.json...")
+    from cn_limit_lab._live_signals_common import resolve_summary_window
+
     csi_4y, star_4y = load_other_strategies_2023_2026()
     d_csi = json.loads(CSI300_SUMMARY.read_text(encoding="utf-8"))
-    s_csi_7y = d_csi["windows"]["2020-2026"]["series"]
+    _, win_csi_7y = resolve_summary_window(d_csi, prefer="full")
+    s_csi_7y = win_csi_7y["series"]
     csi_7y = pd.Series(s_csi_7y["strategies"]["rank50_top20"]["nav"], index=pd.to_datetime(s_csi_7y["dates"]), name="CSI300")
 
     def run_rot_window(nav_df: pd.DataFrame, is_3way: bool) -> dict[str, Any]:

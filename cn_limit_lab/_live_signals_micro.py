@@ -28,8 +28,10 @@ from cn_limit_lab._live_signals_common import (
     _compute_raw_bar_returns_np,
     _opt_finite_round,
     infer_cn_board_label,
+    latest_hub_equity_date,
     load_security_names,
     lot_size_for_code,
+    resolve_first_valid_live_score_date,
     to_qlib_code,
 )
 from cn_limit_lab._live_signals_io import (
@@ -568,8 +570,13 @@ def blend_m2_microsoft_signal(
     }
 
 
-def _persist_live_focal_preds(live_pred_df: pd.DataFrame, *, hub_root: Path) -> Path | None:
-    """Atomically upsert post-OOF live FocalMS predictions for zero-ML consumers (cb-quant native backtests)."""
+def _persist_live_focal_preds(
+    live_pred_df: pd.DataFrame,
+    *,
+    hub_root: Path,
+    allow_overwrite: bool = False,
+) -> Path | None:
+    """Atomically append post-OOF live FocalMS predictions (Append-Only by default: keep='first')."""
     if live_pred_df is None or live_pred_df.empty:
         return None
     req = ["date", "code", "focal_minesweep_blend"]
@@ -589,20 +596,17 @@ def _persist_live_focal_preds(live_pred_df: pd.DataFrame, *, hub_root: Path) -> 
     out_path = out_dir / "live_focal_preds.parquet"
 
     if out_path.is_file():
-        try:
-            old_df = pd.read_parquet(out_path, columns=req)
-            old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
-            old_df["code"] = old_df["code"].astype(str)
-            old_df["focal_minesweep_blend"] = old_df["focal_minesweep_blend"].astype(np.float32)
-            merged = pd.concat([old_df, clean], ignore_index=True)
-        except Exception:
-            merged = clean
+        old_df = pd.read_parquet(out_path, columns=req)
+        old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
+        old_df["code"] = old_df["code"].astype(str)
+        old_df["focal_minesweep_blend"] = old_df["focal_minesweep_blend"].astype(np.float32)
+        merged = pd.concat([old_df, clean], ignore_index=True)
     else:
         merged = clean
 
     merged = (
-        merged.sort_values(["date", "code"], kind="mergesort")
-        .drop_duplicates(subset=["date", "code"], keep="last")
+        merged.drop_duplicates(subset=["date", "code"], keep="last" if allow_overwrite else "first")
+        .sort_values(["date", "code"], kind="mergesort")
         .reset_index(drop=True)
     )
     tmp_path = out_dir / f".live_focal_preds.{os.getpid()}.tmp.parquet"
@@ -641,8 +645,7 @@ def export_micro_m1_or_r1(
     names = names_map or load_security_names(hub_root)
 
     hs = HubStore(hub_root)
-    eq_dates_tbl = hs.load_bars("equities", columns=["raw_close"], start="2026-11-01", as_arrow=True)
-    max_hub_dt = pd.to_datetime(eq_dates_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+    max_hub_dt = latest_hub_equity_date(hs)
     eff_end = target_date or max_hub_dt
 
     store = shared_store if (shared_store is not None and shared_store.cal[-1].strftime("%Y-%m-%d") == eff_end) else load_fast_market_store_from_hub(
@@ -670,19 +673,43 @@ def export_micro_m1_or_r1(
     model_meta: dict[str, Any] = {}
     day_extra_regime_by_date: dict[str, dict[str, Any]] | None = None
     if strategy_key in ("micro_m1_focal_k6_etf", "micro_m2_microsoft_k6_etf"):
+        if (DEFAULT_M1_MODEL_DIR / "live_meta.json").is_file():
+            model_meta = json.loads((DEFAULT_M1_MODEL_DIR / "live_meta.json").read_text(encoding="utf-8"))
         oof_df = pd.read_parquet(DEFAULT_M1_OOF_PQ, columns=["date", "code", "focal_minesweep_blend"])
         oof_df["date"] = pd.to_datetime(oof_df["date"]).dt.tz_localize(None)
         oof_valid_df = oof_df[np.isfinite(oof_df["focal_minesweep_blend"].to_numpy(dtype=np.float64, na_value=np.nan))]
         max_oof_dt = oof_valid_df["date"].max() if len(oof_valid_df) else pd.Timestamp("2020-01-01")
-        live_dates = [d for d in store.cal if d > max_oof_dt]
-        if live_dates:
-            live_pred_df = score_live_m1_dates_from_hub(live_dates, hub_root=hub_root, model_dir=DEFAULT_M1_MODEL_DIR)
-            _persist_live_focal_preds(live_pred_df, hub_root=hub_root)
-            pred_all = pd.concat([oof_valid_df, live_pred_df], ignore_index=True)
-        else:
-            pred_all = oof_valid_df
-        if (DEFAULT_M1_MODEL_DIR / "live_meta.json").is_file():
-            model_meta = json.loads((DEFAULT_M1_MODEL_DIR / "live_meta.json").read_text(encoding="utf-8"))
+
+        # Append-Only anti-backfill: read frozen historical live ledger FIRST so retrains never rewrite past live scores
+        frozen_live_path = Path(hub_root).expanduser() / "models" / "micro_m1_focal_live" / "live_focal_preds.parquet"
+        frozen_live_df = pd.DataFrame(columns=["date", "code", "focal_minesweep_blend"])
+        if frozen_live_path.is_file():
+            frozen_live_df = pd.read_parquet(frozen_live_path, columns=["date", "code", "focal_minesweep_blend"])
+            frozen_live_df["date"] = pd.to_datetime(frozen_live_df["date"]).dt.tz_localize(None)
+            frozen_live_df = frozen_live_df[
+                (frozen_live_df["date"] > max_oof_dt)
+                & np.isfinite(frozen_live_df["focal_minesweep_blend"].to_numpy(dtype=np.float64, na_value=np.nan))
+            ]
+        frozen_dates = set(frozen_live_df["date"].unique()) if not frozen_live_df.empty else set()
+        missing_live_dates = [d for d in store.cal if d > max_oof_dt and d not in frozen_dates]
+
+        new_live_df = pd.DataFrame(columns=["date", "code", "focal_minesweep_blend"])
+        if missing_live_dates:
+            min_safe_dt = resolve_first_valid_live_score_date(model_meta)
+            if min_safe_dt is not None:
+                viol = [d for d in missing_live_dates if d < min_safe_dt]
+                if viol:
+                    raise ValueError(
+                        f"Anti-backfill gate blocked M1/M2 live scoring for {[d.strftime('%Y-%m-%d') for d in viol[:5]]}: "
+                        f"earlier than first_valid_live_score_date={min_safe_dt.strftime('%Y-%m-%d')}"
+                    )
+            new_live_df = score_live_m1_dates_from_hub(missing_live_dates, hub_root=hub_root, model_dir=DEFAULT_M1_MODEL_DIR)
+            _persist_live_focal_preds(new_live_df, hub_root=hub_root, allow_overwrite=False)
+
+        parts_pred = [df for df in (oof_valid_df, frozen_live_df, new_live_df) if not df.empty]
+        pred_all = pd.concat(parts_pred, ignore_index=True) if parts_pred else oof_valid_df
+        if len(parts_pred) > 1:
+            pred_all = pred_all.drop_duplicates(subset=["date", "code"], keep="first").reset_index(drop=True)
 
         fms = pivot_pred_col(pred_all, "focal_minesweep_blend", store.cal, store.codes)
         if strategy_key == "micro_m2_microsoft_k6_etf":
@@ -845,16 +872,18 @@ def export_micro_m1_or_r1(
         mew_s = regime_df["micro_ew"]
 
         end_yr = eff_end[:4]
+        w_key_full = f"2020-{end_yr}"
+        w_key_oos = f"2023-{end_yr}"
         windows_out: dict[str, Any] = {}
-        for w_key, w_lbl, w_s in [
-            (f"2020-{end_yr}", f"2020–{end_yr}（7年完整周期·整手精确回测）", "2020-01-02"),
-            (f"2023-{end_yr}", f"2023–{end_yr}（纯样本外OOS·整手精确回测）", "2023-01-03"),
+        for w_key, w_alias, w_lbl, w_s in [
+            (w_key_full, "full_from_2020", f"2020–{end_yr}（完整周期·整手精确回测）", "2020-01-02"),
+            (w_key_oos, "oos_from_2023", f"2023–{end_yr}（纯样本外OOS·整手精确回测）", "2023-01-03"),
         ]:
             m1, ann1 = _format_dual_metrics(bt_1x["nav"], bt_1x["turnover"], bt_1x["exposure"], w_s, eff_end)
             m2, _ = _format_dual_metrics(bt_2x["nav"], bt_2x["turnover"], bt_2x["exposure"], w_s, eff_end)
             ser = _build_daily_series_payload(bt_1x["nav"], bt_1x["sc_exposure"], bt_1x["def_exposure"], csi_s, mew_s, w_s, eff_end)
             w_trade_cnt = sum(1 for tr in fresh_trades["trades"] if w_s <= tr["date"] <= eff_end)
-            windows_out[w_key] = {
+            win_entry = {
                 "label": w_lbl,
                 "start_date": w_s,
                 "end_date": eff_end,
@@ -875,10 +904,14 @@ def export_micro_m1_or_r1(
                     }
                 },
             }
+            windows_out[w_key] = win_entry
+            windows_out[w_alias] = win_entry
         bt_payload = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "engine": "cn_data_hub_v2_lot_sim",
             "default_strategy": strategy_key,
+            "default_window": w_key_full,
+            "default_oos_window": w_key_oos,
             "fee_model": "买万1.1(最低5元) / 股票卖万6.1 / ETF免印花税(万1.1) / 股票30bps·ETF10bps双边滑点 / T+1开盘涨跌停停牌锁仓",
             "windows": windows_out,
         }

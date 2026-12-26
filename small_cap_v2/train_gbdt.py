@@ -379,11 +379,20 @@ def build_strict_14_folds(
     cal_map = {ts: i for i, ts in enumerate(cal)}
     train_first_ts = cal[0]
 
+    windows = list(NOMINAL_TEST_WINDOWS)
+    if len(cal) > 0 and cal[-1] > pd.Timestamp("2026-12-31"):
+        next_fid = windows[-1][0] + 1
+        for yr in range(2027, int(cal[-1].year) + 1):
+            windows.append((next_fid, f"{yr}H1", 105, f"{yr}-01-01", f"{yr}-06-30"))
+            next_fid += 1
+            windows.append((next_fid, f"{yr}H2", 105, f"{yr}-07-01", f"{yr}-12-31"))
+            next_fid += 1
+
     folds: list[FoldSpec] = []
-    for fold_id, name, target_va_td, nom_te_s, nom_te_e in NOMINAL_TEST_WINDOWS:
+    for fold_id, name, target_va_td, nom_te_s, nom_te_e in windows:
         te_dates = cal[(cal >= pd.Timestamp(nom_te_s)) & (cal <= pd.Timestamp(nom_te_e))]
         if len(te_dates) == 0:
-            if allow_partial_years:
+            if allow_partial_years or fold_id > 14:
                 continue
             raise ValueError(f"Fold {name}: no test trading dates in [{nom_te_s}, {nom_te_e}]")
 
@@ -477,7 +486,7 @@ def build_strict_14_folds(
     oos_idx = pd.DatetimeIndex(oos_all)
     assert not oos_idx.has_duplicates, "Duplicate dates found across fold test windows!"
     if not allow_partial_years:
-        assert len(folds) == 14, f"Expected 14 semi-annual folds, got {len(folds)}"
+        assert len(folds) >= 14, f"Expected >= 14 semi-annual folds, got {len(folds)}"
         expected = cal[(cal >= pd.Timestamp("2020-01-01")) & (cal <= cal[-1])]
         assert oos_idx.equals(expected), "14-fold test windows do not exactly cover [2020-01-01, cal[-1]]!"
 
@@ -1233,11 +1242,17 @@ def evaluate_signal_summary(
     years = dates_dt.year.to_numpy()
     unique_years = sorted(int(y) for y in np.unique(years))
 
+    max_yr = int(max(unique_years)) if unique_years else 2026
+    full_key = f"2020-{max_yr}"
+    oos_key = f"2023-{max_yr}_OOS"
     slices: list[tuple[str, np.ndarray]] = [
-        ("2020-2026", np.ones(len(years), dtype=bool)),
-        ("2020-2022_IS", np.isin(years, [2020, 2021, 2022])),
-        ("2023-2026_OOS", np.isin(years, [2023, 2024, 2025, 2026])),
+        (full_key, np.ones(len(years), dtype=bool)),
+        ("2020-2022_IS", (years >= 2020) & (years <= 2022)),
+        (oos_key, years >= 2023),
     ]
+    if full_key != "2020-2026":
+        slices.append(("full_from_2020", np.ones(len(years), dtype=bool)))
+        slices.append(("oos_from_2023", years >= 2023))
     for yr in unique_years:
         slices.append((str(yr), years == yr))
 
@@ -2026,10 +2041,11 @@ def train_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         model_metrics[m] = evaluate_signal_summary(oof_dates_dt, pred_oof[m].to_numpy(dtype=np.float64), eval_targets)
 
     oof_years = oof_dates_dt.year.to_numpy()
+    max_oof_yr = int(oof_years.max()) if len(oof_years) else 2026
     period_masks: dict[str, np.ndarray] = {
-        "2020-2022_IS": np.isin(oof_years, [2020, 2021, 2022]),
-        "2023-2026_OOS": np.isin(oof_years, [2023, 2024, 2025, 2026]),
-        "2020-2026": np.ones(len(oof_years), dtype=bool),
+        "2020-2022_IS": (oof_years >= 2020) & (oof_years <= 2022),
+        f"2023-{max_oof_yr}_OOS": oof_years >= 2023,
+        f"2020-{max_oof_yr}": np.ones(len(oof_years), dtype=bool),
     }
 
     decile_monotonicity: dict[str, Any] = {}

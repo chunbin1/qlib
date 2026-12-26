@@ -39,6 +39,7 @@ from .contract import (
     DATE_ARROW_TYPE,
     DEFAULT_FEATURES_DIR,
     DEFAULT_HOT_YEAR,
+    default_hot_year,
     DEFAULT_HUB_ROOT,
     DEFAULT_SILVER_DIR,
     FEATURE_GROUP_DIRS,
@@ -2222,12 +2223,20 @@ def build_all_features(
                 )
                 out_path = f_dir / grp_name / fname
                 write_feature_shard_atomic(tbl, out_path, schema=schema)
+                if yr < int(hot_year):
+                    stale_ytd = f_dir / grp_name / f"year={yr}_ytd.parquet"
+                    if stale_ytd.is_file():
+                        stale_ytd.unlink()
                 group_bytes[grp_name] += int(out_path.stat().st_size)
                 written_files.append(str(out_path))
 
             u_tbl = _extract_universe_mask_arrow_table(cal_ns, codes_arr, board_by_col, r_idx, c_idx, u_panels)
             u_path = f_dir / UNIVERSE_MASKS_DIRNAME / fname
             write_feature_shard_atomic(u_tbl, u_path, schema=UNIVERSE_MASK_SCHEMA)
+            if yr < int(hot_year):
+                stale_u_ytd = f_dir / UNIVERSE_MASKS_DIRNAME / f"year={yr}_ytd.parquet"
+                if stale_u_ytd.is_file():
+                    stale_u_ytd.unlink()
             group_bytes[UNIVERSE_MASKS_DIRNAME] += int(u_path.stat().st_size)
             written_files.append(str(u_path))
 
@@ -2369,7 +2378,11 @@ def update_daily_features(
     lock_root = f_dir.parent if f_dir.name == "features" else f_dir
 
     win_start, target_dt = _resolve_trailing_window_bounds(s_dir, target_date, int(lookback_days))
-    eff_hot_year = int(hot_year) if hot_year is not None else min(DEFAULT_HOT_YEAR, int(target_dt.year))
+    eff_hot_year = (
+        int(hot_year)
+        if hot_year is not None
+        else min(default_hot_year(lock_root, fallback_year=int(target_dt.year)), int(target_dt.year))
+    )
 
     silver_win = load_silver_window(s_dir, start_date=win_start, end_date=target_dt)
     computed = _compute_feature_window(

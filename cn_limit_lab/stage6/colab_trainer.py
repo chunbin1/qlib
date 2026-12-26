@@ -134,8 +134,17 @@ def build_cn_stage6_14_folds(
         raise ValueError(f"min_purge_td ({min_purge_td}) must exceed label_span_td ({label_span_td})")
 
     cal = pd.DatetimeIndex(np.sort(pd.DatetimeIndex(unique_dates).unique()))
+    nominal_folds = list(NOMINAL_14_FOLDS)
+    if len(cal) > 0 and cal[-1] > pd.Timestamp("2026-12-31"):
+        next_fid = nominal_folds[-1][0] + 1
+        for yr in range(2027, int(cal[-1].year) + 1):
+            nominal_folds.append((next_fid, f"{yr}H1", 90, f"{yr}-01-01", f"{yr}-06-30"))
+            next_fid += 1
+            nominal_folds.append((next_fid, f"{yr}H2", 90, f"{yr}-07-01", f"{yr}-12-31"))
+            next_fid += 1
+
     folds: list[dict[str, Any]] = []
-    for fid, fname, n_val_td, ts_str, te_str in NOMINAL_14_FOLDS:
+    for fid, fname, n_val_td, ts_str, te_str in nominal_folds:
         te_idx = np.flatnonzero((cal >= pd.Timestamp(ts_str)) & (cal <= pd.Timestamp(te_str)))
         if len(te_idx) == 0:
             continue
@@ -557,10 +566,21 @@ def run_remote_stage6_training(
         fin_y = np.isfinite(y_arr)
         f_audit: list[dict[str, Any]] = []
 
+        exit_col_name: str | None = None
+        if folds:
+            h_td = int(folds[0].get("label_horizon_td", 0))
+            cand_exit = f"exit_dt_{h_td}d"
+            if cand_exit in df_sub.columns:
+                exit_col_name = cand_exit
+        exit_dts = pd.to_datetime(df_sub[exit_col_name]).to_numpy() if exit_col_name is not None else None
+
         for f in folds:
             tr_m = (dts <= np.datetime64(f["train_end"])) & fin_y
             va_m = (dts >= np.datetime64(f["valid_start"])) & (dts <= np.datetime64(f["valid_end"])) & fin_y
             te_m = (dts >= np.datetime64(f["test_start"])) & (dts <= np.datetime64(f["test_end"]))
+            if exit_dts is not None:
+                tr_m = tr_m & pd.notna(exit_dts) & (exit_dts < np.datetime64(f["valid_start"]))
+                va_m = va_m & pd.notna(exit_dts) & (exit_dts < np.datetime64(f["test_start"]))
             if tr_m.sum() < 1000 or va_m.sum() < 200 or te_m.sum() == 0:
                 continue
             X_tr, y_tr = X_all[tr_m], y_arr[tr_m].astype(np.float64)
@@ -661,10 +681,14 @@ def run_remote_stage6_training(
         fin_y10 = np.isfinite(y_ms_10d)
         t3_seeds = [42, 102, 202]
         print(f"\n=== [Track 1 / Tower 3] TabResNet Full106 ({len(f106)} feats, {len(folds_10d)} folds, 3 seeds) ===", flush=True)
+        exit_dts_10 = pd.to_datetime(m3_df["exit_dt_10d"]).to_numpy() if "exit_dt_10d" in m3_df.columns else None
         for f in folds_10d:
             tr_m = (dts_m3 <= np.datetime64(f["train_end"])) & fin_y10
             va_m = (dts_m3 >= np.datetime64(f["valid_start"])) & (dts_m3 <= np.datetime64(f["valid_end"])) & fin_y10
             te_m = (dts_m3 >= np.datetime64(f["test_start"])) & (dts_m3 <= np.datetime64(f["test_end"]))
+            if exit_dts_10 is not None:
+                tr_m = tr_m & pd.notna(exit_dts_10) & (exit_dts_10 < np.datetime64(f["valid_start"]))
+                va_m = va_m & pd.notna(exit_dts_10) & (exit_dts_10 < np.datetime64(f["test_start"]))
             if tr_m.sum() < 2000 or va_m.sum() < 300 or te_m.sum() == 0:
                 continue
             X_tr_t = torch.from_numpy(X_106[tr_m]).to(device)
@@ -976,24 +1000,81 @@ def run_remote_stage6_training(
 # ---------------------------------------------------------------------------
 
 
+def compute_forward_open_labels_from_bars(eq: pd.DataFrame) -> pd.DataFrame:
+    """Compute strictly continuous-calendar-aligned `y_1d_open`, `y_5d_open`, `y_10d_open` & exact exit dates.
+
+    Pivots valid traded bars (`amount_yuan > 0 & adj_open > 0`) onto the full market trading calendar
+    BEFORE shifting `(-1, -2, -6, -11)`. Suspended or missing trading days remain `NaN`, guaranteeing
+    labels NEVER jump across multi-week suspensions to leak post-resumption prices across fold boundaries.
+    """
+    work = eq.copy()
+    work["date"] = pd.to_datetime(work["date"]).dt.tz_localize(None)
+    work = work.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+    if work.empty:
+        for col in ("y_1d_open", "y_5d_open", "y_10d_open"):
+            work[col] = np.array([], dtype=np.float32)
+        for col in ("exit_dt_1d", "exit_dt_5d", "exit_dt_10d"):
+            work[col] = pd.Series(dtype="datetime64[ns]")
+        return work
+
+    full_cal = pd.DatetimeIndex(np.sort(work["date"].unique()))
+    codes = sorted(work["code"].astype(str).unique())
+    cal_idx = full_cal.get_indexer(work["date"])
+    code_idx = pd.Index(codes).get_indexer(work["code"].astype(str))
+
+    adj_open_raw = pd.to_numeric(work["adj_open"], errors="coerce").to_numpy(dtype=np.float64)
+    amt_raw = pd.to_numeric(work["amount_yuan"], errors="coerce").to_numpy(dtype=np.float64)
+    traded_valid = np.isfinite(adj_open_raw) & (adj_open_raw > 0.0) & np.isfinite(amt_raw) & (amt_raw > 0.0)
+
+    n_cal, n_codes = len(full_cal), len(codes)
+    open_mat = np.full((n_cal, n_codes), np.nan, dtype=np.float64)
+    ok_pos = traded_valid & (cal_idx >= 0) & (code_idx >= 0)
+    open_mat[cal_idx[ok_pos], code_idx[ok_pos]] = adj_open_raw[ok_pos]
+
+    def _shift_mat(mat: np.ndarray, k: int) -> np.ndarray:
+        out = np.full_like(mat, np.nan)
+        if k < mat.shape[0]:
+            out[:-k, :] = mat[k:, :]
+        return out
+
+    o1 = _shift_mat(open_mat, 1)
+    o2 = _shift_mat(open_mat, 2)
+    o6 = _shift_mat(open_mat, 6)
+    o11 = _shift_mat(open_mat, 11)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        y1_mat = np.where((o1 > 0.0) & (o2 > 0.0), o2 / o1 - 1.0, np.nan).astype(np.float32)
+        y5_mat = np.where((o1 > 0.0) & (o6 > 0.0), o6 / o1 - 1.0, np.nan).astype(np.float32)
+        y10_mat = np.where((o1 > 0.0) & (o11 > 0.0), o11 / o1 - 1.0, np.nan).astype(np.float32)
+
+    work["y_1d_open"] = y1_mat[cal_idx, code_idx]
+    work["y_5d_open"] = y5_mat[cal_idx, code_idx]
+    work["y_10d_open"] = y10_mat[cal_idx, code_idx]
+
+    cal_arr = full_cal.to_numpy()
+    for h_lbl, shift_k in (("1d", 2), ("5d", 6), ("10d", 11)):
+        exit_arr = np.full(len(work), np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+        valid_h = np.isfinite(work[f"y_{h_lbl}_open"].to_numpy()) & ((cal_idx + shift_k) < n_cal)
+        exit_arr[valid_h] = cal_arr[cal_idx[valid_h] + shift_k]
+        work[f"exit_dt_{h_lbl}"] = pd.to_datetime(exit_arr)
+
+    return work
+
+
 def _compute_forward_open_labels(hub_root: Path, start: str, end: str) -> pd.DataFrame:
-    """Compute strictly aligned y_1d_open, y_5d_open, y_10d_open from HubStore Silver equities."""
+    """Compute strictly continuous-calendar-aligned y_1d_open, y_5d_open, y_10d_open from HubStore Silver equities."""
     from cn_data_hub.v2.query import HubStore
 
     hs = HubStore(hub_root)
     eq = hs.load_bars("equities", columns=["adj_open", "raw_close", "amount_yuan", "listed_days", "is_st", "exact_pit_fin_risk"], start=start, end=end)
     assert isinstance(eq, pd.DataFrame)
-    eq["date"] = pd.to_datetime(eq["date"]).dt.tz_localize(None)
-    eq = eq.sort_values(["code", "date"], kind="mergesort").reset_index(drop=True)
-    g = eq.groupby("code", sort=False)["adj_open"]
-    o1 = g.shift(-1)
-    o2 = g.shift(-2)
-    o6 = g.shift(-6)
-    o11 = g.shift(-11)
-    eq["y_1d_open"] = np.where((o1 > 0) & (o2 > 0), o2 / o1 - 1.0, np.nan).astype(np.float32)
-    eq["y_5d_open"] = np.where((o1 > 0) & (o6 > 0), o6 / o1 - 1.0, np.nan).astype(np.float32)
-    eq["y_10d_open"] = np.where((o1 > 0) & (o11 > 0), o11 / o1 - 1.0, np.nan).astype(np.float32)
-    return eq[["date", "code", "raw_close", "amount_yuan", "listed_days", "is_st", "exact_pit_fin_risk", "y_1d_open", "y_5d_open", "y_10d_open"]]
+    eq = compute_forward_open_labels_from_bars(eq)
+    return eq[
+        [
+            "date", "code", "raw_close", "amount_yuan", "listed_days", "is_st", "exact_pit_fin_risk",
+            "y_1d_open", "y_5d_open", "y_10d_open", "exit_dt_1d", "exit_dt_5d", "exit_dt_10d",
+        ]
+    ]
 
 
 def prepare_and_dispatch_colab_l4(
@@ -1002,6 +1083,7 @@ def prepare_and_dispatch_colab_l4(
     hub_root: Path = DEFAULT_HUB_ROOT,
     ap_dir: Path = STAGE6_AP_DIR,
     out_dir: Path = STAGE6_EXP_DIR,
+    end_date: str | None = None,
 ) -> dict[str, Any]:
     """Pack Stage 6 A-Share panels locally, run 14-fold training on Colab C2 L4, verify finiteness, release runtime."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -1056,14 +1138,21 @@ def prepare_and_dispatch_colab_l4(
 
     # 2. Load HubStore labels & Full106 + fg_micro_5m features
     print("[Host-Stage6] Loading HubStore equities labels + Full106 + fg_micro_5m...", flush=True)
+    if end_date:
+        eff_data_end = str(end_date)
+    else:
+        eq_dt_tbl = hs.load_bars("equities", columns=["raw_close"], start=f"{datetime.now().year - 1}-01-01", as_arrow=True)
+        if eq_dt_tbl.num_rows == 0:
+            eq_dt_tbl = hs.load_bars("equities", columns=["raw_close"], as_arrow=True)
+        eff_data_end = pd.to_datetime(eq_dt_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
     fmeta = json.loads((hub_root / "features" / "features_meta.json").read_text(encoding="utf-8"))
     full106_cols = list(fmeta["model_features_106"])
-    eq_lbl = _compute_forward_open_labels(hub_root, TRAIN_START_DATE, DATA_END_DATE)
+    eq_lbl = _compute_forward_open_labels(hub_root, TRAIN_START_DATE, eff_data_end)
 
     # --- Track 1 Panel: M3 SuperMicro (`in_bot1500 & listed_days >= 1095`) ---
     m3_fg = hs.load_features(
         columns=full106_cols + ["in_bot400", "in_bot1500"],
-        start=TRAIN_START_DATE, end=DATA_END_DATE, universe_mask="in_bot1500",
+        start=TRAIN_START_DATE, end=eff_data_end, universe_mask="in_bot1500",
     )
     assert isinstance(m3_fg, pd.DataFrame)
     m3_fg["date"] = pd.to_datetime(m3_fg["date"]).dt.tz_localize(None)
@@ -1091,8 +1180,8 @@ def prepare_and_dispatch_colab_l4(
     c4_need_hub = sorted(set(C4_CLEAN_FLOW_BASE) | set(C4_PIT_BASE))
     hub_daily_cols = [c for c in c4_need_hub if not c.startswith("m5_")]
     hub_5m_cols = [c for c in c4_need_hub if c.startswith("m5_")]
-    c4_fg_d = hs.load_features(columns=hub_daily_cols, codes=c4_codes, start=TRAIN_START_DATE, end=DATA_END_DATE)
-    c4_fg_5 = hs.load_features(groups=["fg_micro_5m"], columns=hub_5m_cols, codes=c4_codes, start=TRAIN_START_DATE, end=DATA_END_DATE)
+    c4_fg_d = hs.load_features(columns=hub_daily_cols, codes=c4_codes, start=TRAIN_START_DATE, end=eff_data_end)
+    c4_fg_5 = hs.load_features(groups=["fg_micro_5m"], columns=hub_5m_cols, codes=c4_codes, start=TRAIN_START_DATE, end=eff_data_end)
     assert isinstance(c4_fg_d, pd.DataFrame) and isinstance(c4_fg_5, pd.DataFrame)
     c4_fg_d["date"] = pd.to_datetime(c4_fg_d["date"]).dt.tz_localize(None)
     c4_fg_5["date"] = pd.to_datetime(c4_fg_5["date"]).dt.tz_localize(None)
@@ -1105,7 +1194,7 @@ def prepare_and_dispatch_colab_l4(
     c4_expC_cols = list(dict.fromkeys(c4_expA_cols[:18] + [c for c in C4_PIT_BASE if c in c4_df.columns][:14] + ap_c4_cols[:18] + ap_veto_cols))
 
     # Market state for MASTERFactorGateNet (HubStore market_regime + AlphaPilot macro/margin/ETF flow)
-    reg_df = hs.load_regime(start=TRAIN_START_DATE, end=DATA_END_DATE)
+    reg_df = hs.load_regime(start=TRAIN_START_DATE, end=eff_data_end)
     reg_df["date"] = pd.to_datetime(reg_df["date"]).dt.tz_localize(None)
     reg_df = reg_df.set_index("date").sort_index()
     if ap_macro_p is not None:
@@ -1146,11 +1235,11 @@ def prepare_and_dispatch_colab_l4(
         csi_codes = sorted(csi_u["code"].unique())
 
     csi_df = csi_u.merge(eq_lbl[["date", "code", "y_1d_open", "y_5d_open"]], on=["date", "code"], how="inner")
-    csi_hub_5m = hs.load_features(groups=["fg_micro_5m"], columns=hub_5m_cols, codes=csi_codes, start=TRAIN_START_DATE, end=DATA_END_DATE)
+    csi_hub_5m = hs.load_features(groups=["fg_micro_5m"], columns=hub_5m_cols, codes=csi_codes, start=TRAIN_START_DATE, end=eff_data_end)
     csi_hub_pit = hs.load_features(
         groups=["pit_fundamental"],
         columns=["pit_ep", "pit_bp", "pit_roe_val", "pit_ocf_yield", "pit_roe_chg", "pit_np_accel"],
-        codes=csi_codes, start=TRAIN_START_DATE, end=DATA_END_DATE,
+        codes=csi_codes, start=TRAIN_START_DATE, end=eff_data_end,
     )
     assert isinstance(csi_hub_5m, pd.DataFrame) and isinstance(csi_hub_pit, pd.DataFrame)
     csi_hub_5m["date"] = pd.to_datetime(csi_hub_5m["date"]).dt.tz_localize(None)

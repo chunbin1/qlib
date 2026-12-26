@@ -125,10 +125,21 @@ def build_strict_14_folds(cal: pd.DatetimeIndex) -> list[FoldSpec]:
     cal_map = {ts: i for i, ts in enumerate(cal)}
     train_first_ts = cal[0]
 
+    windows = list(NOMINAL_TEST_WINDOWS)
+    if len(cal) > 0 and cal[-1] > pd.Timestamp("2026-12-31"):
+        next_fid = windows[-1][0] + 1
+        for yr in range(2027, int(cal[-1].year) + 1):
+            windows.append((next_fid, f"{yr}H1", f"{yr - 1}-01-01", f"{yr}-01-01", f"{yr}-06-30"))
+            next_fid += 1
+            windows.append((next_fid, f"{yr}H2", f"{yr - 1}-07-01", f"{yr}-07-01", f"{yr}-12-31"))
+            next_fid += 1
+
     folds: list[FoldSpec] = []
-    for fold_id, name, nom_va_s, nom_te_s, nom_te_e in NOMINAL_TEST_WINDOWS:
+    for fold_id, name, nom_va_s, nom_te_s, nom_te_e in windows:
         te_dates = cal[(cal >= pd.Timestamp(nom_te_s)) & (cal <= pd.Timestamp(nom_te_e))]
         if len(te_dates) == 0:
+            if fold_id > 14:
+                continue
             raise ValueError(f"Fold {name}: no test trading dates in [{nom_te_s}, {nom_te_e}]")
 
         te_first_ts, te_last_ts = te_dates[0], te_dates[-1]

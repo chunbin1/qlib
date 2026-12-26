@@ -138,10 +138,14 @@ def _setup_post_close_sandbox(tmp_path: Path, *, complete_5m: bool = True) -> di
     })
     ps_old.to_parquet(hub_gold / "preds_short_wf.parquet", index=False)
 
-    # 4) 上游 APEX_CACHE 包含新交易日 2026-12-22
+    # 4) 上游 APEX_CACHE 包含新交易日 2026-12-22（完整 5 个 zero_ml_rule 因子列 + 真实 5-seed H40/H10 预测列）
     panel_df = pd.DataFrame({
         "date": pd.to_datetime(["2026-12-21", "2026-12-21", "2026-12-22", "2026-12-22"]),
         "symbol": ["AAPL", "NVDA", "AAPL", "NVDA"],
+        "m5_amihud_20d_fill": np.array([0.1, 0.2, 0.12, 0.22], dtype=np.float32),
+        "idio_mom_120d": np.array([0.08, 0.14, 0.09, 0.15], dtype=np.float32),
+        "fip_cont_60d": np.array([0.3, 0.5, 0.32, 0.52], dtype=np.float32),
+        "anal_fb_60d": np.array([0.1, 0.25, 0.15, 0.28], dtype=np.float32),
         "idio_mom_20d": np.array([0.05, 0.08, 0.06, 0.09], dtype=np.float32),
         "fb_sent_20d": np.array([0.2, 0.3, 0.25, 0.35], dtype=np.float32),
         "mom_5d": np.array([0.02, 0.03, 0.025, 0.035], dtype=np.float32),
@@ -161,6 +165,8 @@ def _setup_post_close_sandbox(tmp_path: Path, *, complete_5m: bool = True) -> di
         "date": pd.to_datetime(["2026-12-21", "2026-12-21", "2026-12-22", "2026-12-22"]),
         "symbol": ["AAPL", "NVDA", "AAPL", "NVDA"],
         "pred_master_gate": np.array([0.02, 0.03, 0.022, 0.032], dtype=np.float32),
+        "pred_master_h40_5s": np.array([0.021, 0.031, 0.023, 0.033], dtype=np.float32),
+        "pred_master_h10_5s": np.array([0.011, 0.021, 0.013, 0.023], dtype=np.float32),
     }).to_parquet(apex_dir / "pred_master_gate.parquet", index=False)
     w_open = pd.DataFrame(
         {"AAPL": [100.0, 101.0], "NVDA": [200.0, 202.0]},

@@ -119,10 +119,12 @@ def load_external_strategy_navs(
         "csi300_v3v1_oos": None,
         "star_oos": None,
     }
+    from cn_limit_lab._live_signals_common import resolve_summary_window
+
     if csi300_summary_path.is_file():
         d = json.loads(csi300_summary_path.read_text(encoding="utf-8"))
-        for wk, key_out in [("2020-2026", "csi300_v3v1_full"), ("2023-2026", "csi300_v3v1_oos")]:
-            win = d.get("windows", {}).get(wk, {})
+        for prefer, key_out in [("full", "csi300_v3v1_full"), ("oos", "csi300_v3v1_oos")]:
+            _, win = resolve_summary_window(d, prefer=prefer)
             ser = win.get("series", {})
             strats = ser.get("strategies", {})
             pick_key = "v3_v1_open50_top20_hold5" if "v3_v1_open50_top20_hold5" in strats else (
@@ -135,7 +137,8 @@ def load_external_strategy_navs(
 
     if star_summary_path.is_file():
         ds = json.loads(star_summary_path.read_text(encoding="utf-8"))
-        win_s = ds.get("windows", {}).get("2023-2026", {}).get("strategies", {})
+        _, win_obj = resolve_summary_window(ds, prefer="oos")
+        win_s = win_obj.get("strategies", {})
         pick_s = "star_dual5d_liq30_t20" if "star_dual5d_liq30_t20" in win_s else (next(iter(win_s), None))
         if pick_s is not None:
             pts = win_s[pick_s].get("series", [])

@@ -248,7 +248,8 @@ def test_synthetic_train_live_fold_bootstrap_infer_and_missing_model_guard(tmp_p
         v.to_parquet(pdir / f"{k}.parquet")
 
     v2_cache = tmp_path / "small_cap_v2_cache"
-    v2_cache.mkdir(parents=True)
+    (v2_cache / "exec_aux_panels").mkdir(parents=True)
+    panels["pit_fin_risk"].to_parquet(v2_cache / "exec_aux_panels" / "exact_pit_fin_risk.parquet")
     models_dir = tmp_path / "small_cap_v2_models"
     picks_dir = tmp_path / "micro_picks"
 

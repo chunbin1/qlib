@@ -68,8 +68,11 @@ from cn_limit_lab._live_signals_common import (
     _opt_finite_round,
     classify_regime_code,
     infer_cn_board_label,
+    latest_hub_equity_date,
     load_security_names,
     lot_size_for_code,
+    resolve_first_valid_live_score_date,
+    resolve_summary_window,
     to_qlib_code,
     to_qmt_code,
 )
@@ -83,6 +86,7 @@ from cn_limit_lab._live_signals_io import (
 from cn_limit_lab._live_signals_macro_star import (
     STAR_CUSTOM_FEATURES,
     _fill_star_oof_missing_dates,
+    _persist_live_star_c3_preds,
     _score_live_star_boosters_from_hub,
     build_pure_ranked_daily_signals_star,
     export_macro_core5_t0_etf,
@@ -174,8 +178,7 @@ def export_strategy_signals(
         from cn_limit_lab.micro_limit.hub_v2_loader import load_fast_market_store_from_hub
 
         hs = HubStore(h_root)
-        eq_dates_tbl = hs.load_bars("equities", columns=["raw_close"], start="2026-11-01", as_arrow=True)
-        max_dt = pd.to_datetime(eq_dates_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+        max_dt = latest_hub_equity_date(hs)
         eff_end = target_date or max_dt
         shared_micro_store = load_fast_market_store_from_hub(
             truncate_end_date=eff_end, hub_root=h_root, legacy_end_date=eff_end

@@ -52,6 +52,7 @@ HOME_MODELS_DIR = Path(
 ).expanduser()
 
 PURGE_TRADING_DAYS = 7  # 5d label uses T+1..T+6
+PURGE_TRADING_DAYS_20D = 22  # 20d label uses T+1..T+21
 VALID_TRADING_DAYS = 242  # ~1 year validation window
 DROP_SIZE_PROXIES = {"LOG_AMT_1D", "LOG_AMT_20D", "CS_RANK_LOG_AMT_20D", "AMIHUD_10D", "AMIHUD_20D"}
 TRANSFORMER_FEATURES: list[str] = [
@@ -86,7 +87,10 @@ def compute_strict_splits() -> dict[str, str | int]:
     valid_end_idx = latest_idx - PURGE_TRADING_DAYS
     valid_start_idx = valid_end_idx - VALID_TRADING_DAYS + 1
     train_end_idx = valid_start_idx - PURGE_TRADING_DAYS - 1
-    assert train_end_idx > 1000, "Insufficient trading history for split"
+    valid_end_20d_idx = latest_idx - PURGE_TRADING_DAYS_20D
+    valid_start_20d_idx = valid_end_20d_idx - VALID_TRADING_DAYS + 1
+    train_end_20d_idx = valid_start_20d_idx - PURGE_TRADING_DAYS_20D - 1
+    assert train_end_idx > 1000 and train_end_20d_idx > 900, "Insufficient trading history for split"
     return {
         "latest_date": cal[latest_idx].strftime("%Y-%m-%d"),
         "train_start_dual20": "2018-01-01",
@@ -94,7 +98,12 @@ def compute_strict_splits() -> dict[str, str | int]:
         "train_end": cal[train_end_idx].strftime("%Y-%m-%d"),
         "valid_start": cal[valid_start_idx].strftime("%Y-%m-%d"),
         "valid_end": cal[valid_end_idx].strftime("%Y-%m-%d"),
+        "train_end_20d": cal[train_end_20d_idx].strftime("%Y-%m-%d"),
+        "valid_start_20d": cal[valid_start_20d_idx].strftime("%Y-%m-%d"),
+        "valid_end_20d": cal[valid_end_20d_idx].strftime("%Y-%m-%d"),
+        "first_valid_live_score_date": cal[latest_idx].strftime("%Y-%m-%d"),
         "purge_trading_days": PURGE_TRADING_DAYS,
+        "purge_trading_days_20d": PURGE_TRADING_DAYS_20D,
     }
 
 
@@ -165,7 +174,62 @@ def train_lgb_models(splits: dict[str, Any], out_dir: Path, *, device_label: str
         "device": device_label,
     }
     print(f"[Retrain] lgb_dual20_pure_5d done: iter={bst.best_iteration}, {time.time()-t0:.1f}s", flush=True)
-    del dual_df, dtr, dva, bst
+    del dtr, dva, bst
+    gc.collect()
+
+    # 1b. lgb_dual20_plus_20d (strict 22-trading-day purge!)
+    t_20d = time.time()
+    from qlib.data import D
+
+    l20 = (
+        D.features(
+            D.instruments("dual20"),
+            ["Ref($close, -21) / Ref($close, -1) - 1"],
+            start_time=splits["train_start_dual20"],
+            end_time=splits["latest_date"],
+        )
+        .swaplevel()
+        .sort_index()
+        .squeeze()
+    )
+    l20.index.names = ["datetime", "instrument"]
+    dual_df["LABEL_20D"] = l20.reindex(dual_df.index).astype(np.float32)
+    r20 = dual_df["LABEL_20D"].groupby(level=0).rank(pct=True)
+    dual_df["Y_20D_RANK"] = ((r20 - 0.5) * 3.4641016).astype(np.float32)
+
+    tr_20 = (
+        (dates >= pd.Timestamp(splits["train_start_dual20"]))
+        & (dates <= pd.Timestamp(splits["train_end_20d"]))
+        & dual_df["Y_20D_RANK"].notna()
+    )
+    va_20 = (
+        (dates >= pd.Timestamp(splits["valid_start_20d"]))
+        & (dates <= pd.Timestamp(splits["valid_end_20d"]))
+        & dual_df["Y_20D_RANK"].notna()
+        & is_star
+    )
+    dtr_20 = lgb.Dataset(dual_df.loc[tr_20, dual_plus_cols], label=dual_df.loc[tr_20, "Y_20D_RANK"], free_raw_data=True)
+    dva_20 = lgb.Dataset(dual_df.loc[va_20, dual_plus_cols], label=dual_df.loc[va_20, "Y_20D_RANK"], reference=dtr_20, free_raw_data=True)
+    bst_20 = lgb.train(
+        lgb_exp.LGB_TUNED_PARAMS,
+        dtr_20,
+        num_boost_round=1000,
+        valid_sets=[dva_20],
+        callbacks=[lgb.early_stopping(50, verbose=False)],
+    )
+    bst_20.save_model(str(out_dir / "lgb_dual20_plus_20d.txt"), num_iteration=bst_20.best_iteration)
+    (out_dir / "lgb_dual20_plus_20d_features.json").write_text(json.dumps(dual_plus_cols, indent=2), encoding="utf-8")
+    meta["lgb_dual20_plus_20d"] = {
+        "features": len(dual_plus_cols),
+        "best_iteration": int(bst_20.best_iteration),
+        "train_rows": int(tr_20.sum()),
+        "valid_rows": int(va_20.sum()),
+        "elapsed_sec": round(time.time() - t_20d, 2),
+        "device": device_label,
+        "purge_trading_days": PURGE_TRADING_DAYS_20D,
+    }
+    print(f"[Retrain] lgb_dual20_plus_20d done: iter={bst_20.best_iteration}, {time.time()-t_20d:.1f}s", flush=True)
+    del dual_df, dtr_20, dva_20, bst_20
     gc.collect()
 
     # 2. lgb_star_plus_5d
@@ -346,6 +410,7 @@ try:
     splits = json.loads(str(z["splits_json"][0]))
     lgb_params = json.loads(str(z["lgb_params_json"][0]))
     pure_cols = json.loads(str(z["pure_cols_json"][0]))
+    dual_plus_cols = json.loads(str(z["dual_plus_cols_json"][0]))
     star_cols = json.loads(str(z["star_cols_json"][0]))
 
     dual_df = pd.read_parquet(io.BytesIO(z["dual_pq"].tobytes()))
@@ -376,6 +441,26 @@ try:
         "device": "colab-gpu-worker",
     }
     print(f"[Colab-C3] lgb_dual20_pure_5d done: iter={bst.best_iteration}, {time.time()-t1:.1f}s", flush=True)
+
+    # 1b. lgb_dual20_plus_20d (strict 22-td purge!)
+    t1b = time.time()
+    tr_20 = (dates >= pd.Timestamp(splits["train_start_dual20"])) & (dates <= pd.Timestamp(splits["train_end_20d"])) & dual_df["Y_20D_RANK"].notna()
+    va_20 = (dates >= pd.Timestamp(splits["valid_start_20d"])) & (dates <= pd.Timestamp(splits["valid_end_20d"])) & dual_df["Y_20D_RANK"].notna() & is_star
+    dtr_20 = lgb.Dataset(dual_df.loc[tr_20, dual_plus_cols], label=dual_df.loc[tr_20, "Y_20D_RANK"], free_raw_data=True)
+    dva_20 = lgb.Dataset(dual_df.loc[va_20, dual_plus_cols], label=dual_df.loc[va_20, "Y_20D_RANK"], reference=dtr_20, free_raw_data=True)
+    bst_20 = lgb.train(lgb_params, dtr_20, num_boost_round=1000, valid_sets=[dva_20], callbacks=[lgb.early_stopping(50, verbose=False)])
+    bst_20.save_model(str(out_dir / "lgb_dual20_plus_20d.txt"), num_iteration=bst_20.best_iteration)
+    (out_dir / "lgb_dual20_plus_20d_features.json").write_text(json.dumps(dual_plus_cols, indent=2), encoding="utf-8")
+    meta["lgb_dual20_plus_20d"] = {
+        "features": len(dual_plus_cols),
+        "best_iteration": int(bst_20.best_iteration),
+        "train_rows": int(tr_20.sum()),
+        "valid_rows": int(va_20.sum()),
+        "elapsed_sec": round(time.time() - t1b, 2),
+        "device": "colab-gpu-worker",
+        "purge_trading_days": int(splits.get("purge_trading_days_20d", 22)),
+    }
+    print(f"[Colab-C3] lgb_dual20_plus_20d done: iter={bst_20.best_iteration}, {time.time()-t1b:.1f}s", flush=True)
 
     # 2. lgb_star_plus_5d
     t2 = time.time()
@@ -429,9 +514,28 @@ def train_star_on_colab_auto(
     dual_df, dual_plus_cols = lgb_exp.load_panel(
         "dual20", splits["train_start_dual20"], splits["latest_date"], include_custom=True
     )
+    from qlib.data import D
+
+    l20 = (
+        D.features(
+            D.instruments("dual20"),
+            ["Ref($close, -21) / Ref($close, -1) - 1"],
+            start_time=splits["train_start_dual20"],
+            end_time=splits["latest_date"],
+        )
+        .swaplevel()
+        .sort_index()
+        .squeeze()
+    )
+    l20.index.names = ["datetime", "instrument"]
+    dual_df["LABEL_20D"] = l20.reindex(dual_df.index).astype(np.float32)
+    r20 = dual_df["LABEL_20D"].groupby(level=0).rank(pct=True)
+    dual_df["Y_20D_RANK"] = ((r20 - 0.5) * 3.4641016).astype(np.float32)
+
     pure_cols = [c for c in dual_plus_cols if c not in DROP_SIZE_PROXIES]
-    dual_out = dual_df[pure_cols + ["Y_5D_RANK"]].reset_index()
-    dual_out.columns = ["date", "code"] + pure_cols + ["Y_5D_RANK"]
+    dual_keep_cols = list(dict.fromkeys(list(dual_plus_cols) + list(pure_cols)))
+    dual_out = dual_df[dual_keep_cols + ["Y_5D_RANK", "Y_20D_RANK"]].reset_index()
+    dual_out.columns = ["date", "code"] + dual_keep_cols + ["Y_5D_RANK", "Y_20D_RANK"]
 
     star_df, star_plus_cols = lgb_exp.load_panel(
         "star_market", splits["train_start_star"], splits["latest_date"], include_custom=True
@@ -450,6 +554,7 @@ def train_star_on_colab_auto(
         splits_json=np.asarray([json.dumps(splits)], dtype=str),
         lgb_params_json=np.asarray([json.dumps(lgb_exp.LGB_TUNED_PARAMS)], dtype=str),
         pure_cols_json=np.asarray([json.dumps(pure_cols)], dtype=str),
+        dual_plus_cols_json=np.asarray([json.dumps(dual_plus_cols)], dtype=str),
         star_cols_json=np.asarray([json.dumps(star_plus_cols)], dtype=str),
         dual_pq=np.frombuffer(dual_buf.getvalue(), dtype=np.uint8),
         star_pq=np.frombuffer(star_buf.getvalue(), dtype=np.uint8),
@@ -463,6 +568,8 @@ def train_star_on_colab_auto(
     expected_files = (
         "lgb_dual20_pure_5d.txt",
         "lgb_dual20_pure_5d_features.json",
+        "lgb_dual20_plus_20d.txt",
+        "lgb_dual20_plus_20d_features.json",
         "lgb_star_plus_5d.txt",
         "lgb_star_plus_5d_features.json",
     )
@@ -567,9 +674,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "train_end": splits["train_end"],
             "valid_start": splits["valid_start"],
             "valid_end": splits["valid_end"],
+            "train_end_20d": splits["train_end_20d"],
+            "valid_start_20d": splits["valid_start_20d"],
+            "valid_end_20d": splits["valid_end_20d"],
+            "first_valid_live_score_date": splits["first_valid_live_score_date"],
             "fit_start_time": splits["train_start_star"],
             "fit_end_time": splits["train_end"],
             "purge_trading_days": PURGE_TRADING_DAYS,
+            "purge_trading_days_20d": PURGE_TRADING_DAYS_20D,
             "elapsed_sec": round(time.time() - t_all, 2),
             "device": res["device"],
             "tr_5d_skipped_on_colab": True,
@@ -619,9 +731,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "train_end": splits["train_end"],
         "valid_start": splits["valid_start"],
         "valid_end": splits["valid_end"],
+        "train_end_20d": splits["train_end_20d"],
+        "valid_start_20d": splits["valid_start_20d"],
+        "valid_end_20d": splits["valid_end_20d"],
+        "first_valid_live_score_date": splits["first_valid_live_score_date"],
         "fit_start_time": splits["train_start_star"],
         "fit_end_time": splits["train_end"],
         "purge_trading_days": PURGE_TRADING_DAYS,
+        "purge_trading_days_20d": PURGE_TRADING_DAYS_20D,
         "elapsed_sec": round(time.time() - t_all, 2),
         "device": (tr_meta or {}).get("device", "local-cpu"),
         "models": {**lgb_meta, **({"tr_5d": tr_meta} if tr_meta else {})},

@@ -53,8 +53,8 @@ OUT_PARQUET = CACHE_DIR / "csi300_v3_extra_features.parquet"
 OUT_META = CACHE_DIR / "csi300_v3_meta.json"
 
 START_DATE = "2015-01-01"
-END_DATE = "2026-11-26"
-LABEL_FETCH_END = "2026-12-11"
+END_DATE = os.getenv("CSI300_V3_END_DATE") or datetime.now().strftime("%Y-%m-%d")
+LABEL_FETCH_END = os.getenv("CSI300_V3_LABEL_FETCH_END") or (pd.Timestamp(END_DATE) + pd.Timedelta(days=20)).strftime("%Y-%m-%d")
 
 OVERNIGHT_INTRADAY_FEATURES: list[str] = [
     "overnight_ret_5d",

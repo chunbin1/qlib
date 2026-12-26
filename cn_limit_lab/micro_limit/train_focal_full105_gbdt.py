@@ -208,8 +208,16 @@ def build_minesweep_10d_target(dates_ns: np.ndarray, y10_raw: np.ndarray) -> np.
 
 def build_14_folds(unique_dates: pd.DatetimeIndex) -> list[FoldSpec]:
     cal = pd.DatetimeIndex(np.sort(unique_dates.unique()))
+    windows = list(NOMINAL_TEST_WINDOWS)
+    if len(cal) > 0 and cal[-1] > pd.Timestamp("2026-12-31"):
+        next_fid = windows[-1][0] + 1
+        for yr in range(2027, int(cal[-1].year) + 1):
+            windows.append((next_fid, f"{yr}H1", 105, f"{yr}-01-01", f"{yr}-06-30"))
+            next_fid += 1
+            windows.append((next_fid, f"{yr}H2", 105, f"{yr}-07-01", f"{yr}-12-31"))
+            next_fid += 1
     folds: list[FoldSpec] = []
-    for fid, fname, n_val_td, ts_str, te_str in NOMINAL_TEST_WINDOWS:
+    for fid, fname, n_val_td, ts_str, te_str in windows:
         te_mask = (cal >= pd.Timestamp(ts_str)) & (cal <= pd.Timestamp(te_str))
         te_idx = np.flatnonzero(te_mask)
         if len(te_idx) == 0:

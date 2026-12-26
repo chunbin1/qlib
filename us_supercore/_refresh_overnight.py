@@ -234,11 +234,55 @@ def _build_incremental_alphapilot_features(
     return stock_orth, tm_d1, tr_raw_max.isoformat()
 
 
+def _resolve_overnight_oos_safe_start(models_dir: Path, cache_dir: Path) -> str | None:
+    """Resolve strict OOS floor (`max(fold_start)` / `> train_end`) for Stage 4 overnight weights."""
+    import json
+
+    starts: list[str] = []
+    meta_cands = (
+        models_dir / "supercore_model_meta.json",
+        cache_dir / "supercore_model_meta.json",
+    )
+    for mp in meta_cands:
+        if not mp.is_file():
+            continue
+        try:
+            doc = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[WARN] Failed reading {mp.name}: {exc}", file=sys.stderr, flush=True)
+            continue
+        for k in ("oos_safe_start", "first_valid_live_score_date", "last_fold_start"):
+            v = str(doc.get(k) or "").strip()
+            if v:
+                starts.append(_norm_iso(v))
+        folds = doc.get("folds") or {}
+        if isinstance(folds, dict):
+            for info in folds.values():
+                if isinstance(info, dict):
+                    lf = info.get("last_fold") if isinstance(info.get("last_fold"), dict) else info
+                    for fk in ("fold_start", "test_start"):
+                        fv = str(lf.get(fk) or "").strip()
+                        if fv:
+                            starts.append(_norm_iso(fv))
+    for tm_p in sorted(models_dir.glob("*/trees_meta.json")):
+        try:
+            tm = json.loads(tm_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[WARN] Failed reading {tm_p.name}: {exc}", file=sys.stderr, flush=True)
+            continue
+        for fk in ("fold_start", "test_start"):
+            fv = str(tm.get(fk) or "").strip()
+            if fv:
+                starts.append(_norm_iso(fv))
+    return max(starts) if starts else None
+
+
 def run_overnight_refresh(
     *,
     as_of: str | None = None,
     skip_download: bool = False,
     recompute_dates: Sequence[str] | None = None,
+    allow_insample: bool = False,
     cache_dir: Path = DEFAULT_SUPERCORE_CACHE_DIR,
     models_dir: Path = DEFAULT_SUPERCORE_MODELS_DIR,
     apex_cache_dir: Path = LEGACY_APEX_CACHE,
@@ -324,20 +368,40 @@ def run_overnight_refresh(
                 f"Upstream market_opt_iv_d1 stale: latest={latest_iv_d} < us_apex_panel={latest_apex_d}"
             )
 
-        # Determine target dates needing incremental inference
+        # Determine target dates needing incremental inference (Append-Only + anti-insample backfill guard)
         ov_old = pd.read_parquet(ov_path) if ov_path.is_file() else pd.DataFrame(columns=list(OVERNIGHT_SIGNAL_COLS))
         max_existing_d = str(ov_old["date"].max()) if not ov_old.empty else ""
         all_panel_dates = sorted(d for d in apex_panel["date"].unique() if d >= pd.Timestamp(OVERNIGHT_START_DATE))
+        oos_safe_start = _resolve_overnight_oos_safe_start(models_dir, cache_dir)
 
         if recompute_dates:
-            req_set = {pd.Timestamp(_norm_iso(d)).normalize() for d in recompute_dates}
+            req_isos = sorted({_norm_iso(d) for d in recompute_dates})
+            if not allow_insample and oos_safe_start is not None:
+                bad_in = [d for d in req_isos if d < oos_safe_start]
+                if bad_in:
+                    raise SuperCoreRefreshError(
+                        f"拒绝用 last-fold 权重重算 Stage 4 样本内历史日期 {bad_in} "
+                        f"(< oos_safe_start={oos_safe_start}，fail-closed；如需调试请显式传 allow_insample=True)"
+                    )
+            req_set = {pd.Timestamp(d).normalize() for d in req_isos}
             target_dates = [d for d in all_panel_dates if d in req_set]
             if not target_dates:
                 raise SuperCoreRefreshError(f"None of requested recompute_dates found in panel: {recompute_dates}")
         elif not max_existing_d:
+            if not allow_insample and oos_safe_start is not None:
+                raise SuperCoreRefreshError(
+                    f"缺少 18 折 walk-forward 样本外种子表 {ov_path}，拒绝使用 last-fold 生产权重回填历史样本内区间"
+                    f"（oos_safe_start={oos_safe_start}，fail-closed）"
+                )
             target_dates = all_panel_dates
         else:
             target_dates = [d for d in all_panel_dates if d.strftime("%Y-%m-%d") > max_existing_d]
+            if not allow_insample and oos_safe_start is not None:
+                bad_new = [d.strftime("%Y-%m-%d") for d in target_dates if d.strftime("%Y-%m-%d") < oos_safe_start]
+                if bad_new:
+                    raise SuperCoreRefreshError(
+                        f"拒绝用当前重训权重补算 < oos_safe_start={oos_safe_start} 的历史日期 {bad_new}（防样本内倒灌）"
+                    )
 
         # Build strictly PIT AlphaPilot stock features & Treasury/Macro D-1
         # Extend internal D-1 panels by +1 US trading day (`next_td_ts`) computed strictly from <= latest_apex_d EOD
@@ -505,15 +569,19 @@ def run_overnight_refresh(
             latest_macro_date=latest_macro_out,
         )
 
-        # Automatically sync supercore_fundamental_signals.parquet when BOTH fund_v1 models AND walk-forward OOS seed exist
-        # (100% isolated from supercore_overnight_signals.parquet; never backfills history with last-fold weights!)
+        # Automatically sync fundamental (`fund_v1`) and/or dynamic (`dyn_v2`) signals when EITHER is installed
         fund_refresh_summary: dict[str, Any] | None = None
-        if (models_dir / "fund_v1" / "fund_v1_meta.json").is_file() and (
+        has_fund_v1 = (models_dir / "fund_v1" / "fund_v1_meta.json").is_file() and (
             cache_dir / "supercore_fundamental_signals.parquet"
-        ).is_file():
+        ).is_file()
+        has_dyn_v2 = (models_dir / "dyn_v2" / "dyn_v2_meta.json").is_file() and (
+            cache_dir / "supercore_dynamic_signals.parquet"
+        ).is_file()
+        if has_fund_v1 or has_dyn_v2:
             fund_refresh_summary = run_fundamental_refresh(
                 as_of=as_of,
                 recompute_dates=recompute_dates,
+                allow_insample=allow_insample,
                 cache_dir=cache_dir,
                 models_dir=models_dir,
                 apex_cache_dir=apex_cache_dir,
@@ -521,7 +589,7 @@ def run_overnight_refresh(
                 sync_hub=False,
             )
 
-        # Automatically sync supercore_stage5_signals.parquet when installed (fault-isolated from Stage 4 base)
+        # Automatically sync supercore_stage5_signals.parquet when installed; propagate degradation clearly!
         stage5_refresh_summary: dict[str, Any] | None = None
         s5_ckpt_dir = models_dir / "stage5_checkpoints"
         if (s5_ckpt_dir / "s5_g4_s5_mg20_5s" / "master_gate_5s.pt").is_file() and (
@@ -541,6 +609,15 @@ def run_overnight_refresh(
             except Exception as s5_exc:
                 stage5_refresh_summary = {"ok": False, "error": f"{type(s5_exc).__name__}: {s5_exc}"}
 
+        degraded_errors: list[str] = []
+        if isinstance(fund_refresh_summary, dict) and fund_refresh_summary.get("dynamic_refresh_status") == "error":
+            degraded_errors.append(f"dyn_v2:{fund_refresh_summary.get('dynamic_refresh_error')}")
+        if isinstance(stage5_refresh_summary, dict) and stage5_refresh_summary.get("ok") is False:
+            degraded_errors.append(f"stage5:{stage5_refresh_summary.get('error')}")
+        is_degraded = bool(degraded_errors)
+        top_status = "degraded" if is_degraded else "ok"
+        top_err = "; ".join(degraded_errors) if is_degraded else None
+
         sources_freshness = {
             "us_apex_panel": latest_apex_d,
             "market_opt_iv_d1": latest_iv_d,
@@ -552,11 +629,13 @@ def run_overnight_refresh(
             cache_dir=cache_dir,
             hub_root=hub_root,
             mode="overnight",
-            status="ok",
+            status=top_status,
             latest_signal_date=latest_sig_out,
             latest_macro_date=latest_macro_out,
             sources_freshness=sources_freshness,
             details={
+                "degraded": is_degraded,
+                "degraded_errors": degraded_errors,
                 "target_dates": [d.strftime("%Y-%m-%d") for d in target_dates],
                 "appended_rows": appended_rows,
                 "macro_rows": int(len(macro_new)),
@@ -564,7 +643,7 @@ def run_overnight_refresh(
                 "stage5_refresh": stage5_refresh_summary,
                 "elapsed_sec": round(time.time() - t0, 2),
             },
-            error=None,
+            error=top_err,
         )
 
         if sync_hub and hub_root is not None:
@@ -574,12 +653,17 @@ def run_overnight_refresh(
                 raise SuperCoreRefreshError(f"us_hub_v1 manifest verification failed: {ver}")
 
         return {
-            "ok": True,
+            "ok": not is_degraded,
+            "status": top_status,
+            "degraded": is_degraded,
+            "error": top_err,
             "mode": "overnight",
             "target_dates": [d.strftime("%Y-%m-%d") for d in target_dates],
             "appended_rows": appended_rows,
             "latest_signal_date": latest_sig_out,
             "latest_macro_date": latest_macro_out,
+            "fundamental_refresh": fund_refresh_summary,
+            "stage5_refresh": stage5_refresh_summary,
             "elapsed_sec": round(time.time() - t0, 2),
         }
     except BaseException as exc:

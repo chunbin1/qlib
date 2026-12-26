@@ -57,6 +57,7 @@ from .contract import (
     SILVER_STATIC_SNAPSHOTS_RELPATH,
     build_date_filter,
     list_shards_for_range,
+    read_year_shards_dedup_arrow,
     resolve_feature_group,
     utc_now_iso,
 )
@@ -446,7 +447,7 @@ class HubStore:
             codes=codes,
             date_field_type=dset.schema.field("date").type,
         )
-        tbl = dset.to_table(columns=proj_cols, filter=flt)
+        tbl = read_year_shards_dedup_arrow(shard_paths, columns=proj_cols, flt=flt)
         return tbl if as_arrow else tbl.to_pandas()
 
     def load_pit_fundamentals(
@@ -570,7 +571,7 @@ class HubStore:
             codes=codes,
             date_field_type=dset.schema.field("date").type,
         )
-        tbl = dset.to_table(columns=proj, filter=flt)
+        tbl = read_year_shards_dedup_arrow(shards, columns=proj, flt=flt)
         return tbl if as_arrow else tbl.to_pandas()
 
     # ------------------------------------------------------------------
@@ -677,7 +678,7 @@ class HubStore:
             if apply_filter
             else None
         )
-        return dset.to_table(columns=proj, filter=flt)
+        return read_year_shards_dedup_arrow(shards, columns=proj, flt=flt)
 
     def load_features(
         self,

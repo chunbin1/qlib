@@ -246,55 +246,68 @@ def assert_zero_collisions(df: pd.DataFrame, subset: list[str], label: str) -> N
 def download_alphapilot_cn_raw(
     stage6_dir: Path | str | None = None,
     *,
-    years_financials: range = range(2016, 2027),
-    years_margin: range = range(2017, 2027),
-    years_treasury: range = range(2017, 2027),
+    years_financials: range | None = None,
+    years_margin: range | None = None,
+    years_treasury: range | None = None,
     include_probes: bool = True,
     max_workers: int = 8,
+    refresh_active: bool = False,
 ) -> Path:
-    """Download AlphaPilot CN & US-Treasury Parquet tables into isolated `stage6_alphapilot/raw/`."""
+    """Download AlphaPilot CN & US-Treasury Parquet tables into isolated `stage6_alphapilot/raw/` (2027+ year-dynamic)."""
+    cur_yr = date.today().year
+    eff_years_fin = years_financials if years_financials is not None else range(2016, cur_yr + 1)
+    eff_years_mgn = years_margin if years_margin is not None else range(2017, cur_yr + 1)
+    eff_years_tsy = years_treasury if years_treasury is not None else range(2017, cur_yr + 1)
     out_dir = Path(stage6_dir).expanduser() if stage6_dir else DEFAULT_STAGE6_DIR
     raw_dir = out_dir / "raw"
     probe_dir = out_dir / "probe"
     raw_dir.mkdir(parents=True, exist_ok=True)
     probe_dir.mkdir(parents=True, exist_ok=True)
 
-    tasks: list[tuple[str, Path]] = []
+    # (url, dst, is_active, allow_404)
+    tasks: list[tuple[str, Path, bool, bool]] = []
     for single in ("dividends/cn", "splits/cn", "earnings/cn", "shares/cn", "popularity/cn"):
-        tasks.append((f"{ALPHAPILOT_BASE_URL}/{single}.parquet", raw_dir / f"{single.replace('/', '_')}.parquet"))
+        tasks.append((f"{ALPHAPILOT_BASE_URL}/{single}.parquet", raw_dir / f"{single.replace('/', '_')}.parquet", True, False))
 
     for part, yrs in (
-        ("financials/cn", years_financials),
-        ("margin/1d/cn", years_margin),
-        ("treasury/1d/us", years_treasury),
+        ("financials/cn", eff_years_fin),
+        ("margin/1d/cn", eff_years_mgn),
+        ("treasury/1d/us", eff_years_tsy),
     ):
         d = raw_dir / part.replace("/", "_")
         d.mkdir(parents=True, exist_ok=True)
         for y in yrs:
-            tasks.append((f"{ALPHAPILOT_BASE_URL}/{part}/{y}.parquet", d / f"{y}.parquet"))
+            tasks.append(
+                (f"{ALPHAPILOT_BASE_URL}/{part}/{y}.parquet", d / f"{y}.parquet", y >= cur_yr - 1, y >= cur_yr)
+            )
 
     if include_probes:
-        tasks.append((f"{ALPHAPILOT_BASE_URL}/fundamentals/1d/cn/2022.parquet", probe_dir / "fundamentals_1d_cn_2022.parquet"))
-        tasks.append((f"{ALPHAPILOT_BASE_URL}/fundamentals/1d/cn/2023.parquet", probe_dir / "fundamentals_1d_cn_2023.parquet"))
-        tasks.append((f"{ALPHAPILOT_BASE_URL}/metrics_ttm/cn.parquet", probe_dir / "metrics_ttm_cn.parquet"))
+        tasks.append((f"{ALPHAPILOT_BASE_URL}/fundamentals/1d/cn/2022.parquet", probe_dir / "fundamentals_1d_cn_2022.parquet", False, False))
+        tasks.append((f"{ALPHAPILOT_BASE_URL}/fundamentals/1d/cn/2023.parquet", probe_dir / "fundamentals_1d_cn_2023.parquet", False, False))
+        tasks.append((f"{ALPHAPILOT_BASE_URL}/metrics_ttm/cn.parquet", probe_dir / "metrics_ttm_cn.parquet", False, False))
 
-    def _fetch(item: tuple[str, Path]) -> str:
-        url, dst = item
-        if dst.exists() and dst.stat().st_size > 0:
+    def _fetch(item: tuple[str, Path, bool, bool]) -> str:
+        url, dst, is_active, allow_404 = item
+        if dst.exists() and dst.stat().st_size > 0 and not (refresh_active and is_active):
             return f"skip:{dst.name}"
         tmp = dst.with_suffix(".parquet.tmp")
-        res = subprocess.run(
-            ["curl", "-fSL", "--retry", "4", "--retry-delay", "2", "-o", str(tmp), url],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        cmd = ["curl", "-fSL", "--retry", "4", "--retry-delay", "2"]
+        if refresh_active and is_active and dst.exists() and dst.stat().st_size > 0:
+            cmd.extend(["-z", str(dst)])
+        cmd.extend(["-o", str(tmp), url])
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             if tmp.exists():
                 tmp.unlink()
+            if allow_404 and ("404" in res.stderr or res.returncode == 22):
+                return f"not_yet_published:{dst.name}"
             raise RuntimeError(f"Failed downloading {url}: {res.stderr.strip()[:200]}")
-        os.replace(tmp, dst)
-        return f"ok:{dst.name}"
+        if tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dst)
+            return f"ok:{dst.name}"
+        if tmp.exists():
+            tmp.unlink()
+        return f"unchanged:{dst.name}"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
         list(ex.map(_fetch, tasks))
@@ -1346,7 +1359,8 @@ def run_stage6_alphapilot_cn_pipeline(
     code_set = set(codes)
     shsz_codes = [c for c in codes if c.startswith(("SH", "SZ"))]
     code_max_dt = um.groupby("code")["date"].max()
-    delisted_codes = sorted(code_max_dt[code_max_dt < pd.Timestamp("2026-12-01")].index.tolist())
+    delist_cutoff = cal_index[-1] - pd.Timedelta(days=20)
+    delisted_codes = sorted(code_max_dt[code_max_dt < delist_cutoff].index.tolist())
     print(
         f"[Stage6-CN] HubStore grid: {len(codes)} codes ({len(shsz_codes)} SH+SZ, {len(delisted_codes)} delisted), "
         f"{len(calendar_dates)} dates ({calendar_dates[0]}..{calendar_dates[-1]}), rows={len(um)}",

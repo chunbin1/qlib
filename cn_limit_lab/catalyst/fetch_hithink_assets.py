@@ -387,7 +387,7 @@ def fetch_defensive_etfs(p: HithinkProvider) -> None:
         print(f"[5/6] ETF {tc}: {len(g)} bars ({g['date'].min().date()} .. {g['date'].max().date()})")
 
 
-def audit_notice_timestamps(p: HithinkProvider) -> None:
+def audit_notice_timestamps(p: HithinkProvider, trading_dates: set[str] | None = None) -> None:
     out_p = CACHE_DIR / "hithink_notice_timestamp_audit.json"
     if out_p.is_file():
         print(f"[6/6] Cached {out_p.name} found")
@@ -397,6 +397,12 @@ def audit_notice_timestamps(p: HithinkProvider) -> None:
         "688981.SH", "688256.SH", "688041.SH", "688111.SH", "688012.SH", "688008.SH", "688223.SH", "688617.SH",
         "600519.SH", "601138.SH", "603019.SH", "603986.SH", "002371.SZ", "002594.SZ", "002230.SZ", "000977.SZ",
     ]
+    if trading_dates is None:
+        try:
+            cal_idx = pd.read_parquet(RAW_PANELS_DIR / "adj_close.parquet", columns=[]).index
+            trading_dates = {pd.Timestamp(d).strftime("%Y-%m-%d") for d in cal_idx}
+        except Exception:
+            trading_dates = set()
     intraday_trading_cnt = 0
     early_morning_cnt = 0
     after_close_cnt = 0
@@ -407,16 +413,18 @@ def audit_notice_timestamps(p: HithinkProvider) -> None:
             for it in res.get("items", []) or []:
                 t_sec = float(it["time"])
                 dt_cst = pd.to_datetime(t_sec, unit="s", utc=True).tz_convert("Asia/Shanghai")
+                d_iso = dt_cst.strftime("%Y-%m-%d")
                 hm = dt_cst.strftime("%H:%M")
+                is_cn_td = (d_iso in trading_dates) if trading_dates else (dt_cst.weekday() < 5)
                 total_cnt += 1
-                if "09:15" <= hm <= "15:00" and dt_cst.weekday() < 5:
+                if "09:15" <= hm <= "15:00" and is_cn_td:
                     intraday_trading_cnt += 1
                 elif hm < "09:15":
                     early_morning_cnt += 1
                 else:
                     after_close_cnt += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[6/6][WARN] Notice timestamp audit failed for {tc}: {exc}", file=sys.stderr, flush=True)
     summary = {
         "sampled_stocks": len(sample_codes),
         "total_earnings_notices_audited": total_cnt,

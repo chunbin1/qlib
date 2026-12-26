@@ -807,6 +807,33 @@ def score_live_dates(
     return out
 
 
+def _load_v1_zscore70_from_rolling(rolling_dir: Path, live_dates: pd.DatetimeIndex) -> pd.Series:
+    """Read full cross-section V1 zscore70 from rolling_dir/pred_{transformer,lightgbm}.pkl."""
+    tr_pkl = rolling_dir / "pred_transformer.pkl"
+    lgb_pkl = rolling_dir / "pred_lightgbm.pkl"
+    if not (tr_pkl.is_file() and lgb_pkl.is_file()) or len(live_dates) == 0:
+        return pd.Series(dtype=np.float64, name="v1_zscore70")
+    tr = pd.read_pickle(tr_pkl).squeeze().dropna()
+    lgb_s = pd.read_pickle(lgb_pkl).squeeze().dropna()
+    for s in (tr, lgb_s):
+        s.index = pd.MultiIndex.from_arrays(
+            [
+                pd.to_datetime(s.index.get_level_values(0)).tz_localize(None),
+                s.index.get_level_values(1).astype(str).str.strip().str.upper(),
+            ],
+            names=["datetime", "instrument"],
+        )
+    tset = set(pd.DatetimeIndex(live_dates).tz_localize(None))
+    tr = tr.loc[tr.index.get_level_values(0).isin(tset)]
+    lgb_s = lgb_s.loc[lgb_s.index.get_level_values(0).isin(tset)]
+    common = tr.index.intersection(lgb_s.index)
+    if len(common) == 0:
+        return pd.Series(dtype=np.float64, name="v1_zscore70")
+    v1 = 0.7 * cs_zscore(tr.loc[common].astype(np.float64)) + 0.3 * cs_zscore(lgb_s.loc[common].astype(np.float64))
+    v1.name = "v1_zscore70"
+    return v1.sort_index()
+
+
 def _load_v1_zscore70_from_picks(picks_dir: Path, live_dates: pd.DatetimeIndex) -> pd.Series:
     """Read live V1 zscore70_score from outputs/daily_picks/picks_YYYY-MM-DD.csv for each live date."""
     parts: list[pd.Series] = []
@@ -1250,6 +1277,8 @@ def run_export(
     live_start_date: str = LIVE_START_DATE,
     end_date: str | None = None,
     enrich_picks: bool = True,
+    allow_insample: bool = False,
+    allow_overwrite_live: bool = False,
 ) -> dict[str, Any]:
     t0 = time.time()
     meta_path = models_dir / "v3_live_meta.json"
@@ -1258,6 +1287,17 @@ def run_export(
     model_meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
     oof_df, oof_fp = _load_or_build_oof_v3_v1_open50(cache_dir, rolling_dir, oos_end_date=OOS_END_DATE)
+
+    # Append-Only anti-backfill: preserve existing frozen live_fold rows so retrains never rewrite past live scores
+    out_pq = cache_dir / "v3_live_signals.parquet"
+    frozen_live_df = pd.DataFrame(columns=oof_df.columns)
+    frozen_live_dates: set[pd.Timestamp] = set()
+    if not allow_overwrite_live and out_pq.is_file():
+        prev_all = _norm_multiindex(pd.read_parquet(out_pq))
+        if "source" in prev_all.columns:
+            frozen_live_df = prev_all[prev_all["source"] == "live_fold"].copy()
+            if not frozen_live_df.empty:
+                frozen_live_dates = set(frozen_live_df.index.get_level_values(0).unique())
 
     feat_df, bm_seq, live_dates = build_live_features_and_regime(
         qlib_data_dir=qlib_data_dir,
@@ -1269,35 +1309,60 @@ def run_export(
         mkt_cols=list(model_meta["mkt_cols"]),
     )
 
+    missing_live_dates = pd.DatetimeIndex([d for d in live_dates if d not in frozen_live_dates])
+    if len(missing_live_dates) > 0 and not allow_insample:
+        split_info = model_meta.get("split") or {}
+        min_safe_raw = split_info.get("live_start") or split_info.get("first_valid_live_score_date")
+        if min_safe_raw:
+            min_safe_ts = pd.Timestamp(min_safe_raw).tz_localize(None)
+            viol = [d.strftime("%Y-%m-%d") for d in missing_live_dates if d < min_safe_ts]
+            if viol:
+                raise ValueError(
+                    f"Anti-backfill gate blocked CSI300 V3 live scoring for {viol[:5]} "
+                    f"(< model live_start={min_safe_ts.strftime('%Y-%m-%d')})"
+                )
+
     parts = [oof_df]
-    live_scored_dates: list[str] = []
-    if len(live_dates) > 0 and not feat_df.empty:
-        live_v3 = score_live_dates(feat_df, bm_seq, live_dates, models_dir, model_meta)
-        v1_live = _load_v1_zscore70_from_picks(picks_dir, live_dates)
+    if not frozen_live_df.empty:
+        parts.append(frozen_live_df[oof_df.columns])
+    live_scored_dates: list[str] = [str(d.date()) for d in sorted(frozen_live_dates)]
+    if len(missing_live_dates) > 0 and not feat_df.empty:
+        live_v3 = score_live_dates(feat_df, bm_seq, missing_live_dates, models_dir, model_meta)
+        # Prefer full cross-section V1 scores from rolling_dir; fall back to daily_picks CSVs only for missing dates
+        v1_roll = _load_v1_zscore70_from_rolling(rolling_dir, missing_live_dates)
+        v1_roll_dates = set(v1_roll.index.get_level_values(0).unique()) if not v1_roll.empty else set()
+        rem_v1_dates = pd.DatetimeIndex([d for d in missing_live_dates if d not in v1_roll_dates])
+        v1_picks = _load_v1_zscore70_from_picks(picks_dir, rem_v1_dates) if len(rem_v1_dates) > 0 else pd.Series(dtype=np.float64, name="v1_zscore70")
+        v1_live = pd.concat([v1_roll, v1_picks]).sort_index() if (not v1_roll.empty or not v1_picks.empty) else pd.Series(dtype=np.float64, name="v1_zscore70")
+        v1_live = v1_live[~v1_live.index.duplicated(keep="first")]
 
         live_v3["v1_zscore70"] = v1_live.reindex(live_v3.index).astype(np.float32)
         live_v3["v1_available"] = live_v3["v1_zscore70"].notna()
 
         comb_vals = pd.Series(np.nan, index=live_v3.index, dtype=np.float64)
-        for _dt_ts, grp in live_v3.groupby(level=0):
+        for dt_ts, grp in live_v3.groupby(level=0):
             v3_z = cs_zscore(grp["v3_zscore_open"].astype(np.float64))
             has_v1 = grp["v1_zscore70"].notna()
-            if has_v1.sum() >= 10:
-                v1_z = cs_zscore(grp.loc[has_v1, "v1_zscore70"].astype(np.float64))
-                blended = 0.5 * v1_z + 0.5 * v3_z.reindex(v1_z.index)
-                comb_vals.loc[blended.index] = blended
-            else:
-                comb_vals.loc[grp.index] = v3_z
+            if int(has_v1.sum()) < 10:
+                raise RuntimeError(
+                    f"Fail-Closed: CSI300 V1 zscore70 missing on {pd.Timestamp(dt_ts).strftime('%Y-%m-%d')} "
+                    f"(found {int(has_v1.sum())} stocks < 10 in rolling_dir={rolling_dir} & picks_dir={picks_dir}); "
+                    "refusing to silently substitute pure V3 into v3_v1_open_50_50."
+                )
+            v1_z = cs_zscore(grp.loc[has_v1, "v1_zscore70"].astype(np.float64))
+            blended = 0.5 * v1_z + 0.5 * v3_z.reindex(v1_z.index)
+            comb_vals.loc[blended.index] = blended
         live_v3["v3_v1_open_50_50"] = comb_vals.astype(np.float32)
         live_v3["source"] = "live_fold"
         live_v3 = live_v3.dropna(subset=["v3_v1_open_50_50"])
         parts.append(live_v3[oof_df.columns])
-        live_scored_dates = [str(d.date()) for d in sorted(live_v3.index.get_level_values(0).unique())]
+        live_scored_dates = sorted(
+            set(live_scored_dates) | {str(d.date()) for d in live_v3.index.get_level_values(0).unique()}
+        )
 
     full_df = pd.concat(parts).sort_index()
-    full_df = full_df[~full_df.index.duplicated(keep="last")].sort_index()
+    full_df = full_df[~full_df.index.duplicated(keep="last" if allow_overwrite_live else "first")].sort_index()
 
-    out_pq = cache_dir / "v3_live_signals.parquet"
     _atomic_write_parquet(full_df, out_pq)
 
     enriched_dates: list[str] = []

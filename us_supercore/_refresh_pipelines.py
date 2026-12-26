@@ -117,7 +117,15 @@ def run_fundamental_refresh(
     apex_cache_dir = Path(apex_cache_dir).expanduser()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    oos_safe_start = _resolve_fund_v1_oos_safe_start(models_dir)
+    fund_meta_p = models_dir / "fund_v1" / "fund_v1_meta.json"
+    dyn_meta_chk = models_dir / "dyn_v2" / "dyn_v2_meta.json"
+    has_fund_v1_models = fund_meta_p.is_file()
+    if has_fund_v1_models:
+        oos_safe_start = _resolve_fund_v1_oos_safe_start(models_dir)
+    elif dyn_meta_chk.is_file():
+        oos_safe_start = _resolve_model_oos_safe_start(models_dir, model_subdir="dyn_v2", file_prefix="dyn_v2")
+    else:
+        raise SuperCoreRefreshError(f"Missing both fund_v1 and dyn_v2 model metadata under {models_dir}")
 
     fund_path = cache_dir / "supercore_fundamental_signals.parquet"
     ov_path = cache_dir / "supercore_overnight_signals.parquet"
@@ -129,7 +137,7 @@ def run_fundamental_refresh(
     ms_p = apex_cache_dir / "market_state.parquet"
     iv_p = apex_cache_dir / "market_opt_iv_d1.parquet"
 
-    if not fund_path.is_file() and not allow_insample:
+    if has_fund_v1_models and not fund_path.is_file() and not allow_insample:
         raise SuperCoreRefreshError(
             f"缺少 Colab 18折 walk-forward 样本外种子表 {fund_path}，拒绝使用 last-fold 生产权重回填历史样本内日期（fail-closed）；"
             f"请先部署 Colab 样本外种子表后再执行增量刷新（safe_oos_start={oos_safe_start}）。"
@@ -165,14 +173,16 @@ def run_fundamental_refresh(
         else pd.DataFrame(columns=list(FUNDAMENTAL_SIGNAL_COLS))
     )
     max_existing_d = str(fund_old["date"].max()) if not fund_old.empty else ""
-    if not max_existing_d and not allow_insample:
+    if has_fund_v1_models and not max_existing_d and not allow_insample:
         raise SuperCoreRefreshError(
             f"样本外种子表 {fund_path} 为空，拒绝使用 last-fold 生产权重回填历史样本内日期（fail-closed）"
         )
 
     all_panel_dates = sorted(d for d in apex_panel["date"].unique() if d >= pd.Timestamp(OVERNIGHT_START_DATE))
 
-    if recompute_dates:
+    if not has_fund_v1_models:
+        target_dates = []
+    elif recompute_dates:
         req_isos = sorted({_norm_iso(d) for d in recompute_dates})
         if not allow_insample:
             insample_bad = [d for d in req_isos if d < oos_safe_start]
@@ -503,8 +513,10 @@ def run_fundamental_refresh(
         if not ver.get("ok"):
             raise SuperCoreRefreshError(f"us_hub_v1 manifest verification failed after fundamental refresh: {ver}")
 
+    dyn_degraded = dyn_refresh_status == "error"
     return {
-        "ok": True,
+        "ok": not dyn_degraded,
+        "degraded": dyn_degraded,
         "mode": "fundamental",
         "target_dates": [d.strftime("%Y-%m-%d") for d in target_dates],
         "appended_rows": appended_rows,
@@ -526,6 +538,7 @@ def run_post_close_refresh(
     *,
     as_of: str | None = None,
     recompute_dates: Sequence[str] | None = None,
+    allow_insample: bool = False,
     cache_dir: Path = DEFAULT_SUPERCORE_CACHE_DIR,
     models_dir: Path = DEFAULT_SUPERCORE_MODELS_DIR,
     hub_root: Path | None = DEFAULT_US_HUB_ROOT,
@@ -582,10 +595,24 @@ def run_post_close_refresh(
         elif as_of:
             t_ymd = _norm_ymd(as_of)
             target_days = [d for d in m5_days if max_hist_d < d <= t_ymd]
-            if not target_days and t_ymd in m5_days:
+            if not target_days and t_ymd in m5_days and allow_insample:
                 target_days = [t_ymd]
         else:
             target_days = [d for d in m5_days if d > max_hist_d]
+
+        if target_days and not allow_insample:
+            train_ends = [
+                _norm_ymd(str(m.get("live_train_end") or m.get("train_end_intraday") or ""))
+                for m in (v2_meta, v25_meta)
+                if m.get("live_train_end") or m.get("train_end_intraday")
+            ]
+            max_tr_end = max(train_ends) if train_ends else ""
+            if max_tr_end:
+                bad_in = [d for d in target_days if d <= max_tr_end]
+                if bad_in:
+                    raise SuperCoreRefreshError(
+                        f"拒绝用重训后日内权重覆写样本内日期 {bad_in} (<= live_train_end={max_tr_end}，fail-closed)"
+                    )
 
         missing_m5 = [d for d in target_days if d not in set(m5_days)]
         if missing_m5:

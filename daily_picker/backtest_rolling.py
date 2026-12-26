@@ -138,6 +138,48 @@ FOLD_SETS: dict[str, tuple[RollingFold, ...]] = {
     "2020-2026": ROLLING_FOLDS_2020_2026,
 }
 
+
+def build_dynamic_rolling_folds(
+    base_folds: tuple[RollingFold, ...] = ROLLING_FOLDS_2020_2026,
+    *,
+    end_date: str | None = None,
+) -> tuple[RollingFold, ...]:
+    """Preserve all pre-2027 historical rolling folds verbatim and dynamically extend semi-annually beyond 2026-12-31."""
+    if not end_date or str(end_date) <= "2026-12-31":
+        return tuple(base_folds)
+    out = list(base_folds)
+    max_yr = int(str(end_date)[:4])
+    next_id = max(f.fold_id for f in out) + 1 if out else 1
+    for yr in range(2027, max_yr + 1):
+        out.append(
+            RollingFold(
+                next_id,
+                f"{yr}H1",
+                "2015-01-01",
+                f"{yr - 2}-12-20",
+                f"{yr - 1}-01-01",
+                f"{yr - 1}-12-20",
+                f"{yr}-01-01",
+                min(f"{yr}-06-30", str(end_date)),
+            )
+        )
+        next_id += 1
+        if str(end_date) >= f"{yr}-07-01":
+            out.append(
+                RollingFold(
+                    next_id,
+                    f"{yr}H2",
+                    "2015-01-01",
+                    f"{yr - 1}-06-20",
+                    f"{yr - 1}-07-01",
+                    f"{yr}-06-20",
+                    f"{yr}-07-01",
+                    min(f"{yr}-12-31", str(end_date)),
+                )
+            )
+            next_id += 1
+    return tuple(out)
+
 # Hyperparameters strictly matching:
 # - examples/benchmarks/LightGBM/workflow_config_lightgbm_Alpha158_2023_2026.yaml
 # - examples/benchmarks/Transformer/workflow_config_transformer_Alpha158_2023_2026.yaml

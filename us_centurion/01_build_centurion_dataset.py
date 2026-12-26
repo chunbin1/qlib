@@ -39,7 +39,7 @@ ALPACA_DIR = Path(os.getenv("CBQ_ALPACA_DIR", str(_CBQ_DATA_ROOT / "alpaca"))).e
 NEWS_DIR = Path(os.getenv("CBQ_NEWS_DIR", str(_CBQ_DATA_ROOT / "news"))).expanduser()
 
 START_DATE = "20161015"
-END_DATE = "20261211"
+END_DATE: str | None = os.getenv("US_CENTURION_END_DATE") or None
 
 LAGGED_PANEL_COLS = [
     "mom_5d", "mom_10d", "mom_20d", "mom_60d", "idio_mom_120d",
@@ -252,8 +252,10 @@ def build_news_buckets(
     qwen["pre_d"] = pre_d
     qwen["morn_d"] = morn_d
 
+    eff_end_date = END_DATE or (max(all_tdates) if all_tdates else "99991231")
+
     def _agg(sub: pd.DataFrame, d_col: str, prefix: str) -> pd.DataFrame:
-        s2 = sub[(sub[d_col] >= START_DATE) & (sub[d_col] <= END_DATE)].copy()
+        s2 = sub[(sub[d_col] >= START_DATE) & (sub[d_col] <= eff_end_date)].copy()
         if s2.empty:
             return pd.DataFrame(columns=["d", "sym"])
         s2["sym"] = s2["id"].map(id_to_syms)
@@ -331,9 +333,10 @@ def main() -> None:
     mkt_cols = [c for c in mkt.columns if c not in ("d", "d_next")]
     mkt_lag = mkt.dropna(subset=["d_next"]).set_index("d_next")[mkt_cols]
 
-    # Build symbol -> valid dates lookup for fast 5m scanning
+    # Build symbol -> valid dates lookup for fast 5m scanning (dynamic end date from wide_open if END_DATE unset)
+    eff_end_date = END_DATE or pd.Timestamp(w_open.index.max()).strftime("%Y%m%d")
     pit_syms = [s for s in w_mask.columns if w_mask.loc["2016-10-15":, s].sum() > 0]
-    date_ts_map = {d.strftime("%Y%m%d"): d for d in w_open.index if START_DATE <= d.strftime("%Y%m%d") <= END_DATE}
+    date_ts_map = {d.strftime("%Y%m%d"): d for d in w_open.index if START_DATE <= d.strftime("%Y%m%d") <= eff_end_date}
 
     def _scan_5m_symbol(sym: str) -> list[tuple]:
         p = IB_DIR / f"{sym}_5m_raw.csv"
@@ -344,7 +347,7 @@ def main() -> None:
         bdf = pd.read_csv(p, usecols=["date", "open", "high", "low", "close", "volume"])
         d_s = bdf["date"].str.slice(0, 8)
         t_s = bdf["date"].str.slice(9, 14)
-        m = (d_s >= "20160915") & (d_s <= END_DATE) & (t_s >= "09:35") & (t_s <= "15:55")
+        m = (d_s >= "20160915") & (d_s <= eff_end_date) & (t_s >= "09:35") & (t_s <= "15:55")
         if not m.any():
             return []
         bdf = bdf[m].copy()

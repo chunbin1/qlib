@@ -221,19 +221,15 @@ def load_stage6_market_bundle(
     if load_silver_1430:
         silver_5m_dir = Path(hub_root).expanduser() / "silver" / "micro_5m_daily"
         if silver_5m_dir.is_dir():
-            end_yr = pd.Timestamp(eff_end).year
-            dfs_5m: list[pd.DataFrame] = []
-            for fp in sorted(silver_5m_dir.glob("year=*.parquet")):
-                stem_yr = int(fp.stem.split("=")[1][:4])
-                if stem_yr < 2019 or stem_yr > end_yr:
-                    continue
-                part = pd.read_parquet(fp, columns=["date", "code", "m5_c_1430", "m5_vwap_1430_1455"])
-                part["date"] = pd.to_datetime(part["date"]).dt.tz_localize(None)
-                part = part[part["date"] <= pd.Timestamp(eff_end)]
-                if not part.empty:
-                    dfs_5m.append(part)
-            if dfs_5m:
-                df_5m = pd.concat(dfs_5m, ignore_index=True)
+            from cn_data_hub.v2.contract import read_year_shards_dedup_pandas
+
+            df_5m = read_year_shards_dedup_pandas(
+                silver_5m_dir,
+                columns=["date", "code", "m5_c_1430", "m5_vwap_1430_1455"],
+                start="2019-01-01",
+                end=eff_end,
+            )
+            if not df_5m.empty:
                 mats = scatter_panel_multi_f32(df_5m, ["m5_c_1430", "m5_vwap_1430_1455"], store.cal, store.codes)
                 m5_c_1430 = mats["m5_c_1430"]
                 m5_vwap_1430_1455 = mats["m5_vwap_1430_1455"]

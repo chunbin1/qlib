@@ -34,7 +34,60 @@ DEFAULT_MANIFESTS_DIR = DEFAULT_HUB_ROOT / "manifests"
 DEFAULT_MANIFEST_PATH = DEFAULT_MANIFESTS_DIR / "manifest.json"
 
 DEFAULT_GDRIVE_FOLDER_NAME = "qlib_hub_v2"
-DEFAULT_HOT_YEAR = 2026
+DEFAULT_HOT_YEAR = datetime.now().year
+
+
+def default_hot_year(
+    hub_root: Path | str | None = None,
+    *,
+    fallback_year: int | None = None,
+) -> int:
+    """Dynamically resolve the active hot (mutable YTD) year for a Hub-v2 store.
+
+    - Inspects sealed cold ``year=YYYY.parquet`` shards under ``silver/bars_1d/equities``
+      (or ``manifests/manifest.json``): the active hot year is ``max_sealed_cold_year + 1``
+      so an unsealed prior year remains appendable until ``seal-year`` freezes it, while
+      a newly entered calendar year automatically becomes hot as well (``yr >= hot_year``).
+    - Falls back to ``manifest.json["hot_year"]`` or current calendar year when no cold
+      shards exist yet.
+    """
+    now_yr = int(fallback_year) if fallback_year is not None else datetime.now().year
+    if hub_root is None:
+        return now_yr
+    root = Path(hub_root).expanduser()
+    max_cold_yr: int | None = None
+    eq_dir = root / "silver" / SILVER_DOMAIN_RELPATHS["equities"]
+    if eq_dir.is_dir():
+        for p in eq_dir.glob("year=*.parquet"):
+            parsed = parse_shard_year(p)
+            if parsed is not None and not parsed[1]:
+                yr = parsed[0]
+                if max_cold_yr is None or yr > max_cold_yr:
+                    max_cold_yr = yr
+    manifest_hot_yr: int | None = None
+    mpath = root / "manifests" / "manifest.json"
+    if mpath.is_file():
+        raw = hub_io.load_json(mpath, default=None)
+        if isinstance(raw, dict):
+            if raw.get("hot_year") is not None:
+                try:
+                    manifest_hot_yr = int(raw["hot_year"])
+                except (TypeError, ValueError):
+                    manifest_hot_yr = None
+            if max_cold_yr is None:
+                for item in raw.get("shards", []):
+                    if not isinstance(item, dict):
+                        continue
+                    parsed = parse_shard_year(str(item.get("rel_path", "")))
+                    if parsed is not None and not parsed[1]:
+                        yr = parsed[0]
+                        if max_cold_yr is None or yr > max_cold_yr:
+                            max_cold_yr = yr
+    if max_cold_yr is not None:
+        return max_cold_yr + 1
+    if manifest_hot_yr is not None:
+        return max(manifest_hot_yr, now_yr)
+    return now_yr
 
 PARQUET_COMPRESSION = "zstd"
 PARQUET_COMPRESSION_LEVEL = 6
@@ -478,6 +531,225 @@ def list_shards_for_range(
         matched.append((yr, p))
     matched.sort(key=lambda item: (item[0], item[1].name))
     return [p for _, p in matched]
+
+
+def _parquet_max_date_value(path: Path, *, col: str = "date") -> Any | None:
+    """Return max value of ``col`` in Parquet ``path`` via footer stats (falling back to column read)."""
+    pf = pq.ParquetFile(path)
+    meta = pf.metadata
+    if meta.num_rows == 0:
+        return None
+    names = [pf.schema_arrow.field(i).name for i in range(len(pf.schema_arrow))]
+    if col not in names:
+        return None
+    col_idx = names.index(col)
+    max_vals: list[Any] = []
+    for rg_i in range(meta.num_row_groups):
+        stats = meta.row_group(rg_i).column(col_idx).statistics
+        if stats is not None and stats.has_min_max and stats.max is not None:
+            max_vals.append(stats.max)
+    if max_vals:
+        return max(max_vals)
+    tbl = pq.read_table(path, columns=[col])
+    if tbl.num_rows == 0:
+        return None
+    import pyarrow.compute as pc
+
+    return pc.max(tbl.column(col)).as_py()
+
+
+def group_shards_by_year(
+    shard_paths: Sequence[Path],
+) -> tuple[list[tuple[int | None, Path | None, Path | None]], bool]:
+    """Group shards by year into ``[(year, cold_path, ytd_path), ...]`` and report if any year has both."""
+    by_yr: dict[int, list[Path | None]] = {}
+    others: list[tuple[int | None, Path | None, Path | None]] = []
+    for p in shard_paths:
+        parsed = parse_shard_year(p)
+        if parsed is None:
+            others.append((None, p, None))
+            continue
+        yr, is_ytd = parsed
+        slot = by_yr.setdefault(yr, [None, None])
+        slot[1 if is_ytd else 0] = p
+    grouped: list[tuple[int | None, Path | None, Path | None]] = list(others)
+    has_dual = False
+    for yr in sorted(by_yr):
+        cold_p, ytd_p = by_yr[yr]
+        if cold_p is not None and ytd_p is not None:
+            has_dual = True
+        grouped.append((yr, cold_p, ytd_p))
+    return grouped, has_dual
+
+
+def _concat_arrow_tables_safe(tables: list[pa.Table]) -> pa.Table:
+    if len(tables) == 1:
+        return tables[0]
+    ref_schema = tables[0].schema
+    aligned = [t.cast(ref_schema) if t.schema != ref_schema else t for t in tables]
+    return pa.concat_tables(aligned)
+
+
+def read_year_shards_dedup_arrow(
+    shard_paths: Sequence[Path],
+    *,
+    columns: Sequence[str] | None = None,
+    flt: ds.Expression | None = None,
+    date_col: str = "date",
+) -> pa.Table:
+    """Read Parquet year shards into an Arrow Table with cold-precedence dual-shard deduplication.
+
+    Fast path: when no year has both ``year=YYYY.parquet`` and ``year=YYYY_ytd.parquet``, delegates
+    directly to a single ``pyarrow.dataset.dataset(shard_paths).to_table(...)`` scan.
+    Dual-shard path: whenever both files exist for the same year, cold ``year=YYYY.parquet`` wins
+    on all overlapping dates and ``year=YYYY_ytd.parquet`` only contributes rows with
+    ``date > max_cold_date``.
+    """
+    paths = [Path(p) for p in shard_paths]
+    if not paths:
+        raise ValueError("shard_paths must be non-empty")
+    grouped, has_dual = group_shards_by_year(paths)
+    col_list = list(columns) if columns is not None else None
+    if not has_dual:
+        dset = ds.dataset(paths, format="parquet")
+        return dset.to_table(columns=col_list, filter=flt)
+
+    parts: list[pa.Table] = []
+    for _yr, cold_p, ytd_p in grouped:
+        if cold_p is not None and ytd_p is None:
+            dset = ds.dataset([cold_p], format="parquet")
+            parts.append(dset.to_table(columns=col_list, filter=flt))
+        elif ytd_p is not None and cold_p is None:
+            dset = ds.dataset([ytd_p], format="parquet")
+            parts.append(dset.to_table(columns=col_list, filter=flt))
+        elif cold_p is not None and ytd_p is not None:
+            cold_dset = ds.dataset([cold_p], format="parquet")
+            cold_tbl = cold_dset.to_table(columns=col_list, filter=flt)
+            parts.append(cold_tbl)
+
+            max_cold = _parquet_max_date_value(cold_p, col=date_col)
+            ytd_dset = ds.dataset([ytd_p], format="parquet")
+            if max_cold is not None and date_col in ytd_dset.schema.names:
+                dt_type = ytd_dset.schema.field(date_col).type
+                is_str = pa.types.is_string(dt_type) or pa.types.is_large_string(dt_type)
+                cutoff_ts = pd.Timestamp(max_cold).tz_localize(None)
+                cutoff_val: Any = (
+                    cutoff_ts.strftime("%Y-%m-%d")
+                    if is_str
+                    else pa.scalar(cutoff_ts, type=dt_type)
+                )
+                gt_expr = ds.field(date_col) > cutoff_val
+                ytd_flt = gt_expr if flt is None else (flt & gt_expr)
+            else:
+                ytd_flt = flt
+            ytd_tbl = ytd_dset.to_table(columns=col_list, filter=ytd_flt)
+            if ytd_tbl.num_rows > 0:
+                parts.append(ytd_tbl)
+
+    return _concat_arrow_tables_safe(parts)
+
+
+def read_year_shards_dedup_pandas(
+    shard_dir: Path | str,
+    *,
+    columns: Sequence[str] | None = None,
+    start: Any = None,
+    end: Any = None,
+    date_col: str = "date",
+) -> pd.DataFrame:
+    """Read year-sharded Parquet directory into a Pandas DataFrame with cold-precedence dedup."""
+    shards = list_shards_for_range(shard_dir, start=start, end=end)
+    if not shards:
+        return pd.DataFrame(columns=list(columns) if columns is not None else [])
+    first_schema = pq.read_schema(shards[0])
+    dt_type = first_schema.field(date_col).type if date_col in first_schema.names else DATE_ARROW_TYPE
+    flt = build_date_filter(start=start, end=end, col=date_col, field_type=dt_type)
+    tbl = read_year_shards_dedup_arrow(shards, columns=columns, flt=flt, date_col=date_col)
+    df = tbl.to_pandas()
+    if date_col in df.columns and not df.empty:
+        df[date_col] = pd.to_datetime(df[date_col]).dt.tz_localize(None)
+    return df
+
+
+def seal_year_shards(
+    hub_root: Path | str = DEFAULT_HUB_ROOT,
+    year: int = 2026,
+    *,
+    update_manifest: bool = True,
+) -> dict[str, Any]:
+    """Atomically seal all ``year={year}_ytd.parquet`` shards into cold ``year={year}.parquet``.
+
+    If both ``year={year}.parquet`` and ``year={year}_ytd.parquet`` exist in a shard directory,
+    merges them with cold-precedence deduplication (appending only ``date > max_cold_date`` rows
+    from ``_ytd``), writes ``year={year}.parquet`` atomically, and removes ``year={year}_ytd.parquet``.
+    Otherwise promotes ``year={year}_ytd.parquet`` -> ``year={year}.parquet`` via atomic ``os.replace``.
+    """
+    yr = int(year)
+    root = Path(hub_root).expanduser().resolve()
+    candidate_dirs = [
+        root / "silver" / SILVER_DOMAIN_RELPATHS["equities"],
+        root / "silver" / SILVER_DOMAIN_RELPATHS["etfs"],
+        root / "silver" / SILVER_DOMAIN_RELPATHS["cbonds"],
+        root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH,
+        *[root / "features" / g for g in ALL_FEATURE_GROUP_DIRS],
+        root / "features" / "universe_masks",
+        *[root / "features_u8" / g for g in FEATURE_GROUP_DIRS],
+        root / "features_u8" / "universe_masks",
+    ]
+    sealed_files: list[str] = []
+    merged_files: list[str] = []
+    skipped_already_sealed: list[str] = []
+
+    with hub_io.StoreLock(root, name=".hub_v2_seal.lock"):
+        for d in candidate_dirs:
+            if not d.is_dir():
+                continue
+            ytd_p = d / f"year={yr}_ytd.parquet"
+            cold_p = d / f"year={yr}.parquet"
+            if not ytd_p.is_file():
+                if cold_p.is_file():
+                    skipped_already_sealed.append(cold_p.relative_to(root).as_posix())
+                continue
+            if cold_p.is_file():
+                merged_tbl = read_year_shards_dedup_arrow([cold_p, ytd_p])
+                write_parquet_zstd_atomic(merged_tbl, cold_p, schema=merged_tbl.schema)
+                ytd_p.unlink()
+                hub_io._fsync_dir(d)
+                merged_files.append(cold_p.relative_to(root).as_posix())
+            else:
+                os.replace(ytd_p, cold_p)
+                hub_io._fsync_dir(d)
+                sealed_files.append(cold_p.relative_to(root).as_posix())
+
+        new_hot_year = max(default_hot_year(root), yr + 1)
+
+        fmeta_path = root / "features" / "features_meta.json"
+        if fmeta_path.is_file():
+            fmeta = hub_io.load_json(fmeta_path, default={})
+            if isinstance(fmeta, dict) and int(fmeta.get("hot_year", 0) or 0) < new_hot_year:
+                fmeta["hot_year"] = int(new_hot_year)
+                fmeta["sealed_years"] = sorted(set(list(fmeta.get("sealed_years") or []) + [yr]))
+                hub_io.save_json_atomic(fmeta_path, fmeta, indent=2)
+
+        manifest_sha256: str | None = None
+        if update_manifest and ((root / "manifests").is_dir() or sealed_files or merged_files):
+            from cn_data_hub.v2.cloud import build_manifest
+
+            m = build_manifest(root, preserve_existing=True, write=True, hot_year=new_hot_year)
+            manifest_sha256 = m.get("manifest_sha256")
+
+    return {
+        "ok": True,
+        "hub_root": str(root),
+        "year": yr,
+        "new_hot_year": int(new_hot_year),
+        "sealed_count": len(sealed_files),
+        "merged_count": len(merged_files),
+        "already_sealed_count": len(skipped_already_sealed),
+        "sealed_files": sealed_files,
+        "merged_files": merged_files,
+        "manifest_sha256": manifest_sha256,
+    }
 
 
 def build_date_filter(

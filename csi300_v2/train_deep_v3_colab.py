@@ -189,17 +189,18 @@ def build_purged_folds(
     min_strict_td: int = MIN_PURGE_TRADING_DAYS,
     min_cal_days: int = MIN_PURGE_CALENDAR_DAYS,
     start_year: int = 2020,
-    end_year: int = 2026,
+    end_year: int | None = None,
 ) -> list[FoldSpec]:
-    """Derive 14 semi-annual Expanding Walk-Forward folds (2020H1..2026H2) on actual trading calendar."""
+    """Derive semi-annual Expanding Walk-Forward folds (2020H1..max_cal_year) on actual trading calendar."""
     cal = pd.DatetimeIndex(sorted(cal.unique()))
     cal_map = {ts: i for i, ts in enumerate(cal)}
     train_start_ts = cal[0]
     max_cal_ts = cal[-1]
+    eff_end_year = int(end_year) if end_year is not None else max(2026, int(max_cal_ts.year))
 
     specs: list[FoldSpec] = []
     fold_id = 1
-    for yr in range(start_year, end_year + 1):
+    for yr in range(start_year, eff_end_year + 1):
         for half in (1, 2):
             name = f"{yr}H{half}"
             if half == 1:

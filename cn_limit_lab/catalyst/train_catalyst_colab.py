@@ -42,13 +42,45 @@ FOLDS_14: list[dict[str, str]] = [
     {"name": "2025H1", "train_end": "2024-06-12", "valid_start": "2024-07-01", "valid_end": "2024-12-12", "test_start": "2025-01-02", "test_end": "2025-06-30"},
     {"name": "2025H2", "train_end": "2024-12-12", "valid_start": "2025-01-02", "valid_end": "2025-06-12", "test_start": "2025-07-01", "test_end": "2025-12-31"},
     {"name": "2026H1", "train_end": "2025-06-12", "valid_start": "2025-07-01", "valid_end": "2025-12-12", "test_start": "2026-01-05", "test_end": "2026-06-30"},
-    {"name": "2026H2", "train_end": "2025-12-12", "valid_start": "2026-01-05", "valid_end": "2026-06-11", "test_start": "2026-07-01", "test_end": "2026-12-14"},
+    {"name": "2026H2", "train_end": "2025-12-12", "valid_start": "2026-01-05", "valid_end": "2026-06-11", "test_start": "2026-07-01", "test_end": "2026-12-31"},
 ]
+
+
+def build_dynamic_catalyst_folds(cal: pd.DatetimeIndex, min_td_gap: int = 12) -> list[dict[str, str]]:
+    """Preserve all pre-2027 FOLDS_14 verbatim and dynamically extend semi-annually beyond 2026-12-31."""
+    cal_sorted = pd.DatetimeIndex(sorted(pd.DatetimeIndex(cal).unique()))
+    folds = [dict(f) for f in FOLDS_14]
+    if len(cal_sorted) == 0 or cal_sorted[-1] <= pd.Timestamp("2026-12-31"):
+        return folds
+    for yr in range(2027, int(cal_sorted[-1].year) + 1):
+        for half, te_s_nom, te_e_nom, va_s_nom in (
+            (1, f"{yr}-01-01", f"{yr}-06-30", f"{yr - 1}-07-01"),
+            (2, f"{yr}-07-01", f"{yr}-12-31", f"{yr}-01-01"),
+        ):
+            te_c = cal_sorted[(cal_sorted >= pd.Timestamp(te_s_nom)) & (cal_sorted <= pd.Timestamp(te_e_nom))]
+            if len(te_c) == 0:
+                continue
+            te_s_pos = int(cal_sorted.searchsorted(te_c[0], side="left"))
+            va_e_pos = max(0, te_s_pos - min_td_gap - 1)
+            va_c = cal_sorted[(cal_sorted >= pd.Timestamp(va_s_nom)) & (cal_sorted <= cal_sorted[va_e_pos])]
+            if len(va_c) == 0:
+                continue
+            va_s_pos = int(cal_sorted.searchsorted(va_c[0], side="left"))
+            tr_e_pos = max(0, va_s_pos - min_td_gap - 1)
+            folds.append({
+                "name": f"{yr}H{half}",
+                "train_end": cal_sorted[tr_e_pos].strftime("%Y-%m-%d"),
+                "valid_start": cal_sorted[va_s_pos].strftime("%Y-%m-%d"),
+                "valid_end": cal_sorted[va_e_pos].strftime("%Y-%m-%d"),
+                "test_start": te_c[0].strftime("%Y-%m-%d"),
+                "test_end": te_c[-1].strftime("%Y-%m-%d"),
+            })
+    return folds
 
 
 def verify_purge_gaps(cal: pd.DatetimeIndex, min_td_gap: int = 12) -> list[dict[str, Any]]:
     audit = []
-    for f in FOLDS_14:
+    for f in build_dynamic_catalyst_folds(cal, min_td_gap=min_td_gap):
         tr_pos = int(cal.searchsorted(pd.Timestamp(f["train_end"]), side="right")) - 1
         va_s_pos = int(cal.searchsorted(pd.Timestamp(f["valid_start"]), side="left"))
         va_e_pos = int(cal.searchsorted(pd.Timestamp(f["valid_end"]), side="right")) - 1
@@ -241,7 +273,9 @@ def main() -> None:
         oof_chunks: list[pd.DataFrame] = []
         fold_logs: list[dict[str, Any]] = []
 
-        for idx_f, f in enumerate(FOLDS_14):
+        cal_df = pd.DatetimeIndex(sorted(df["date"].unique()))
+        active_folds = build_dynamic_catalyst_folds(cal_df)
+        for idx_f, f in enumerate(active_folds):
             tf0 = time.time()
             tr_m5 = (dts <= np.datetime64(f["train_end"])) & np.isfinite(y5_rk)
             va_m5 = (dts >= np.datetime64(f["valid_start"])) & (dts <= np.datetime64(f["valid_end"])) & np.isfinite(y5_rk)

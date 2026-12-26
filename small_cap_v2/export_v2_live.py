@@ -1375,8 +1375,10 @@ def _upsert_live_signal_rows(
     v2_cache_dir: Path,
     new_rows: pd.DataFrame,
     target_dt: pd.Timestamp | None = None,
+    *,
+    allow_overwrite_live: bool = False,
 ) -> Path:
-    """Atomically upsert one or more dates of `new_rows` into `v2_live_signals.parquet` (preserving OOS history)."""
+    """Atomically append new dates of `new_rows` into `v2_live_signals.parquet` (Append-Only: preserves OOS & frozen live history)."""
     sig_path = v2_cache_dir / "v2_live_signals.parquet"
     oof_path = v2_cache_dir / "pred_gbdt_oof.parquet"
     if not sig_path.is_file() and oof_path.is_file():
@@ -1395,9 +1397,17 @@ def _upsert_live_signal_rows(
             add_df = add_df[add_df["date"] > max_oof_dt]
             if add_df.empty:
                 return sig_path
-        upsert_dts = set(add_df["date"].unique())
-        cur = cur[~cur["date"].isin(upsert_dts)]
-        merged = pd.concat([cur, add_df], ignore_index=True)
+        if allow_overwrite_live:
+            upsert_dts = set(add_df["date"].unique())
+            cur = cur[~cur["date"].isin(upsert_dts)]
+            merged = pd.concat([cur, add_df], ignore_index=True)
+        else:
+            # Append-Only: freeze existing live_fold dates so retrains never rewrite past live signals
+            frozen_live_dts = set(cur.loc[cur["source"] == "live_fold", "date"].unique())
+            add_df = add_df[~add_df["date"].isin(frozen_live_dts)]
+            if add_df.empty:
+                return sig_path
+            merged = pd.concat([cur, add_df], ignore_index=True)
     else:
         merged = add_df
 
@@ -1482,6 +1492,7 @@ def generate_v2_picks(
     mirror_main: bool = False,
     main_out_dir: Path = MAIN_PICKS_DIR,
     min_universe_rows: int = 100,
+    allow_insample: bool = False,
 ) -> Path:
     """Run fast local CPU daily inference and atomically emit `v2_picks_YYYY-MM-DD.{csv,meta.json}`."""
     t0 = time.time()
@@ -1538,7 +1549,8 @@ def generate_v2_picks(
         target_dt = cal[-1]
     date_str = target_dt.strftime("%Y-%m-%d")
 
-    # Prefer exact_pit_fin_risk from exec_aux_panels; only backfill missing tail dates/columns from panels/pit_fin_risk
+    # Prefer exact_pit_fin_risk from exec_aux_panels; track degraded flag whenever falling back to legacy pit_fin_risk
+    degraded_reasons: list[str] = []
     exact_fin_p = aux_dir / "exact_pit_fin_risk.parquet"
     if exact_fin_p.is_file():
         fin_risk_df = pd.read_parquet(exact_fin_p)
@@ -1547,6 +1559,10 @@ def generate_v2_picks(
         missing_cols = pd.Index(codes).difference(fin_risk_df.columns)
         aligned_pfr = fin_risk_df.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
         if len(missing_dts) > 0 or len(missing_cols) > 0:
+            if target_dt in missing_dts:
+                degraded_reasons.append(f"exact_pit_fin_risk_missing_target_date:{date_str}")
+            elif len(missing_cols) > 0:
+                degraded_reasons.append(f"exact_pit_fin_risk_missing_cols:{len(missing_cols)}")
             fb_pfr = pd.read_parquet(pdir / "pit_fin_risk.parquet")
             fb_pfr.index = pd.to_datetime(fb_pfr.index).tz_localize(None)
             fb_pfr = fb_pfr.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
@@ -1556,6 +1572,7 @@ def generate_v2_picks(
                 aligned_pfr[missing_cols] = fb_pfr[missing_cols]
         pit_fin_risk = aligned_pfr.astype(bool)
     else:
+        degraded_reasons.append("missing_exact_pit_fin_risk:fallback_to_v1_pit_fin_risk")
         fb_pfr = pd.read_parquet(pdir / "pit_fin_risk.parquet")
         fb_pfr.index = pd.to_datetime(fb_pfr.index).tz_localize(None)
         pit_fin_risk = fb_pfr.reindex(index=cal, columns=codes, fill_value=False).eq(True).astype(bool)
@@ -1610,6 +1627,16 @@ def generate_v2_picks(
 
     def _infer_signal_for_date(dt_ts: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
         dt_label = dt_ts.strftime("%Y-%m-%d")
+        if not allow_insample:
+            splits_meta = model_meta.get("splits") or {}
+            min_live_raw = splits_meta.get("live_start") or splits_meta.get("first_valid_live_score_date")
+            if min_live_raw:
+                min_live_ts = pd.Timestamp(min_live_raw).tz_localize(None)
+                if dt_ts < min_live_ts:
+                    raise ValueError(
+                        f"Anti-backfill hard guard blocked SmallCap V2 live inference on {dt_label} "
+                        f"(< model live_start={min_live_ts.strftime('%Y-%m-%d')})"
+                    )
         b_row = base_elig.loc[dt_ts]
         s_row = elig_safe.loc[dt_ts]
         m_row = mv.loc[dt_ts]
@@ -1811,7 +1838,8 @@ def generate_v2_picks(
     meta_out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "version": "v2",
-        "degraded": False,
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
         "date": date_str,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "execution_timing": "next_open",

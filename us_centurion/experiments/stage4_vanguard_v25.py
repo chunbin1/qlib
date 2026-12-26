@@ -900,12 +900,20 @@ def build_walkforward_folds(
     embargo_td: int = EMBARGO_TD_DEFAULT,
     windows: Sequence[tuple[str, str]] = SEMI_ANNUAL_TEST_WINDOWS,
 ) -> list[tuple[str, str, str]]:
-    """Build 18 expanding Walk-Forward folds `(train_end, test_start, test_end)` enforcing `>= embargo_td` trading days."""
+    """Build expanding Walk-Forward folds `(train_end, test_start, test_end)` enforcing `>= embargo_td` trading days.
+
+    Preserves all pre-2027 historical windows verbatim and dynamically extends semi-annually beyond 20261231.
+    """
     cal = sorted({str(d).replace("-", "")[:8] for d in calendar_dates if str(d).strip()})
     if len(cal) <= embargo_td + 20:
         raise ValueError(f"Calendar too short ({len(cal)}) for embargo_td={embargo_td}")
+    eff_windows = list(windows)
+    if windows is SEMI_ANNUAL_TEST_WINDOWS and cal[-1] > "20261231":
+        for yr in range(2027, int(cal[-1][:4]) + 1):
+            eff_windows.append((f"{yr}0101", f"{yr}0630"))
+            eff_windows.append((f"{yr}0701", f"{yr}1231"))
     out: list[tuple[str, str, str]] = []
-    for te_s, te_e in windows:
+    for te_s, te_e in eff_windows:
         i_te = next((idx for idx, d in enumerate(cal) if d >= te_s), None)
         if i_te is None or cal[i_te] > te_e or i_te < embargo_td:
             continue

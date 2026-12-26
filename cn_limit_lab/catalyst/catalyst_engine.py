@@ -92,7 +92,7 @@ class PortfolioConfig:
 class AccountSimConfig:
     capital: float = 250_000.0
     start_date: str = "2020-01-02"
-    end_date: str = "2026-12-14"
+    end_date: str | None = None
     slip_rt_bps: float = 30.0
     etf_slip_rt_bps: float = 10.0
     buy_comm_rate: float = 0.00011
@@ -604,9 +604,6 @@ def load_catalyst_store(
     adj_close.index = pd.to_datetime(adj_close.index).tz_localize(None)
     if max_date is not None:
         adj_close = adj_close.loc[adj_close.index <= pd.Timestamp(max_date)]
-    else:
-        # Match standard benchmark end_date 2026-12-14 where all panels are finalized
-        adj_close = adj_close.loc[adj_close.index <= pd.Timestamp("2026-12-14")]
     cal = pd.DatetimeIndex(adj_close.index)
     codes = list(adj_close.columns)
 
@@ -1413,19 +1410,15 @@ def load_m5_c_0935_panel(
 
     silver_5m_dir = Path(hub_root).expanduser() / "silver" / "micro_5m_daily"
     if silver_5m_dir.is_dir():
-        end_yr = int(cal[-1].year)
-        parts: list[pd.DataFrame] = []
-        for fp in sorted(silver_5m_dir.glob("year=*.parquet")):
-            stem_yr = int(fp.stem.split("=")[1][:4])
-            if stem_yr < int(cal[0].year) or stem_yr > end_yr:
-                continue
-            part = pd.read_parquet(fp, columns=["date", "code", "m5_c_0935"])
-            part["date"] = pd.to_datetime(part["date"]).dt.tz_localize(None)
-            part = part[part["date"] <= cal[-1]]
-            if not part.empty:
-                parts.append(part)
-        if parts:
-            all_5m = pd.concat(parts, ignore_index=True)
+        from cn_data_hub.v2.contract import read_year_shards_dedup_pandas
+
+        all_5m = read_year_shards_dedup_pandas(
+            silver_5m_dir,
+            columns=["date", "code", "m5_c_0935"],
+            start=cal[0],
+            end=cal[-1],
+        )
+        if not all_5m.empty:
             n_cal, n_st = len(cal), len(codes)
             out = np.full((n_cal, n_st), np.nan, dtype=np.float32)
             cal_idx = pd.DatetimeIndex(cal).tz_localize(None)
@@ -1468,10 +1461,11 @@ def run_catalyst_lot_backtest(
     codes = store.codes
     n_cal, n_stocks = len(cal), len(codes)
 
-    mask = (cal >= pd.Timestamp(cfg.start_date)) & (cal <= pd.Timestamp(cfg.end_date))
+    eff_end_str = cfg.end_date if cfg.end_date else cal[-1].strftime("%Y-%m-%d")
+    mask = (cal >= pd.Timestamp(cfg.start_date)) & (cal <= pd.Timestamp(eff_end_str))
     dates = cal[mask]
     if len(dates) == 0:
-        raise ValueError(f"No trading dates in [{cfg.start_date}, {cfg.end_date}]")
+        raise ValueError(f"No trading dates in [{cfg.start_date}, {eff_end_str}]")
     start_i = int(cal.get_loc(dates[0]))
     end_i = int(cal.get_loc(dates[-1]))
     n_sim = end_i - start_i + 1
@@ -2072,5 +2066,6 @@ def run_catalyst_lot_backtest(
         "stats": stats,
         "metrics_full": compute_metrics(nav_norm, turn_s, exp_s, stock_exposure=stock_exp_s),
         "metrics_is_2020_2022": compute_metrics(nav_norm, turn_s, exp_s, start="2020-01-02", end="2022-12-30", stock_exposure=stock_exp_s),
-        "metrics_oos_2023_2026": compute_metrics(nav_norm, turn_s, exp_s, start="2023-01-03", end=cfg.end_date, stock_exposure=stock_exp_s),
+        "metrics_oos_2023_2026": compute_metrics(nav_norm, turn_s, exp_s, start="2023-01-03", end=eff_end_str, stock_exposure=stock_exp_s),
+        "metrics_oos_from_2023": compute_metrics(nav_norm, turn_s, exp_s, start="2023-01-03", end=eff_end_str, stock_exposure=stock_exp_s),
     }

@@ -235,7 +235,10 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
                 print(f"[WARN] Failed loading security names from {jp.name}: {exc}", file=sys.stderr, flush=True)
     try:
         hs = HubStore(hub_root)
-        edf = hs.load_bars("etfs", columns=["name"], start="2026-01-01")
+        etf_start = f"{datetime.now().year - 1}-01-01"
+        edf = hs.load_bars("etfs", columns=["name"], start=etf_start)
+        if not isinstance(edf, pd.DataFrame) or edf.empty:
+            edf = hs.load_bars("etfs", columns=["name"])
         if isinstance(edf, pd.DataFrame) and not edf.empty and "name" in edf.columns:
             for r in edf.drop_duplicates("code").itertuples(index=False):
                 qc = to_qlib_code(getattr(r, "code", ""))
@@ -245,6 +248,83 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
     except Exception as exc:
         print(f"[WARN] Failed loading ETF names from HubStore: {exc}", file=sys.stderr, flush=True)
     return names
+
+
+def latest_hub_equity_date(hs: HubStore, *, lookback_days: int = 90) -> str:
+    """Return latest trading date in Hub-v2 equities using a relative lookback window (no hardcoded year)."""
+    rel_start = (pd.Timestamp.now().normalize() - pd.Timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
+    tbl = hs.load_bars("equities", columns=["raw_close"], start=rel_start, as_arrow=True)
+    if tbl.num_rows == 0:
+        tbl = hs.load_bars("equities", columns=["raw_close"], as_arrow=True)
+    if tbl.num_rows == 0:
+        raise RuntimeError(f"HubStore equities at {hs.hub_root} contains no bar dates")
+    return pd.to_datetime(tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")
+
+
+def resolve_first_valid_live_score_date(
+    meta: dict[str, Any] | None,
+    *,
+    default_purge_calendar_days: int = 10,
+) -> pd.Timestamp | None:
+    """Resolve earliest causal OOS live scoring date (strictly after valid_end + purge) from model metadata."""
+    if not isinstance(meta, dict):
+        return None
+    for key in ("first_valid_live_score_date", "live_start"):
+        val = meta.get(key)
+        if val:
+            ts = pd.to_datetime(val, errors="coerce")
+            if pd.notna(ts):
+                return pd.Timestamp(ts).tz_localize(None)
+    splits = meta.get("splits")
+    if isinstance(splits, dict):
+        for key in ("first_valid_live_score_date", "live_start"):
+            val = splits.get(key)
+            if val:
+                ts = pd.to_datetime(val, errors="coerce")
+                if pd.notna(ts):
+                    return pd.Timestamp(ts).tz_localize(None)
+    valid_end = meta.get("valid_end") or (splits.get("valid_end") if isinstance(splits, dict) else None)
+    if valid_end:
+        ve_ts = pd.to_datetime(valid_end, errors="coerce")
+        if pd.notna(ve_ts):
+            purge = int(meta.get("purge_days", default_purge_calendar_days) or default_purge_calendar_days)
+            return pd.Timestamp(ve_ts).tz_localize(None) + pd.Timedelta(days=max(1, purge))
+    return None
+
+
+def resolve_summary_window(
+    summary: dict[str, Any],
+    *,
+    prefer: str = "oos",
+) -> tuple[str | None, dict[str, Any]]:
+    """Resolve a backtest_summary.json window across calendar years without hardcoding '2026'.
+
+    prefer='oos' checks: 'oos_from_2023' -> default_oos_window -> latest '2023-YYYY' -> fallback full.
+    prefer='full' checks: 'full_from_2020' -> default_window -> latest '2020-YYYY' -> fallback oos.
+    """
+    import re
+
+    wins = summary.get("windows") if isinstance(summary, dict) else None
+    if not isinstance(wins, dict) or not wins:
+        return None, {}
+    if prefer == "oos":
+        candidates = ["oos_from_2023", summary.get("default_oos_window")]
+        pat = re.compile(r"^2023-(\d{4})$")
+    else:
+        candidates = ["full_from_2020", summary.get("default_window")]
+        pat = re.compile(r"^2020-(\d{4})$")
+    for k in candidates:
+        if isinstance(k, str) and k in wins and isinstance(wins[k], dict):
+            return k, wins[k]
+    matched = sorted(
+        ((int(m.group(1)), k) for k in wins if (m := pat.match(str(k))) is not None),
+        reverse=True,
+    )
+    if matched:
+        k = matched[0][1]
+        return k, wins[k]
+    first_k = next(iter(wins))
+    return first_k, wins[first_k]
 
 
 def classify_regime_code(stock_exp: float, def_exp: float, is_macro_etf: bool = False) -> tuple[str, str]:

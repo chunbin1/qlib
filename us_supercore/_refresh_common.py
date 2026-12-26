@@ -383,25 +383,10 @@ def _record_status(
 
 
 def _next_us_trading_day(d: dt.date) -> dt.date:
-    """Return the next US stock market trading day strictly after `d`."""
-    cbq_src = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser() / "src"
-    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
-        sys.path.insert(0, str(cbq_src))
-    try:
-        from cb_quant import ib_data  # type: ignore[import-not-found]
+    """Return the next US stock market trading day strictly after `d` (zero-dependency NYSE calendar)."""
+    from us_data_hub.calendar import next_us_trading_day
 
-        def _is_td(day_d: dt.date) -> bool:
-            return bool(ib_data.is_trading_day(day_d.strftime("%Y%m%d")))
-    except Exception:
-        def _is_td(day_d: dt.date) -> bool:
-            return day_d.weekday() < 5
-
-    cur = d + dt.timedelta(days=1)
-    for _ in range(15):
-        if _is_td(cur):
-            return cur
-        cur += dt.timedelta(days=1)
-    return d + dt.timedelta(days=1)
+    return next_us_trading_day(d)
 
 
 def _sync_model_meta_dates(

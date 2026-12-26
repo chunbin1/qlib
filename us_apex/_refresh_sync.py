@@ -44,14 +44,9 @@ from us_apex._refresh_common import (
 
 
 def _is_us_trading_day(d: date) -> bool:
-    cbq_src = CBQ_ROOT / "src"
-    if cbq_src.is_dir() and str(cbq_src) not in sys.path:
-        sys.path.insert(0, str(cbq_src))
-    try:
-        from cb_quant import ib_data  # type: ignore[import-not-found]
-        return bool(ib_data.is_trading_day(d.strftime("%Y%m%d")))
-    except Exception:
-        return d.weekday() < 5
+    from us_data_hub.calendar import is_us_trading_day
+
+    return is_us_trading_day(d)
 
 
 def _expected_closed_trading_day(expected_date: str | None = None, *, now_et: datetime | None = None) -> str:

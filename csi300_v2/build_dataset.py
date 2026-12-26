@@ -51,8 +51,8 @@ OUT_DIR = Path("~/.qlib/csi300_v2_cache").expanduser()
 RAW_SOURCES_DIR = OUT_DIR / "raw_sources"
 
 START_DATE = "2015-01-01"
-END_DATE = "2026-11-26"
-LABEL_FETCH_END = "2026-12-11"  # Extra 11 trading days so y_10d is populated through 2026-11-26
+END_DATE = os.getenv("CSI300_V2_END_DATE") or datetime.now().strftime("%Y-%m-%d")
+LABEL_FETCH_END = os.getenv("CSI300_V2_LABEL_FETCH_END") or (pd.Timestamp(END_DATE) + pd.Timedelta(days=20)).strftime("%Y-%m-%d")
 
 TX_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 TX_BACKFILL_WINDOWS = [
