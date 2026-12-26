@@ -14,7 +14,7 @@ Anti-Leakage & Zero-Splicing Guarantees:
   - Cross-checks daily adjusted returns between `xtdata` (`back`/`front`) and `Hithink` (`front`) across the
     entire 5-year overlap (`2021-12-17..2026-12-14`).
 
-Outputs to `/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/`:
+Outputs to `~/.qlib/cn_limit_lab_cache/t0_multi/`:
   - `etf_daily_panel.parquet`
   - `etf_crosscheck_report.json`
 """
@@ -35,12 +35,12 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.providers.hithink import HithinkProvider, _ms, _ms_to_date
 
-CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
-SMALL_CAP_PANELS_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels")
+CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
+SMALL_CAP_PANELS_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser()
 
 ETF_SPECS: list[dict[str, Any]] = [
     {"code": "518880.SH", "name": "华安黄金ETF", "category": "commodity_gold", "is_t0": True, "lim_pct": 0.10},

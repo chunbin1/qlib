@@ -13,9 +13,10 @@ from __future__ import annotations
 import json
 import sys
 import time
+import os
 from pathlib import Path
 
-CBQ_SRC = Path("/Users/lee/.gemini/antigravity/worktrees/cb-quant/us_stock_strategy_optimization/src")
+CBQ_SRC = Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "src"
 if str(CBQ_SRC) not in sys.path:
     sys.path.insert(0, str(CBQ_SRC))
 

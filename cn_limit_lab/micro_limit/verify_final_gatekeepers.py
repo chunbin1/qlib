@@ -11,7 +11,7 @@ Verifies before posting `[tracks-ready]` to `@verifier` & `@t0-multi`:
      exact `25w/50w` `免5`/`最低5元` fee accounting, and `Pos/ADV` liquidity capacity ratio.
   4. `2x` Slippage (`60bps` RT stock / `20bps` RT ETF & CSI300) profitability survival.
   5. `3x3` Parameter Plateau stability (`9/9` positive OOS Net CAGR).
-  6. Exported Parquet Schema & Integrity Check in `/Users/lee/.qlib/cn_limit_lab_cache/micro_limit/`.
+  6. Exported Parquet Schema & Integrity Check in `~/.qlib/cn_limit_lab_cache/micro_limit/`.
 """
 from __future__ import annotations
 
@@ -204,9 +204,9 @@ def run_champion_on_store(
 
 def main() -> None:
     t0 = time.time()
-    out_dir = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-    v2_dir = Path("/Users/lee/.qlib/small_cap_v2_cache")
-    csi_path = Path("/Users/lee/.qlib/csi300_v2_cache/v3_live_signals.parquet")
+    out_dir = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+    v2_dir = Path("~/.qlib/small_cap_v2_cache").expanduser()
+    csi_path = Path("~/.qlib/csi300_v2_cache/v3_live_signals.parquet").expanduser()
 
     final_js = json.loads((out_dir / "final_synthesis_results.json").read_text(encoding="utf-8"))
     focal_meta = json.loads((out_dir / "focal_full105_metrics.json").read_text(encoding="utf-8"))

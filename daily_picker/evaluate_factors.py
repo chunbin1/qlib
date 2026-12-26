@@ -1,7 +1,7 @@
 """Evaluate Alpha158 factors on CSI300: Rank IC, ICIR, yearly decay, redundancy clusters, and LightGBM OOS permutation importance.
 
 Usage:
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
         daily_picker/evaluate_factors.py --horizon 5
 """
 from __future__ import annotations

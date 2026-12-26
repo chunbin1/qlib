@@ -28,7 +28,7 @@ Strategy Families Tested (ALL hyperparameters selected strictly on IS `2020-01-0
     buys `TopK` CBs at `T+1` Open (if not open limit-up!) and exits 100% at `T+1` Close (`0` overnight risk!),
     quantifying exact net CAGR before and after `16bps / 20bps / 32bps / 40bps` RT friction!
 
-Outputs to `--cache-dir` (`/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/`):
+Outputs to `--cache-dir` (`~/.qlib/cn_limit_lab_cache/t0_multi/`):
   - `t1_cb_tracks_daily.parquet`
   - `t1_cb_results.json`
 """
@@ -61,7 +61,7 @@ from cn_limit_lab.t0_multi.sim_common import (
     compute_yearly_breakdown,
 )
 
-DEFAULT_CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
+DEFAULT_CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
 IS_START = "2020-01-02"
 IS_END = "2022-12-30"
 OOS_START = "2023-01-03"

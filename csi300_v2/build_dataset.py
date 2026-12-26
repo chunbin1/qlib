@@ -1,6 +1,6 @@
 """Build strict Point-in-Time (PIT) CSI 300 V2 Steady Alpha dataset (2015-01 ~ 2026-11).
 
-Materializes under `/Users/lee/.qlib/csi300_v2_cache/`:
+Materializes under `~/.qlib/csi300_v2_cache/`:
   1. `csi300_v2_dataset.parquet` — MultiIndex `(datetime, instrument)` for dynamic unbiased CSI 300:
      - Price-volume & microstructure features (curated non-redundant Alpha158 + higher moments)
      - Liquidity & size features (turn_pct, amount_yuan, Amihud illiquidity, log_circ_mv)
@@ -12,8 +12,8 @@ Materializes under `/Users/lee/.qlib/csi300_v2_cache/`:
   3. `csi300_v2_meta.json` — schema, feature groups, yearly coverage stats, and PIT self-check audit results
 
 Usage:
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-        /Users/lee/code/qlib/csi300_v2/build_dataset.py
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
+        ~/code/qlib/csi300_v2/build_dataset.py
 """
 from __future__ import annotations
 

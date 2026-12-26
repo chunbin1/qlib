@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-CACHE_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
+CACHE_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
 PANELS_DIR = CACHE_DIR / "panels"
 
 
@@ -263,7 +263,6 @@ def run_backtest(
         can_sell = tradable & (~lim_dn_np[t])
 
         # Compute locked positions (cannot sell today)
-        locked_sell = (w_hold > 1e-8) & (w_tgt < w_hold - 1e-8) & (~can_sell)
         w_next = w_hold.copy()
 
         # Process sells that CAN execute
@@ -272,7 +271,6 @@ def run_backtest(
 
         # Compute available cash budget for buys (respecting locked positions)
         total_tgt_exp = float(np.sum(w_tgt))
-        locked_weight = float(np.sum(w_next[locked_sell]))
         keep_weight = float(np.sum(w_next[~((w_tgt > w_hold + 1e-8) & can_buy)]))
         # Budget left for buys
         buy_candidates = (w_tgt > w_hold + 1e-8) & can_buy

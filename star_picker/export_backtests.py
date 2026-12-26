@@ -37,7 +37,7 @@ from qlib.data import D
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges  # noqa: E402
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_full").expanduser()
 V2_DIR = Path("~/.qlib/models/rolling_star_v2").expanduser()
@@ -199,7 +199,7 @@ def load_market_data() -> dict[str, Any]:
     s50_csv = SH000688_CSV
     if not s50_csv.is_file():
         # fallback copy in main repo if running from elsewhere
-        alt = Path("/Users/lee/code/qlib/outputs/star_market/sh000688.csv")
+        alt = Path("~/code/qlib/outputs/star_market/sh000688.csv").expanduser()
         if alt.is_file():
             s50_csv = alt
     s50_df = pd.read_csv(s50_csv)
@@ -740,9 +740,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--end-date", default=None, help="Optional OOS end date YYYY-MM-DD (default: latest common date)")
-    parser.add_argument("--mirror-main", action="store_true", help="Also sync exported JSONs to /Users/lee/code/qlib/outputs/star_picks")
+    parser.add_argument("--mirror-main", action="store_true", help="Also sync exported JSONs to ~/code/qlib/outputs/star_picks")
     args = parser.parse_args()
-    mirror = Path("/Users/lee/code/qlib/outputs/star_picks") if args.mirror_main else None
+    mirror = Path("~/code/qlib/outputs/star_picks").expanduser() if args.mirror_main else None
     export_all(args.out_dir, mirror_dir=mirror, end_date=args.end_date)
 
 

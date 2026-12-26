@@ -31,7 +31,7 @@ from small_cap.update_micro_data import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = REPO_ROOT / "outputs" / "micro_picks"
-MAIN_OUT_DIR = Path("/Users/lee/code/qlib/outputs/micro_picks")
+MAIN_OUT_DIR = Path("~/code/qlib/outputs/micro_picks").expanduser()
 MODEL_DIR = DEFAULT_MODELS_DIR
 NAMES_CACHE = CACHE_DIR.parent / NAMES_FILENAME
 
@@ -48,9 +48,8 @@ def load_stock_names(
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data:
                 return {str(k).upper(): str(v).strip() for k, v in data.items() if v}
-        except Exception:
-            pass
-    if skip_fetch:
+        except Exception as exc:
+            print(f"[WARN] failed to read local stock names cache {path}: {exc}", file=sys.stderr)
         return {}
     try:
         import akshare as ak
@@ -72,8 +71,8 @@ def load_stock_names(
             tmp.write_text(json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, path)
             return mapping
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] failed to fetch stock names from akshare: {exc}", file=sys.stderr)
     return {}
 
 
@@ -489,7 +488,7 @@ def main() -> None:
     parser.add_argument("--models-dir", type=Path, default=MODEL_DIR, help="Production micro_picker models directory")
     parser.add_argument("--rolling-dir", type=Path, default=DEFAULT_ROLLING_DIR, help="Rolling OOS predictions directory")
     parser.add_argument("--no-tencent-patch", action="store_true", help="Disable same-day Tencent post-close patch")
-    parser.add_argument("--mirror-main", action="store_true", help="Mirror outputs to /Users/lee/code/qlib/outputs/micro_picks")
+    parser.add_argument("--mirror-main", action="store_true", help="Mirror outputs to ~/code/qlib/outputs/micro_picks")
     parser.add_argument(
         "--use-data-hub",
         dest="use_data_hub",

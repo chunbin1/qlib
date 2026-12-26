@@ -14,11 +14,11 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import numpy as np
 import pandas as pd
 
-AUDIT_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/audit")
-ML_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-CAT_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
-T0_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
-FOR_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/forensics")
+AUDIT_CACHE = Path("~/.qlib/cn_limit_lab_cache/audit").expanduser()
+ML_CACHE = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+CAT_CACHE = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
+T0_CACHE = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
+FOR_CACHE = Path("~/.qlib/cn_limit_lab_cache/forensics").expanduser()
 
 
 def chained_window_metrics(

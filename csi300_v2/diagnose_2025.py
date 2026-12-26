@@ -10,8 +10,8 @@ ZScore 70/30, and Rank 50/50 across:
   6. Rolling Transformer vs LightGBM divergence in 2025H1 & 2025H2
 
 Usage:
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-        /Users/lee/code/qlib/csi300_v2/diagnose_2025.py
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
+        ~/code/qlib/csi300_v2/diagnose_2025.py
 """
 from __future__ import annotations
 

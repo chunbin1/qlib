@@ -5,6 +5,7 @@ live inside `~/.qlib/cn_data_hub_shadow/<run_id>/` or a pytest `tmp_path`.
 """
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Sequence
@@ -31,7 +32,7 @@ _PROTECTED_PROD_DIRS: tuple[Path, ...] = (
     DEFAULT_PROD_CSI300_QLIB_DIR.resolve(),
     DEFAULT_PROD_CSI300_CSV_DIR.resolve(),
     (DEFAULT_PROD_FULL_DIR / "small_cap_cache").resolve(),
-    Path("/Users/lee/code/cb-quant/data").resolve(),
+    (Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "data").resolve(),
 )
 
 

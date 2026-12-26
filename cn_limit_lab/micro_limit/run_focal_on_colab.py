@@ -1,7 +1,7 @@
 """Colab A100 Orchestrator for Micro-Limit Focal Full106 GBDT + GPU CatBoost Training.
 
 Safety & Multi-Worker Isolation:
-  - Reads `COLAB_URL` and `COLAB_TOKEN` from environment variables or `/Users/lee/.qlib/cn_limit_lab_cache/.colab_runtime.env`.
+  - Reads `COLAB_URL` and `COLAB_TOKEN` from environment variables or `~/.qlib/cn_limit_lab_cache/.colab_runtime.env`.
   - NEVER logs or prints `COLAB_URL`, `COLAB_TOKEN`, or exception strings containing URLs.
   - Pre-filters `small_cap_v2_dataset.parquet` via PyArrow pushdown (`listed_days >= 1095 & in_bot1500 & ~is_st`)
     into a ~450 MB compact parquet for 4x faster upload.
@@ -25,7 +25,7 @@ import websocket
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from small_cap_v2.run_on_colab import (
     _detect_content_prefix,
@@ -36,9 +36,9 @@ from small_cap_v2.run_on_colab import (
     upload_file_chunked,
 )
 
-ENV_FILE_DEFAULT = Path("/Users/lee/.qlib/cn_limit_lab_cache/.colab_runtime.env")
-SRC_DATASET = Path("/Users/lee/.qlib/small_cap_v2_cache/small_cap_v2_dataset.parquet")
-LOCAL_CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
+ENV_FILE_DEFAULT = Path("~/.qlib/cn_limit_lab_cache/.colab_runtime.env").expanduser()
+SRC_DATASET = Path("~/.qlib/small_cap_v2_cache/small_cap_v2_dataset.parquet").expanduser()
+LOCAL_CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
 REMOTE_DIR_NAME = "micro_limit_colab"
 _URL_SCRUB = re.compile(r"https?://\S+")
 

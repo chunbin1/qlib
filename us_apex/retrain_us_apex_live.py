@@ -33,7 +33,7 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 DEFAULT_CACHE_DIR = Path(
     os.environ.get("CBQ_US_APEX_CACHE_DIR", str(Path.home() / ".qlib" / "us_apex_cache"))

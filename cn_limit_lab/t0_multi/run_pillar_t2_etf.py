@@ -19,7 +19,7 @@ Discipline:
     year-by-year (`2020..2026`) breakdown, bit-for-bit `2024-06-28` truncation invariance check, AND
     tests `CoreMacro_5` ETF rotation as an **active crisis/bear-market replacement for dead cash** on `SmallCap V2`!
 
-Outputs to `/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/` (or `--cache-dir`):
+Outputs to `~/.qlib/cn_limit_lab_cache/t0_multi/` (or `--cache-dir`):
   - `t2_etf_tracks_daily.parquet`
   - `t2_etf_results.json`
 """
@@ -44,7 +44,7 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_limit_lab.t0_multi.sim_common import (
     calc_lot_buy_qty,
@@ -53,7 +53,7 @@ from cn_limit_lab.t0_multi.sim_common import (
     compute_yearly_breakdown,
 )
 
-DEFAULT_CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
+DEFAULT_CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
 
 IS_START = "2020-01-02"
 IS_END = "2022-12-30"
@@ -718,7 +718,7 @@ def main() -> None:
     # Compare SmallCap V2 (`B0_SlowMA60_120` & `B1_CrashBrake`) when risk-off sleeve (`1 - sc_exp`) is invested in:
     #   (i) Dead Cash 2% MMF, (ii) CSI300 ETF (`510300.SH`), (iii) Gold ETF (`518880.SH`), (iv) `is_winner_macro` (`CoreMacro_5` ThreeFactor)!
     crisis_sleeve_tests: dict[str, Any] = {}
-    sc_regime_pq = Path("/Users/lee/.qlib/small_cap_v2_cache/small_cap_v2_regime.parquet")
+    sc_regime_pq = Path("~/.qlib/small_cap_v2_cache/small_cap_v2_regime.parquet").expanduser()
     if sc_regime_pq.is_file():
         from small_cap_v2.backtest_engine import (
             RAW_CACHE_DIR,

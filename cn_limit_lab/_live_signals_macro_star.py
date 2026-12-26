@@ -15,12 +15,11 @@ import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.append(str(_REPO_ROOT))
 
 from cn_data_hub.v2.legacy_views import project_star_picker_view
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab._live_signals_common import (
-    CATALYST_DIR,
     DEFAULT_HUB_ROOT,
     DEFAULT_OUT_ROOT,
     DEFAULT_STAR_MODELS_DIR,
@@ -177,7 +176,7 @@ def export_macro_core5_t0_etf(
     skip_backtest: bool = False,
     names_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    from run_pillar_t2_etf import (
+    from cn_limit_lab.t0_multi.run_pillar_t2_etf import (
         EtfLotSimConfig,
         ThreeFactorParams,
         build_three_factor_target_weights,
@@ -831,15 +830,11 @@ def export_star_c3_k6_catalyst_etf(
     skip_backtest: bool = False,
     names_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    import importlib.util
-
-    # Import `cn_limit_lab/catalyst/hub_v2_loader.py` cleanly without shadowing `micro_limit/hub_v2_loader.py`
-    cat_spec = importlib.util.spec_from_file_location("catalyst_hub_v2_loader", CATALYST_DIR / "hub_v2_loader.py")
-    assert cat_spec is not None and cat_spec.loader is not None
-    cat_hub_mod = importlib.util.module_from_spec(cat_spec)
-    cat_spec.loader.exec_module(cat_hub_mod)
-
-    from catalyst_engine import (
+    from cn_limit_lab.catalyst.hub_v2_loader import (
+        build_feature_workspace_from_hub,
+        load_catalyst_store_from_hub,
+    )
+    from cn_limit_lab.catalyst.catalyst_engine import (
         AccountSimConfig as CatAccountConfig,
         PortfolioConfig as CatPortfolioConfig,
         build_causal_defensive_etf_choice,
@@ -857,14 +852,14 @@ def export_star_c3_k6_catalyst_etf(
     max_hub_dt = latest_hub_equity_date(hs)
     eff_end = target_date or max_hub_dt
 
-    c_store = cat_hub_mod.load_catalyst_store_from_hub(
+    c_store = load_catalyst_store_from_hub(
         truncate_end_date=eff_end, hub_root=hub_root, legacy_end_date=eff_end
     )
     # Forward-fill any trailing 1-day ETF bar gap seamlessly
     for ec_k, edf_v in c_store.etfs.items():
         c_store.etfs[ec_k] = edf_v.reindex(c_store.cal).ffill()
 
-    fw = cat_hub_mod.build_feature_workspace_from_hub(c_store, hub_root=hub_root, use_hub_gold_micro=False)
+    fw = build_feature_workspace_from_hub(c_store, hub_root=hub_root, use_hub_gold_micro=False)
     cal, codes = c_store.cal, c_store.codes
     star_cols = [c for c in codes if is_star_code(c)]
     star_mask_base = pd.DataFrame(False, index=cal, columns=codes)

@@ -15,14 +15,14 @@ Key STAR-Market-specific adaptations:
 
 Usage:
     # 1) Train 8-fold LightGBM (CPU, ~1-2 min)
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
         daily_picker/backtest_star_market.py --mode train-lgb
 
     # 2) Train 8-fold Transformer (GPU on win-gpu, ~5-8 min)
     python daily_picker/backtest_star_market.py --mode train-transformer --n-jobs 8
 
     # 3) Run full strategy matrix backtest & write JSON summary
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
         daily_picker/backtest_star_market.py --mode backtest
 """
 from __future__ import annotations
@@ -43,7 +43,6 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
-import numpy as np
 import pandas as pd
 import qlib
 from qlib.backtest import backtest, executor
@@ -51,7 +50,6 @@ from qlib.constant import REG_CN
 from qlib.contrib.evaluate import risk_analysis
 from qlib.contrib.strategy import TopkDropoutStrategy
 from qlib.data import D
-from qlib.data.dataset.handler import DataHandlerLP
 from qlib.utils import init_instance_by_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

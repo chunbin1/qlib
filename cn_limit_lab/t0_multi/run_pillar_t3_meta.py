@@ -24,7 +24,7 @@ Anti-Leakage & Gatekeeper Enforcement:
   - **Strict IS (`2020-01-02..2022-12-30`) Selection -> Untouched Pure OOS (`2023-01-03..2026-12-14`)**:
     Evaluates BOTH **ML+Rule Hybrid Multi-Pillar (`SpotCenturion_ML`)** AND **100% Zero-ML Pure-Rule Multi-Pillar (`SpotCenturion_ZeroML`)**, with `3x3` parameter plateaus, `2x` double-slippage stress tests, `25w/50w` `min5`/`mian5` variants, yearly `2020..2026` tables, cross-pillar OOS correlation matrix, and bit-for-bit `2024-06-28` truncation invariance!
 
-Outputs to `/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/`:
+Outputs to `~/.qlib/cn_limit_lab_cache/t0_multi/`:
   - `t3_spot_centurion_daily.parquet`
   - `t3_spot_centurion_results.json`
 """
@@ -49,13 +49,13 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_limit_lab.t0_multi.sim_common import compute_perf_metrics, compute_yearly_breakdown
 
-DEFAULT_CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
-MICRO_CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-CATALYST_CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
+DEFAULT_CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
+MICRO_CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+CATALYST_CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
 
 IS_START = "2020-01-02"
 IS_END = "2022-12-30"
@@ -328,8 +328,8 @@ def load_all_verified_pillars(t0_cache_dir: Path, cal: pd.DatetimeIndex) -> tupl
     from small_cap_v2.run_evaluation import load_external_strategy_navs
 
     ext = load_external_strategy_navs(
-        csi300_summary_path=Path("/Users/lee/code/qlib/outputs/daily_picks/backtest_summary.json"),
-        star_summary_path=Path("/Users/lee/code/qlib/outputs/star_picks/backtest_summary.json"),
+        csi300_summary_path=Path("~/code/qlib/outputs/daily_picks/backtest_summary.json").expanduser(),
+        star_summary_path=Path("~/code/qlib/outputs/star_picks/backtest_summary.json").expanduser(),
     )
     if ext.get("csi300_v3v1_full") is not None:
         nav_csi = ext["csi300_v3v1_full"].reindex(cal).ffill()

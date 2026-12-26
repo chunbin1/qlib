@@ -14,7 +14,7 @@ from catboost import CatBoostRegressor
 
 _QLIB_REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_QLIB_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_REPO_ROOT))
+    sys.path.append(str(_QLIB_REPO_ROOT))
 
 from us_centurion.experiments.stage4_vanguard_v25 import (
     CenturionEventGateNet,

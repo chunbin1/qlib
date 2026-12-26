@@ -30,7 +30,7 @@ PANELS_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expan
 EXEC_AUX_DIR = Path("~/.qlib/small_cap_v2_cache/exec_aux_panels").expanduser()
 BENCH_PATH = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/benchmarks.parquet").expanduser()
 V2_CACHE = Path("~/.qlib/small_cap_v2_cache").expanduser()
-MICRO_SUMMARY = Path("/Users/lee/code/qlib/outputs/micro_picks/backtest_summary.json")
+MICRO_SUMMARY = Path("~/code/qlib/outputs/micro_picks/backtest_summary.json").expanduser()
 
 
 def ticker_to_qlib(ticker: str) -> str:
@@ -877,7 +877,7 @@ def main() -> None:
     print("\n=== PERSONAL 25W-50W ACCOUNT UNSHACKLING COUNTERFACTUALS ===")
     # Extract CSI300 V3+V1 daily NAV from csi300_v2 summary or fallback to SH000300
     csi300_v3v1_nav = None
-    csi_v3_path = Path("/Users/lee/code/qlib/outputs/csi300_v2/v3_summary.json")
+    csi_v3_path = Path("~/code/qlib/outputs/csi300_v2/v3_summary.json").expanduser()
     if csi_v3_path.exists():
         try:
             d3 = json.loads(csi_v3_path.read_text(encoding="utf-8"))

@@ -53,8 +53,8 @@ DEFAULT_HUB_DIR = Path("~/.qlib/us_hub_v1").expanduser()
 DEFAULT_OPT_IV_PATH = Path("~/.qlib/us_opt_roadmap/stage3/processed/opt_iv_panel.parquet").expanduser()
 DEFAULT_MARKET_OPT_IV_PATH = Path("~/.qlib/us_opt_roadmap/stage3/processed/market_opt_iv_d1.parquet").expanduser()
 DEFAULT_ALPHAPILOT_DIR = Path("~/.qlib/us_opt_roadmap/stage4_100cagr/alphapilot").expanduser()
-DEFAULT_IB_5M_DIR = Path("/Users/lee/code/cb-quant/data/ib")
-DEFAULT_ALPACA_5M_DIR = Path("/Users/lee/code/cb-quant/data/alpaca")
+DEFAULT_IB_5M_DIR = (Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "data" / "ib")
+DEFAULT_ALPACA_5M_DIR = (Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "data" / "alpaca")
 
 SEMI_ANNUAL_TEST_WINDOWS: tuple[tuple[str, str], ...] = (
     ("20180102", "20180629"),

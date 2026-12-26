@@ -18,7 +18,7 @@ from small_cap.research_v1_baseline import build_buffer_weights
 from small_cap.research_v2_factors import compute_pool_ic, cs_rank_pct
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MODEL_DIR = Path("/Users/lee/.qlib/models/rolling_small_cap")
+MODEL_DIR = Path("~/.qlib/models/rolling_small_cap").expanduser()
 OUT_DIR = REPO_ROOT / "outputs" / "small_cap"
 
 

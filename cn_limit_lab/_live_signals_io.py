@@ -15,7 +15,7 @@ import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.append(str(_REPO_ROOT))
 
 from cn_data_hub import io as hub_io
 from cn_limit_lab._live_signals_common import (

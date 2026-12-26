@@ -479,8 +479,8 @@ def main() -> None:
     import gc
 
     default_wingpu = Path.home() / "code/cn_limit_lab/catalyst"
-    local_raw = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
-    local_cache = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
+    local_raw = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
+    local_cache = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
 
     if (default_wingpu / "raw_cache" / "panels" / "adj_close.parquet").is_file():
         data_root = default_wingpu

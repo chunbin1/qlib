@@ -2,7 +2,7 @@
 
 Loads Convertible Bonds (`store.load_bars("cbonds")` + `silver/bars_1d/cbonds_meta.parquet`),
 Cross-Asset ETFs (`store.load_bars("etfs")`), and Market Regime (`store.load_regime()`)
-exclusively from `/Users/lee/.qlib/hub_v2/` via `cn_data_hub.v2.query.HubStore`, with strict
+exclusively from `~/.qlib/hub_v2/` via `cn_data_hub.v2.query.HubStore`, with strict
 bitemporal `as_of` truncation support (`as_of="2024-06-28"`).
 """
 from __future__ import annotations

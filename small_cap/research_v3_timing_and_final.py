@@ -16,10 +16,10 @@ from small_cap.engine import PanelStore, compute_metrics, load_panels, run_backt
 from small_cap.research_v1_baseline import build_buffer_weights
 from small_cap.research_v2_factors import cs_rank_pct
 
-MODEL_DIR = Path("/Users/lee/.qlib/models/rolling_small_cap")
-OUT_DIR = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/star_market_strategy_backtest/outputs/small_cap")
-CSI300_SUMMARY = Path("/Users/lee/code/qlib/outputs/daily_picks/backtest_summary.json")
-STAR_SUMMARY = Path("/Users/lee/code/qlib/outputs/star_picks/backtest_summary.json")
+MODEL_DIR = Path("~/.qlib/models/rolling_small_cap").expanduser()
+OUT_DIR = Path(__file__).resolve().parents[1] / "outputs" / "small_cap"
+CSI300_SUMMARY = Path("~/code/qlib/outputs/daily_picks/backtest_summary.json").expanduser()
+STAR_SUMMARY = Path("~/code/qlib/outputs/star_picks/backtest_summary.json").expanduser()
 
 
 def compute_regime_exposure(

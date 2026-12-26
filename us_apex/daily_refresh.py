@@ -17,7 +17,7 @@ import pandas as pd
 
 _QLIB_REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_QLIB_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_REPO_ROOT))
+    sys.path.append(str(_QLIB_REPO_ROOT))
 
 from us_apex import _refresh_opt_iv as _opt_iv_mod
 from us_apex import _refresh_sync as _sync_mod

@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-CBQ_ROOT = Path(os.getenv("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
+CBQ_ROOT = Path(os.getenv("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser()
 _CBQ_SRC = CBQ_ROOT / "src"
 if _CBQ_SRC.is_dir() and str(_CBQ_SRC) not in sys.path:
     sys.path.insert(0, str(_CBQ_SRC))

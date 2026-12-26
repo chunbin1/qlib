@@ -19,7 +19,7 @@ Anti-Leakage & Point-in-Time (PIT) Guarantees:
      `stock_raw_close >= 1.295 * pit_conv_price` (mirroring the CSRC `15/30 @ 130%` trigger without peeking
      at future `last_trade_date`!).
 
-Outputs to `/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/`:
+Outputs to `~/.qlib/cn_limit_lab_cache/t0_multi/`:
   - `cb_daily_panel.parquet`
   - `cb_universe_meta.parquet`
   - `cb_audit_summary.json`
@@ -44,14 +44,14 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.providers.hithink import HithinkProvider, _ms_to_date
 
-CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
+CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
 RAW_SINA_DIR = CACHE_DIR / "raw_cb_sina"
 RAW_JSL_DIR = CACHE_DIR / "raw_cb_jsl_adj"
-SMALL_CAP_PANELS_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels")
+SMALL_CAP_PANELS_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser()
 
 PUBLIC_CB_PREFIXES = ("110", "111", "113", "118", "123", "127", "128")
 
@@ -350,14 +350,14 @@ def main() -> None:
     valid_qlib_codes = set(st_raw_open.columns)
 
     st_raw_close = pd.read_parquet(SMALL_CAP_PANELS_DIR / "raw_close.parquet").reindex(index=cal_idx)
-    st_adj_open = pd.read_parquet(Path("/Users/lee/.qlib/small_cap_v2_cache/exec_aux_panels/adj_open.parquet")).reindex(index=cal_idx)
+    st_adj_open = pd.read_parquet(Path("~/.qlib/small_cap_v2_cache/exec_aux_panels/adj_open.parquet").expanduser()).reindex(index=cal_idx)
     st_adj_close = pd.read_parquet(SMALL_CAP_PANELS_DIR / "adj_close.parquet").reindex(index=cal_idx)
     st_turn = pd.read_parquet(SMALL_CAP_PANELS_DIR / "turn_pct.parquet").reindex(index=cal_idx)
     st_amt = pd.read_parquet(SMALL_CAP_PANELS_DIR / "amount_yuan.parquet").reindex(index=cal_idx)
     st_cmv = pd.read_parquet(SMALL_CAP_PANELS_DIR / "circ_mv.parquet").reindex(index=cal_idx)
     st_is_st = pd.read_parquet(SMALL_CAP_PANELS_DIR / "is_st.parquet").reindex(index=cal_idx).fillna(False).astype(bool)
     st_lim_up_c = pd.read_parquet(SMALL_CAP_PANELS_DIR / "limit_up.parquet").reindex(index=cal_idx).fillna(False).astype(bool)
-    st_lim_up_o = pd.read_parquet(Path("/Users/lee/.qlib/small_cap_v2_cache/exec_aux_panels/limit_up_open.parquet")).reindex(index=cal_idx).fillna(False).astype(bool)
+    st_lim_up_o = pd.read_parquet(Path("~/.qlib/small_cap_v2_cache/exec_aux_panels/limit_up_open.parquet").expanduser()).reindex(index=cal_idx).fillna(False).astype(bool)
 
     st_ret1 = st_adj_close.pct_change(1, fill_method=None)
     st_ret5 = st_adj_close.pct_change(5, fill_method=None)

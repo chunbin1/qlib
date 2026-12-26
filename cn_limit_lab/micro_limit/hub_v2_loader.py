@@ -1,7 +1,7 @@
 """Stage 2 `cn_data_hub` v2 Adapter for `cn_limit_lab/micro_limit`.
 
 Loads ALL market, limit, delisting-risk, industry, benchmark, ETF, market-regime, and PIT
-fundamental inputs exclusively from `/Users/lee/.qlib/hub_v2` via `cn_data_hub.v2.query.HubStore`
+fundamental inputs exclusively from `~/.qlib/hub_v2` via `cn_data_hub.v2.query.HubStore`
 (zero reads from legacy `small_cap_cache`, `small_cap_v2_cache/exec_aux_panels`,
 `small_cap_v2_regime.parquet`, or `etf_defensive_panels.parquet`).
 """
@@ -21,10 +21,10 @@ import pyarrow as pa
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.v2.query import HubStore
-from micro_limit_engine import ETFPanelStore, FastMarketStore
+from cn_limit_lab.micro_limit.micro_limit_engine import ETFPanelStore, FastMarketStore
 
 DEFAULT_DEFENSIVE_ETFS: tuple[str, ...] = (
     "SH510300",
@@ -80,7 +80,7 @@ def _extract_code_array_from_arrow(code_col: pa.ChunkedArray) -> np.ndarray:
 def load_fast_market_store_from_hub(
     truncate_end_date: str | None = None,
     *,
-    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
+    hub_root: Path | str = Path("~/.qlib/hub_v2").expanduser(),
     legacy_end_date: str = "2026-12-14",
     etf_codes: Sequence[str] = DEFAULT_DEFENSIVE_ETFS,
 ) -> FastMarketStore:

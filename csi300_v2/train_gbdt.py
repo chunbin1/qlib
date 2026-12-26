@@ -12,8 +12,8 @@ Also runs feature-group ablations (OHLCV-only vs OHLCV+Liquidity vs Full OHLCV+L
 using lgb_huber_5d_neut across all 14 folds.
 
 Usage:
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-        /Users/lee/code/qlib/csi300_v2/train_gbdt.py
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
+        ~/code/qlib/csi300_v2/train_gbdt.py
 """
 from __future__ import annotations
 

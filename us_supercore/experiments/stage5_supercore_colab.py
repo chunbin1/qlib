@@ -942,7 +942,7 @@ def run_remote_stage5_training(
                         b_idx = torch.tensor(perm[b0 : b0 + 96], device=device)
                         opt.zero_grad(set_to_none=True)
                         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                            p = net(X_t[b_idx], M_t[b_idx], ~V_t[b_idx])
+                            p = net(X_t[b_idx], M_t[b_idx], ~A_t[b_idx])
                             loss = batched_topk_ic_loss(p.float(), Y_t[b_idx], V_t[b_idx])
                         if not torch.isfinite(loss):
                             raise RuntimeError(f"Non-finite loss in {gname} fold {n_done} seed {sd}")
@@ -954,7 +954,7 @@ def run_remote_stage5_training(
                     net.eval()
                     with torch.inference_mode():
                         with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                            pv = net(X_t[va_idx], M_t[va_idx], ~V_t[va_idx])
+                            pv = net(X_t[va_idx], M_t[va_idx], ~A_t[va_idx])
                             v_loss = float(batched_topk_ic_loss(pv.float(), Y_t[va_idx], V_t[va_idx]).item())
                     if math.isfinite(v_loss) and v_loss < best_val - 1e-4:
                         best_val = v_loss
@@ -1063,7 +1063,6 @@ def run_remote_stage5_training(
         p_in_gate = np.full(len(idf), np.nan, dtype=np.float32)
 
         # Prepare padded day-level tensors for 5-seed EventGateNet
-        d_to_pos = {d: i for i, d in enumerate(in_dates)}
         day_groups = [np.flatnonzero((idf["dt"] == d).to_numpy()) for d in in_dates]
         max_k = max(max((len(g) for g in day_groups), default=1), 1)
         T_in = len(in_dates)
@@ -1293,7 +1292,7 @@ def prepare_and_dispatch_colab_l4(
     """
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
+        sys.path.append(str(repo_root))
 
     from cn_data_hub.v2.colab_auto_runtime import (
         ColabAutoRuntime,

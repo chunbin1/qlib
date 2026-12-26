@@ -2,7 +2,7 @@
 
 Per `@hub-verifier` (#42):
   1. Loads ALL inputs (`equities`, `benchmarks`, `etfs`, `market_regime`, `fg_pit_fundamental`)
-     exclusively from `/Users/lee/.qlib/hub_v2` via `load_fast_market_store_from_hub` (clipped to
+     exclusively from `~/.qlib/hub_v2` via `load_fast_market_store_from_hub` (clipped to
      legacy end date `2026-12-14`) and audits column-by-column parity against legacy `FastMarketStore`.
   2. Reruns Track R1 (`pure_rule_k6_etfsleeve`) and Track M1 (`focal_twostage_ms_etfsleeve`) across
      `{25w min5, 50w mian5}` x `{1x slip (30/10bps), 2x slip (60/20bps)}` (`8` runs), reporting
@@ -172,7 +172,7 @@ def summarize_pair(bt_hub: dict[str, Any], bt_leg: dict[str, Any]) -> dict[str, 
 
 def main() -> None:
     t0 = time.time()
-    out_dir = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
+    out_dir = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
     fdf = pd.read_parquet(out_dir / "pred_focal_full105_oof.parquet", columns=["date", "code", "focal_minesweep_blend"])
 
     t_h0 = time.time()

@@ -60,3 +60,6 @@ daily_picker/holdings/
 daily_picker/models/
 star_picker/holdings*.txt
 star_picker/models/
+
+# Guard against accidental relative POSIX file:// lock directories
+/Users/

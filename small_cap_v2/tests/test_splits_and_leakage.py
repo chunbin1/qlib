@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 
 TRAIN_GBDT_PATH = Path(__file__).resolve().parents[1] / "train_gbdt.py"
-REAL_PANEL_PATH = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/adj_close.parquet")
+REAL_PANEL_PATH = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/adj_close.parquet").expanduser()
 
 
 def _load_train_gbdt_module():
@@ -666,7 +666,7 @@ def test_meta_schema_legacy_base42_and_defensive_dtypes(tmp_path: Path) -> None:
     assert len(full_feats) >= len(custom_base)
 
     # If real materialized small_cap_v2_meta.json is present, verify exact 42 base & 106 full feature alignment
-    real_meta_p = Path("/Users/lee/.qlib/small_cap_v2_cache/small_cap_v2_meta.json")
+    real_meta_p = Path("~/.qlib/small_cap_v2_cache/small_cap_v2_meta.json").expanduser()
     if real_meta_p.exists():
         real_meta = json.loads(real_meta_p.read_text(encoding="utf-8"))
         real_cols = real_meta["schema"]["feature_cols"] + real_meta["schema"]["meta_mask_cols"] + real_meta["schema"]["target_cols"]

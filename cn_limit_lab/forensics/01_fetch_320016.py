@@ -32,7 +32,7 @@ from bs4 import BeautifulSoup
 from cn_data_hub.providers.hithink import HithinkProvider
 
 CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/forensics").expanduser()
-SCRATCH_NAV = Path("/Users/lee/.gemini/antigravity/brain/2333a8ef-4960-427a-8117-3d52909db03e/scratch/320016_nav.json")
+SCRATCH_NAV = Path("~/.qlib/cn_limit_lab_cache/forensics/320016_nav.json").expanduser()
 
 
 def _clean_holdings_table(tb: pd.DataFrame, period_label: str) -> pd.DataFrame:

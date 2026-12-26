@@ -15,7 +15,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 _QLIB_REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_QLIB_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_REPO_ROOT))
+    sys.path.append(str(_QLIB_REPO_ROOT))
 
 import numpy as np
 import pandas as pd

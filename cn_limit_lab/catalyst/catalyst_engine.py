@@ -1382,7 +1382,7 @@ def load_m5_c_0935_panel(
     codes: list[str],
     *,
     hithink_dir: Path | None = None,
-    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
+    hub_root: Path | str = Path("~/.qlib/hub_v2").expanduser(),
 ) -> pd.DataFrame | None:
     """Load strictly causal `09:35` (`[09:30, 09:35)` bar-end) unadjusted intraday price panel `m5_c_0935`."""
     if hithink_dir is not None:

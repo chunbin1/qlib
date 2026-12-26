@@ -149,9 +149,9 @@ def load_fast_market_store(
         v2dir = ddir
         edir = ddir
     else:
-        rdir = Path(raw_cache_dir or "/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
-        v2dir = Path(v2_cache_dir or "/Users/lee/.qlib/small_cap_v2_cache").expanduser()
-        edir = Path(etf_cache_dir or "/Users/lee/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+        rdir = Path(raw_cache_dir or "~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
+        v2dir = Path(v2_cache_dir or "~/.qlib/small_cap_v2_cache").expanduser()
+        edir = Path(etf_cache_dir or "~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
     pdir = rdir / "panels"
     aux_dir = v2dir / "exec_aux_panels"
 

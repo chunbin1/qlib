@@ -14,7 +14,7 @@ import pandas as pd
 
 from small_cap.engine import PanelStore, compute_metrics, load_panels, run_backtest
 
-OUT_DIR = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/star_market_strategy_backtest/outputs/small_cap")
+OUT_DIR = Path(__file__).resolve().parents[1] / "outputs" / "small_cap"
 
 
 def build_buffer_weights(

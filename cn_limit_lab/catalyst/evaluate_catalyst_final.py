@@ -223,7 +223,7 @@ def evaluate_star_v4_uncapping(
     exported_files: list[str] | None = None,
 ) -> dict[str, Any]:
     """Track C3: Demonstrate step-by-step uncapping of existing STAR OOS (`2023-01-03..2026-11-26`) on exact 25w 200+1sh lots."""
-    star_dir = Path("/Users/lee/.qlib/models/rolling_star_v2")
+    star_dir = Path("~/.qlib/models/rolling_star_v2").expanduser()
     req = ["pred_lgb_star_plus_5d.pkl", "pred_lgb_dual20_plus_20d.pkl", "pred_lgb_dual20_pure_5d.pkl"]
     if not all((star_dir / f).is_file() for f in req):
         return {"status": "skipped"}
@@ -410,7 +410,7 @@ def evaluate_hithink_morning_auction(
     hithink_dir: Path,
     *,
     m5_c_0935_df: pd.DataFrame | None = None,
-    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
+    hub_root: Path | str = Path("~/.qlib/hub_v2").expanduser(),
 ) -> dict[str, Any]:
     """Quantify Hithink `<= 09:25:05` Call-Auction Filtering on `09:35` `m5_c_0935` Entry (`2025.12-2026.12` & `2024-2026`)."""
     opp_path = hithink_dir / "hithink_auction_opps_202512_202612.parquet"
@@ -504,8 +504,8 @@ def evaluate_hithink_morning_auction(
 
 def main() -> None:
     t0 = time.time()
-    cache_dir = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
-    raw_dir = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
+    cache_dir = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
+    raw_dir = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
     hithink_dir = cache_dir / "hithink"
     oof_path = cache_dir / "pred_catalyst_colab_oof.parquet"
 
@@ -773,7 +773,7 @@ def main() -> None:
         rdf.index = pd.to_datetime(rdf.index).tz_localize(None)
         for c in rdf.columns:
             ext_series[c] = rdf[c].pct_change()
-    for_p = Path("/Users/lee/.qlib/cn_limit_lab_cache/forensics/daily_aligned_curves.parquet")
+    for_p = Path("~/.qlib/cn_limit_lab_cache/forensics/daily_aligned_curves.parquet").expanduser()
     if for_p.is_file():
         fdf = pd.read_parquet(for_p)
         if "date" in fdf.columns:

@@ -66,9 +66,9 @@ def is_low_friction_objective(m_is: dict[str, Any]) -> float:
 
 def main() -> None:
     t0 = time.time()
-    out_dir = Path(os.environ.get("MICRO_OUT_DIR", "/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")).expanduser()
-    v2_dir = Path("/Users/lee/.qlib/small_cap_v2_cache")
-    csi_path = Path("/Users/lee/.qlib/csi300_v2_cache/v3_live_signals.parquet")
+    out_dir = Path(os.environ.get("MICRO_OUT_DIR", "~/.qlib/cn_limit_lab_cache/micro_limit")).expanduser()
+    v2_dir = Path("~/.qlib/small_cap_v2_cache").expanduser()
+    csi_path = Path("~/.qlib/csi300_v2_cache/v3_live_signals.parquet").expanduser()
 
     focal_pq = out_dir / "pred_focal_full105_oof.parquet"
     if not focal_pq.is_file():

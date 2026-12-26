@@ -118,7 +118,7 @@ def _archive_existing(models_dir: Path) -> None:
 
 
 def _mirror_models(models_dir: Path) -> None:
-    for target in (LOCAL_MODELS_DIR, Path("/Users/lee/code/qlib/star_picker/models")):
+    for target in (LOCAL_MODELS_DIR, Path("~/code/qlib/star_picker/models").expanduser()):
         if target.parent.is_dir():
             target.mkdir(parents=True, exist_ok=True)
             for p in models_dir.glob("*"):

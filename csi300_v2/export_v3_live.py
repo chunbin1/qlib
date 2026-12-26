@@ -955,8 +955,8 @@ def _load_or_build_oof_v3_v1_open50(
                     oof_cached = prev_df[prev_df["source"] == "oof_14fold"]
                     if not oof_cached.empty:
                         return oof_cached, fp
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] failed to load cached OOF v3_v1_open50 from {out_pq}: {exc}", file=sys.stderr)
     return build_oof_v3_v1_open50(cache_dir, rolling_dir, oos_end_date=oos_end_date), fp
 
 

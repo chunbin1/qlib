@@ -747,7 +747,7 @@ def _repo_root() -> Path:
 def _ensure_repo_on_sys_path() -> Path:
     root = _repo_root()
     if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
+        sys.path.append(str(root))
     return root
 
 

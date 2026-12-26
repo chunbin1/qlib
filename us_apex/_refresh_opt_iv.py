@@ -14,7 +14,7 @@ import pandas as pd
 
 _QLIB_REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_QLIB_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_REPO_ROOT))
+    sys.path.append(str(_QLIB_REPO_ROOT))
 
 from us_apex._refresh_common import (
     CACHE_DIR,
@@ -98,7 +98,7 @@ def _build_opt_iv_features_for_refresh(
     identically (`max_diff == 0.0`) with zero lookahead.
     """
     if str(QLIB_REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(QLIB_REPO_ROOT))
+        sys.path.append(str(QLIB_REPO_ROOT))
     from us_data_hub.v1.pit_orthogonal import rolling_bivariate_beta_x2
 
     wc = wide_close.copy()

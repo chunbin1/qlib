@@ -16,8 +16,8 @@ Compares on 25w & 50w (¥5 min & 免5) for both B0 (SlowMA60/120) and B3 (Compos
   - Real Dual-Lot Cash / 2% MMF
 
 Outputs:
-  - /Users/lee/code/qlib/outputs/small_cap_v2/dual_lot_25w_report.json
-  - /Users/lee/code/qlib/outputs/small_cap_v2/dual_lot_25w_report.md
+  - ~/code/qlib/outputs/small_cap_v2/dual_lot_25w_report.json
+  - ~/code/qlib/outputs/small_cap_v2/dual_lot_25w_report.md
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from small_cap_v2.backtest_engine import (
     RAW_CACHE_DIR,
@@ -64,7 +64,7 @@ from small_cap_v2.backtest_engine import (
 )
 from small_cap_v2.run_evaluation import load_external_strategy_navs
 
-CSI300_V3_SIGNALS_PATH = Path("/Users/lee/.qlib/csi300_v2_cache/v3_live_signals.parquet")
+CSI300_V3_SIGNALS_PATH = Path("~/.qlib/csi300_v2_cache/v3_live_signals.parquet").expanduser()
 OUT_DIR = REPO_ROOT / "outputs" / "small_cap_v2"
 
 
@@ -117,7 +117,6 @@ def run_dual_lot_backtest(
     """
     cal = panels.cal
     codes = panels.codes
-    n_cal = len(cal)
     n_stocks = len(codes)
 
     mask = (cal >= pd.Timestamp(cfg.start_date)) & (cal <= pd.Timestamp(cfg.end_date))

@@ -8,11 +8,9 @@ import os
 from pathlib import Path
 import sys
 from typing import Any
-import warnings
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
-warnings.filterwarnings("ignore")
 
 import numpy as np
 import pandas as pd
@@ -21,18 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MICRO_DIR = REPO_ROOT / "cn_limit_lab" / "micro_limit"
 CATALYST_DIR = REPO_ROOT / "cn_limit_lab" / "catalyst"
 T0_DIR = REPO_ROOT / "cn_limit_lab" / "t0_multi"
-for _p in (T0_DIR, CATALYST_DIR, MICRO_DIR, REPO_ROOT):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.v2.query import HubStore
 
-DEFAULT_HUB_ROOT = Path("/Users/lee/.qlib/hub_v2")
+DEFAULT_HUB_ROOT = Path("~/.qlib/hub_v2").expanduser()
 DEFAULT_OUT_ROOT = DEFAULT_HUB_ROOT / "live_picks"
 DEFAULT_M1_MODEL_DIR = DEFAULT_HUB_ROOT / "models" / "micro_m1_focal_live"
-DEFAULT_M1_OOF_PQ = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit/pred_focal_full105_oof.parquet")
-DEFAULT_STAR_MODELS_DIR = Path("/Users/lee/.qlib/models/star_picker")
-DEFAULT_STAR_OOF_DIR = Path("/Users/lee/.qlib/models/rolling_star_v2")
+DEFAULT_M1_OOF_PQ = Path("~/.qlib/cn_limit_lab_cache/micro_limit/pred_focal_full105_oof.parquet").expanduser()
+DEFAULT_STAR_MODELS_DIR = Path("~/.qlib/models/star_picker").expanduser()
+DEFAULT_STAR_OOF_DIR = Path("~/.qlib/models/rolling_star_v2").expanduser()
 
 PICKS_CSV_COLUMNS: tuple[str, ...] = (
     "code",

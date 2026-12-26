@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 
-DEFAULT_PANELS_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels")
+DEFAULT_PANELS_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser()
 
 
 def load_nav_from_parquet(path: Path | str) -> dict[str, pd.Series]:

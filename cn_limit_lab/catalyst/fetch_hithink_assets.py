@@ -22,12 +22,12 @@ import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.providers.hithink import HithinkProvider, _ms, _ms_to_date
 
-CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst/hithink")
-RAW_PANELS_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels")
+CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/catalyst/hithink").expanduser()
+RAW_PANELS_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expanduser()
 
 
 def qlib_to_ths(qcode: str) -> str:

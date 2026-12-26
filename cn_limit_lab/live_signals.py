@@ -3,12 +3,12 @@
 CLI:
   `python -m cn_limit_lab.live_signals --strategy <key|all> [--date YYYY-MM-DD] [--history-days 20] [--skip-backtest] [--json]`
 
-Supported Flagship Strategies (reading 100% of market/ETF/regime/PIT inputs from `/Users/lee/.qlib/hub_v2` via `HubStore`):
+Supported Flagship Strategies (reading 100% of market/ETF/regime/PIT inputs from `~/.qlib/hub_v2` via `HubStore`):
   1. `micro_m1_focal_k6_etf`:
      Colab Focal `Full106` Two-Stage Left-Tail MineSweep 45% + `Bot400 20M` Pure `-circ_mv` `K=6` (`PerBuf K6 B18 R5 Harv20`)
      + Two-Stage PanicBrake / V-Bottom Re-entry (`C4`) + `SH518880 / SH513100 / SH511260` Crisis-Alpha ETF sleeve.
      Uses 14-fold OOF `pred_focal_full105_oof.parquet` for `<= 2026-12-14` history and live production fold weights
-     in `/Users/lee/.qlib/hub_v2/models/micro_m1_focal_live/` (`train <= 2026-11-20`, `16-td` strict purge gap) for `>= 2026-12-15`!
+     in `~/.qlib/hub_v2/models/micro_m1_focal_live/` (`train <= 2026-11-20`, `16-td` strict purge gap) for `>= 2026-12-15`!
   2. `micro_r1_rule_k6_etf`:
      100% Zero-ML Kong Low-Attention Clean Zone (`Bot400 10M` + `HubStore` bitemporal PIT `rk_pit >= 0.20`)
      + Pure `-circ_mv` `Casc K6 D1 H5 Buf18` + `C3_PanicBrake_VBottom` + `SH518880 / SH513100 / SH511260` ETF sleeve.
@@ -17,16 +17,15 @@ Supported Flagship Strategies (reading 100% of market/ETF/regime/PIT inputs from
      `SH518880` (Gold), `SH513100` (Nasdaq 100), `SH513500` (S&P 500), `SH513180` (Hang Seng Tech), `SH511260` (10Y CGB).
   4. `star_c3_k6_catalyst_etf`:
      STAR Market `SH688*` `K=6` (`200+1sh`, `Buf15 R5 Harv25 MaxInd2`) combining `rolling_star_v2` OOF (`<= 2026-11-26`)
-     + live `/Users/lee/.qlib/models/star_picker/` boosters (`>= 2026-11-27` projected from `HubStore` via `project_star_picker_view`)
+     + live `~/.qlib/models/star_picker/` boosters (`>= 2026-11-27` projected from `HubStore` via `project_star_picker_view`)
      + `HubStore` bitemporal PIT Earnings/Cash-Flow Catalyst + `SH518880 / SH513100 / SH511010` Sentiment Thermometer sleeve.
 
-Exports per strategy to `/Users/lee/.qlib/hub_v2/live_picks/<strategy_key>/`:
+Exports per strategy to `~/.qlib/hub_v2/live_picks/<strategy_key>/`:
   - `picks_YYYY-MM-DD.csv` (`code,name,asset_type,sleeve,target_weight,score,rank,close,lot_size,regime,stock_exposure,def_exposure`)
   - `picks_YYYY-MM-DD.meta.json`
   - `latest.json`
   - `backtest_summary.json` (`2020-2026` & `2023-2026` windows, `1x` & `2x` slippage stress, yearly breakdown, daily NAV series)
 """
-from __future__ import annotations
 from __future__ import annotations
 
 import argparse
@@ -36,23 +35,31 @@ from pathlib import Path
 import sys
 import time
 from typing import Any
-import warnings
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
-warnings.filterwarnings("ignore")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MICRO_DIR = REPO_ROOT / "cn_limit_lab" / "micro_limit"
-CATALYST_DIR = REPO_ROOT / "cn_limit_lab" / "catalyst"
-T0_DIR = REPO_ROOT / "cn_limit_lab" / "t0_multi"
-for _p in (T0_DIR, CATALYST_DIR, MICRO_DIR, REPO_ROOT):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if (
+    "qlib" not in sys.modules
+    and (REPO_ROOT / "qlib" / "data" / "_libs").is_dir()
+    and not list((REPO_ROOT / "qlib" / "data" / "_libs").glob("*.so"))
+):
+    _orig_sys_path = list(sys.path)
+    sys.path = [p for p in sys.path if p not in ("", ".", str(REPO_ROOT))]
+    try:
+        import qlib as _preloaded_qlib  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path = _orig_sys_path
+if str(REPO_ROOT) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab._live_signals_common import (
     ALL_STRATEGY_KEYS,
+    CATALYST_DIR,
     DEFAULT_HUB_ROOT,
     DEFAULT_M1_MODEL_DIR,
     DEFAULT_M1_OOF_PQ,
@@ -60,8 +67,10 @@ from cn_limit_lab._live_signals_common import (
     DEFAULT_STAR_MODELS_DIR,
     DEFAULT_STAR_OOF_DIR,
     ETF_CN_NAMES,
+    MICRO_DIR,
     PICKS_CSV_COLUMNS,
     STRATEGY_SPECS,
+    T0_DIR,
     _compute_raw_bar_returns_np,
     _opt_finite_round,
     classify_regime_code,

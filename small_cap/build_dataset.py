@@ -22,7 +22,7 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.append(str(_REPO_ROOT))
 
 from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges
 
@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-QLIB_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full")
+QLIB_DIR = Path("~/.qlib/qlib_data/cn_data_full").expanduser()
 CACHE_DIR = QLIB_DIR / "small_cap_cache"
 TX_CHUNKS_DIR = CACHE_DIR / "tx_chunks"
 ST_DIR = CACHE_DIR / "st_snapshots"

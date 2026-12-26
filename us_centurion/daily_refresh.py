@@ -92,7 +92,7 @@ US_HUB_V1_DIR = Path(
 ).expanduser()
 LOCK_FILE = CACHE_DIR / ".daily_refresh.lock"
 ET = ZoneInfo("America/New_York")
-CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
+CBQ_ROOT = Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser()
 
 
 class StaleSignalError(RuntimeError):
@@ -959,7 +959,7 @@ def run_post_close(
     meta = json.loads(meta_p.read_text(encoding="utf-8"))
     feats_h5: list[str] = list(meta["feats_h5"])
 
-    apex_refresh = Path(os.environ.get("CBQ_US_APEX_REFRESH_SCRIPT", "/Users/lee/code/qlib/us_apex/daily_refresh.py")).expanduser()
+    apex_refresh = Path(os.environ.get("CBQ_US_APEX_REFRESH_SCRIPT", str(Path(__file__).resolve().parents[1] / "us_apex" / "daily_refresh.py"))).expanduser()
     if not skip_apex_refresh and apex_refresh.is_file():
         if _apex_cache_ready(expected_d, APEX_CACHE):
             print(

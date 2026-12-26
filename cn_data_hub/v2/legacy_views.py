@@ -7,7 +7,7 @@ Proves that all three production daily pipelines — ``small_cap_v2``, ``csi300_
 Hard Safety Guardrail:
   Any optional ``out_dir`` passed to materialize sandbox views is strictly checked against
   protected production directories (``~/.qlib/qlib_data``, ``~/.qlib/stock_data``,
-  ``~/.qlib/small_cap_v2_cache``, ``~/.qlib/csi300_v2_cache``, ``/Users/lee/code/cb-quant/data``)
+  ``~/.qlib/small_cap_v2_cache``, ``~/.qlib/csi300_v2_cache``, ``~/code/cb-quant/data``)
   and immediately raises :class:`PermissionError` if a protected path is targeted.
 """
 
@@ -35,7 +35,7 @@ PROTECTED_LIVE_DIRS: tuple[Path, ...] = (
     Path("~/.qlib/csi300_v2_cache").expanduser().resolve(),
     Path("~/.qlib/small_cap_v2_models").expanduser().resolve(),
     Path("~/.qlib/csi300_v2_models").expanduser().resolve(),
-    Path("/Users/lee/code/cb-quant/data").resolve(),
+    (Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "data").resolve(),
 )
 
 CSI300_LEGACY_CSV_COLS: tuple[str, ...] = (

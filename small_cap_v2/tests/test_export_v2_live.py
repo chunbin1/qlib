@@ -18,8 +18,8 @@ import pandas as pd
 import pytest
 
 EXPORT_PATH = Path(__file__).resolve().parents[1] / "export_v2_live.py"
-REAL_RAW_CACHE = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
-REAL_V2_CACHE = Path("/Users/lee/.qlib/small_cap_v2_cache")
+REAL_RAW_CACHE = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
+REAL_V2_CACHE = Path("~/.qlib/small_cap_v2_cache").expanduser()
 
 
 def _load_export_module():

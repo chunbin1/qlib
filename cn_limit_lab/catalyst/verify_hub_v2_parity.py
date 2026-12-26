@@ -29,7 +29,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 REPO_ROOT = THIS_DIR.parents[1]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from catalyst_engine import (
     AccountSimConfig,
@@ -54,7 +54,7 @@ def _weekly_etf_choice(store: CatalystStore) -> pd.Series:
 
 
 def _build_c3_star_inputs(store: CatalystStore, fw: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    star_dir = Path("/Users/lee/.qlib/models/rolling_star_v2")
+    star_dir = Path("~/.qlib/models/rolling_star_v2").expanduser()
     cal, codes = store.cal, store.codes
     star_cols = [c for c in codes if is_star_code(c)]
     star_mask_base = pd.DataFrame(False, index=cal, columns=codes)
@@ -126,10 +126,10 @@ def _cmp_runs(r_hub: dict[str, Any], r_leg: dict[str, Any], is_7y: bool = True) 
 
 def main() -> None:
     t0 = time.time()
-    cache_dir = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
-    raw_dir = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
+    cache_dir = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
+    raw_dir = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
     hithink_dir = cache_dir / "hithink"
-    hub_root = Path("/Users/lee/.qlib/hub_v2")
+    hub_root = Path("~/.qlib/hub_v2").expanduser()
 
     print("[1/4] Loading Legacy CatalystStore vs HubStore CatalystStore ...")
     t_leg0 = time.time()

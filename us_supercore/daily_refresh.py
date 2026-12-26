@@ -3,7 +3,7 @@
 Strict Architecture & Safety Guarantees:
 1. Physical Isolation:
    - NEVER mutates `~/.qlib/us_apex_cache/`, `~/.qlib/us_apex_models/`,
-     `~/.qlib/us_centurion_cache/`, `~/.qlib/us_centurion_models/`, `/Users/lee/code/`,
+     `~/.qlib/us_centurion_cache/`, `~/.qlib/us_centurion_models/`, `~/code/`,
      `cb_quant.db`, or `private/`.
    - All production artifacts live strictly inside:
      - `~/.qlib/us_supercore_cache/`
@@ -42,7 +42,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 _QLIB_REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_QLIB_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_QLIB_REPO_ROOT))
+    sys.path.append(str(_QLIB_REPO_ROOT))
 
 from us_data_hub.v1.hub import (
     DEFAULT_US_HUB_ROOT,

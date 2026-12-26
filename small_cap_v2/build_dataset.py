@@ -1,8 +1,8 @@
 """Build strictly causal, zero-look-ahead SmallCap V2 dataset (2019-01 ~ 2026-12).
 
 100% local execution — ZERO network fetches, ZERO Qlib runtime dependency.
-Reads local `/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/{panels,yjbb,benchmarks.parquet}`
-and materializes atomically under `/Users/lee/.qlib/small_cap_v2_cache/`:
+Reads local `~/.qlib/qlib_data/cn_data_full/small_cap_cache/{panels,yjbb,benchmarks.parquet}`
+and materializes atomically under `~/.qlib/small_cap_v2_cache/`:
   1. `small_cap_v2_dataset.parquet` — flat DataFrame sorted by `["date", "code"]` covering all
      `in_train2000` rows (`base_elig & ((mv_rank_base <= 2000) | in_bot1500)`), 106 strictly causal
      `float32` features across 5 groups, 23 metadata/mask columns, and 9 future-aligned targets.
@@ -15,8 +15,8 @@ and materializes atomically under `/Users/lee/.qlib/small_cap_v2_cache/`:
      `exact_pit_fin_risk.parquet`, `industry_map.parquet`.
 
 Usage:
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-        /Users/lee/code/qlib/small_cap_v2/build_dataset.py
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \
+        ~/code/qlib/small_cap_v2/build_dataset.py
 """
 from __future__ import annotations
 
@@ -39,9 +39,9 @@ import pandas as pd
 # ---------------------------------------------------------------------------
 # Paths & Schema Constants
 # ---------------------------------------------------------------------------
-DEFAULT_CACHE_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
-DEFAULT_OUT_DIR = Path("/Users/lee/.qlib/small_cap_v2_cache")
-OPTIONAL_EM_AUDIT_PATH = Path("/Users/lee/.qlib/csi300_v2_cache/raw_sources/raw_em_pit_financials.parquet")
+DEFAULT_CACHE_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
+DEFAULT_OUT_DIR = Path("~/.qlib/small_cap_v2_cache").expanduser()
+OPTIONAL_EM_AUDIT_PATH = Path("~/.qlib/csi300_v2_cache/raw_sources/raw_em_pit_financials.parquet").expanduser()
 
 CHINEXT_REFORM_DATE = pd.Timestamp("2020-08-24")
 

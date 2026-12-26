@@ -14,13 +14,13 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 import pandas as pd
 
-REPO = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy")
+REPO = Path(__file__).resolve().parents[2]
 T0_CODE = REPO / "cn_limit_lab/t0_multi"
-T0_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
-ML_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-OUT_JSON = Path("/Users/lee/.qlib/cn_limit_lab_cache/audit/audit_t0_multi_final.json")
+T0_CACHE = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
+ML_CACHE = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+OUT_JSON = Path("~/.qlib/cn_limit_lab_cache/audit/audit_t0_multi_final.json").expanduser()
 
-sys.path.insert(0, str(REPO))
+sys.path.append(str(REPO))
 sys.path.insert(0, str(REPO / "cn_limit_lab/audit"))
 
 import audit_utils as au

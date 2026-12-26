@@ -23,7 +23,7 @@ import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.append(str(_REPO_ROOT))
 
 from us_apex.experiments.stage4_supercore_colab import (
     OPT_IV_MG_SPEC,

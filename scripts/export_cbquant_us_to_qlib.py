@@ -2,11 +2,35 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+
+
+def _default_cbquant_data_dir() -> Path:
+    cbq_root = os.environ.get("CBQ_ROOT")
+    if cbq_root:
+        return Path(cbq_root).expanduser().resolve() / "data"
+    return Path(__file__).resolve().parents[2] / "cb-quant" / "data"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    df.to_csv(tmp, index=False)
+    os.replace(tmp, path)
 
 
 def pick_best_ib_file(ib_dir: Path, sym: str) -> Path | None:
@@ -28,21 +52,65 @@ def load_clean_csv(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path)
     if df.empty or "date" not in df.columns:
         return pd.DataFrame()
-    df["date"] = pd.to_datetime(df["date"].astype(str), format="%Y%m%d", errors="coerce").dt.strftime("%Y-%m-%d")
-    for c in ["open", "high", "low", "close", "volume"]:
+    raw_date = df["date"].astype(str).str.strip()
+    parsed = pd.to_datetime(raw_date, format="%Y%m%d", errors="coerce")
+    if parsed.isna().all():
+        parsed = pd.to_datetime(raw_date, errors="coerce")
+    df["date"] = parsed.dt.strftime("%Y-%m-%d")
+    required = ["open", "high", "low", "close", "volume"]
+    if any(c not in df.columns for c in required):
+        return pd.DataFrame()
+    for c in required:
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"]).copy()
+    df = df.dropna(subset=["date", *required]).copy()
     df = df[df["volume"] > 0].drop_duplicates(subset=["date"]).sort_values("date")
     if df.empty:
         return df
-    df["vwap"] = (df["open"] + df["high"] + df["low"] + df["close"]) / 4.0
-    df["factor"] = 1.0
-    return df[["date", "open", "high", "low", "close", "volume", "vwap", "factor"]]
+
+    # Prefer real source vwap -> real amount/volume -> explicit typical-price approximation
+    typical_vwap = (df["high"] + df["low"] + df["close"]) / 3.0
+    if "vwap" in df.columns:
+        src_vwap = pd.to_numeric(df["vwap"], errors="coerce")
+        valid_vwap = src_vwap.where(np.isfinite(src_vwap) & (src_vwap > 0))
+        if valid_vwap.isna().any():
+            warnings.warn(
+                f"{path.name}: {int(valid_vwap.isna().sum())} rows missing real vwap; filling with typical price (H+L+C)/3",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        df["vwap"] = valid_vwap.fillna(typical_vwap)
+    elif "amount" in df.columns:
+        src_amt = pd.to_numeric(df["amount"], errors="coerce")
+        calc_vwap = (src_amt / df["volume"]).where(np.isfinite(src_amt) & (src_amt > 0))
+        if calc_vwap.isna().any():
+            warnings.warn(
+                f"{path.name}: {int(calc_vwap.isna().sum())} rows missing positive amount; filling vwap with typical price (H+L+C)/3",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        df["vwap"] = calc_vwap.fillna(typical_vwap)
+    else:
+        warnings.warn(
+            f"{path.name}: no source vwap/amount column; approximating vwap with typical price (H+L+C)/3",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        df["vwap"] = typical_vwap
+
+    if "factor" in df.columns:
+        src_fac = pd.to_numeric(df["factor"], errors="coerce")
+        df["factor"] = src_fac.where(np.isfinite(src_fac) & (src_fac > 0), 1.0)
+    else:
+        df["factor"] = 1.0
+
+    out = df[["date", "open", "high", "low", "close", "volume", "vwap", "factor"]].copy()
+    out = out.dropna(subset=["vwap", "factor"])
+    return out
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cbquant-data", type=Path, default=Path("/Users/lee/code/cb-quant/data"))
+    parser.add_argument("--cbquant-data", type=Path, default=_default_cbquant_data_dir())
     parser.add_argument("--csv-dir", type=Path, default=Path("~/.qlib/stock_data/cbq_us_csv").expanduser())
     parser.add_argument("--qlib-dir", type=Path, default=Path("~/.qlib/qlib_data/us_data_cbq").expanduser())
     parser.add_argument("--start-date", default="2010-01-01")
@@ -76,7 +144,7 @@ def main() -> None:
         df = df[df["date"] >= args.start_date]
         if len(df) < 5:
             continue
-        df.to_csv(args.csv_dir / f"{sym}.csv", index=False)
+        _atomic_write_csv(df, args.csv_dir / f"{sym}.csv")
         exported[sym] = (str(df["date"].iloc[0]), str(df["date"].iloc[-1]))
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -117,10 +185,8 @@ def main() -> None:
         intervals.append((t, s_dt, prev_date or s_dt))
 
     inst_file = args.qlib_dir / "instruments" / "spx.txt"
-    inst_file.parent.mkdir(parents=True, exist_ok=True)
-    with inst_file.open("w", encoding="utf-8") as f:
-        for sym, s_dt, e_dt in sorted(intervals):
-            f.write(f"{sym}\t{s_dt}\t{e_dt}\n")
+    lines = [f"{sym}\t{s_dt}\t{e_dt}\n" for sym, s_dt, e_dt in sorted(intervals)]
+    _atomic_write_text(inst_file, "".join(lines))
 
     print(f"Exported {len(exported)} US tickers (with {len(intervals)} dynamic SPX intervals) to {args.qlib_dir}")
 

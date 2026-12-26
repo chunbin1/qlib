@@ -15,7 +15,7 @@ import pandas as pd
 from small_cap.engine import PanelStore, load_panels, run_backtest
 from small_cap.research_v1_baseline import build_buffer_weights
 
-OUT_DIR = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/star_market_strategy_backtest/outputs/small_cap")
+OUT_DIR = Path(__file__).resolve().parents[1] / "outputs" / "small_cap"
 
 
 def cs_rank_pct(df: pd.DataFrame, mask: pd.DataFrame) -> pd.DataFrame:

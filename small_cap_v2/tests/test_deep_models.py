@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -680,7 +679,7 @@ def test_run_on_colab_credentials_and_mode_plans(monkeypatch: pytest.MonkeyPatch
             [
                 "--mode", mode,
                 "--data-dir", str(tmp_path),
-                "--local-out-dir", "/Users/lee/.qlib/small_cap_v2_cache",
+                "--local-out-dir", "~/.qlib/small_cap_v2_cache",
                 "--epochs", "35",
                 "--batch-days", "1",
             ]

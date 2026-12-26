@@ -11,13 +11,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from small_cap_v2.build_dataset import (
     ALL_FEATURES,
     DEFAULT_CACHE_DIR,
     DEFAULT_OUT_DIR,
-    FEATURE_GROUPS,
     LEGACY_BASE42_FEATURES,
     META_MASK_COLS,
     REGIME_COLS,
@@ -243,7 +242,6 @@ def test_pit_comparative_overwrite_recovery() -> None:
 
 def test_pit_same_day_annual_q1_and_causal_industry_update(tmp_path: Path) -> None:
     """Same-day Annual + Q1 chooses Q1; delayed older quarter never overwrites newer; industry updates causally."""
-    cal = pd.bdate_range("2025-04-15", periods=40)
     codes = ["SH600001"]
     yjbb_dir = tmp_path / "yjbb"
     yjbb_dir.mkdir()

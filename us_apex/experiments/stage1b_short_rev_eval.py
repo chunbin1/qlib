@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any
 
 for _cand in (
-    Path(os.getenv("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser() / "src",
-    Path("/Users/lee/.gemini/antigravity/worktrees/cb-quant/us_stock_strategy_optimization/src"),
+    Path(os.getenv("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "src",
+    Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "src",
 ):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))

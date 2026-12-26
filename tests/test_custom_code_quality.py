@@ -14,6 +14,12 @@ CUSTOM_MODULE_DIRS: tuple[str, ...] = (
     "cn_data_hub",
     "cn_limit_lab",
     "signal_health",
+    "csi300_v2",
+    "daily_picker",
+    "star_picker",
+    "small_cap",
+    "small_cap_v2",
+    "hk_ipo_short",
 )
 
 PRODUCTION_DAILY_SCRIPTS: tuple[str, ...] = (
@@ -21,13 +27,20 @@ PRODUCTION_DAILY_SCRIPTS: tuple[str, ...] = (
     "us_supercore/score_single_ticker.py",
     "us_centurion/daily_refresh.py",
     "us_apex/daily_refresh.py",
+    "us_apex/us_apex_recommend.py",
     "cn_limit_lab/live_signals.py",
+    "small_cap_v2/export_v2_live.py",
+    "csi300_v2/export_v3_live.py",
+    "daily_picker/csi300_recommend.py",
+    "star_picker/star_recommend.py",
+    "small_cap/micro_recommend.py",
 )
 
 PRODUCTION_SPLIT_MODULE_GLOBS: tuple[str, ...] = (
     "us_supercore/_refresh_*.py",
     "us_apex/_refresh_*.py",
     "cn_limit_lab/_live_signals_*.py",
+    "small_cap_v2/_export_v2_*.py",
 )
 
 MAX_PRODUCTION_SCRIPT_LINES = 1800

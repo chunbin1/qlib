@@ -1114,7 +1114,7 @@ def prepare_and_dispatch_colab_l4(
     """Pack Stage 6 A-Share panels locally, run 14-fold training on Colab C2 L4, verify finiteness, release runtime."""
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
+        sys.path.append(str(repo_root))
 
     from cn_data_hub.v2.colab_auto_runtime import (
         ColabAutoRuntime,

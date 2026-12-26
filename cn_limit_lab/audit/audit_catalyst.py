@@ -21,13 +21,13 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import numpy as np
 import pandas as pd
 
-REPO = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy")
+REPO = Path(__file__).resolve().parents[2]
 CAT_CODE = REPO / "cn_limit_lab/catalyst"
-CAT_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
-T0_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
-ML_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-RAW_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
-OUT_JSON = Path("/Users/lee/.qlib/cn_limit_lab_cache/audit/audit_catalyst.json")
+CAT_CACHE = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
+T0_CACHE = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
+ML_CACHE = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+RAW_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
+OUT_JSON = Path("~/.qlib/cn_limit_lab_cache/audit/audit_catalyst.json").expanduser()
 
 sys.path.insert(0, str(REPO / "cn_limit_lab/audit"))
 sys.path.insert(0, str(CAT_CODE))
@@ -209,7 +209,7 @@ def audit_etf_and_hithink() -> dict[str, Any]:
         out["notice_timestamp_audit"] = json.loads(na_p.read_text(encoding="utf-8"))
 
     # Inspect STAR V4 pre-trained pkl dates & provenance
-    star_dir = Path("/Users/lee/.qlib/models/rolling_star_v2")
+    star_dir = Path("~/.qlib/models/rolling_star_v2").expanduser()
     star_info = {}
     if star_dir.is_dir():
         star_info["files"] = sorted(p.name for p in star_dir.iterdir())

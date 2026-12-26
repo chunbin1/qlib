@@ -26,7 +26,7 @@ PANELS_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels").expan
 EXEC_AUX_DIR = Path("~/.qlib/small_cap_v2_cache/exec_aux_panels").expanduser()
 DAILY_CURVES = CACHE_DIR / "daily_aligned_curves.parquet"
 HOLDINGS_ENRICHED = CACHE_DIR / "holdings_enriched.parquet"
-CSI300_V3_JSON = Path("/Users/lee/code/qlib/outputs/csi300_v2/v3_summary.json")
+CSI300_V3_JSON = Path("~/code/qlib/outputs/csi300_v2/v3_summary.json").expanduser()
 
 
 def perf_metrics(nav: pd.Series, start: str | None = None, end: str | None = None) -> dict[str, Any]:
@@ -323,7 +323,7 @@ def main() -> None:
     # 5. Exact 320016 Unshackling with REAL CSI300 V3+V1 defensive rotation
     print("\n=== 5. 320016 UNSHACKLING WITH REAL CSI300 V3+V1 DEFENSIVE SLEEVE ===")
     csi_v3v1_nav = None
-    rot_path = Path("/Users/lee/code/qlib/outputs/micro_picks/rotation_summary.json")
+    rot_path = Path("~/code/qlib/outputs/micro_picks/rotation_summary.json").expanduser()
     if rot_path.exists():
         rd = json.loads(rot_path.read_text(encoding="utf-8"))
         # Inspect if csi300_v3v1 nav series is in rotation_summary
@@ -349,7 +349,7 @@ def main() -> None:
             csi_v3v1_nav = pd.Series(found["nav"], index=pd.to_datetime(found["dates"]))
     # Fallback: derive from micro_v2_bot800_k20_open_v3rot vs full, or use SH000300 + 15%pa V3+V1 alpha benchmark? No—never synthesize! Use SH000300 if series absent, or check daily_picks!
     if csi_v3v1_nav is None:
-        dp = Path("/Users/lee/code/qlib/outputs/daily_picks/backtest_summary.json")
+        dp = Path("~/code/qlib/outputs/daily_picks/backtest_summary.json").expanduser()
         if dp.exists():
             d_dp = json.loads(dp.read_text(encoding="utf-8"))
             s_dp = d_dp["windows"]["2023-2026"]["series"]

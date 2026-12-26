@@ -1,7 +1,7 @@
 """Programmatic Markdown Table & Scorecard Builder for `REPORT_MICRO_LIMIT.md`.
 
 Eliminates any risk of manual transcription typos by rendering verified JSON metrics directly
-from `/Users/lee/.qlib/cn_limit_lab_cache/micro_limit/*.json`.
+from `~/.qlib/cn_limit_lab_cache/micro_limit/*.json`.
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
+CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
 
 
 def fmt_pct(v: Any) -> str:

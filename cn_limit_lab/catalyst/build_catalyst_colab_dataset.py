@@ -28,8 +28,8 @@ from catalyst_engine import build_feature_workspace, is_20cm_code, is_star_code,
 
 def main() -> None:
     t0 = time.time()
-    cache_dir = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
-    raw_dir = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
+    cache_dir = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
+    raw_dir = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
     hithink_dir = cache_dir / "hithink"
 
     store = load_catalyst_store(cache_dir, raw_cache_dir=raw_dir, hithink_dir=hithink_dir)

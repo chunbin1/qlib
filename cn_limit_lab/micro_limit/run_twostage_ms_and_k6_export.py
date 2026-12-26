@@ -52,9 +52,9 @@ from verify_final_gatekeepers import run_champion_on_store
 
 def main() -> None:
     t0 = time.time()
-    out_dir = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-    v2_dir = Path("/Users/lee/.qlib/small_cap_v2_cache")
-    csi_path = Path("/Users/lee/.qlib/csi300_v2_cache/v3_live_signals.parquet")
+    out_dir = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+    v2_dir = Path("~/.qlib/small_cap_v2_cache").expanduser()
+    csi_path = Path("~/.qlib/csi300_v2_cache/v3_live_signals.parquet").expanduser()
 
     store = load_fast_market_store(None)
     facs = build_pure_panel_factors(store)

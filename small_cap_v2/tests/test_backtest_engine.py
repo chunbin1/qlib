@@ -15,7 +15,6 @@ Verifies:
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 import sys
 
@@ -25,7 +24,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from small_cap.engine import PanelStore as LegacyPanelStore
 from small_cap.engine import run_backtest as legacy_run_backtest

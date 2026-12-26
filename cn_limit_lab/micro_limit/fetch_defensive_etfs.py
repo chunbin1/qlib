@@ -7,8 +7,8 @@ Combines:
      coverage and exact raw-price 100-unit lot sizing, cross-checked against Hithink on overlap.
 
 Outputs:
-  - `/Users/lee/.qlib/cn_limit_lab_cache/micro_limit/etf_defensive_panels.parquet`
-  - `/Users/lee/.qlib/cn_limit_lab_cache/micro_limit/etf_defensive_audit.json`
+  - `~/.qlib/cn_limit_lab_cache/micro_limit/etf_defensive_panels.parquet`
+  - `~/.qlib/cn_limit_lab_cache/micro_limit/etf_defensive_audit.json`
 """
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.providers.hithink import HithinkProvider, _ms, _ms_to_date
 
-OUT_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")
-CAL_PANEL_PATH = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/adj_close.parquet")
+OUT_DIR = Path("~/.qlib/cn_limit_lab_cache/micro_limit").expanduser()
+CAL_PANEL_PATH = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache/panels/adj_close.parquet").expanduser()
 
 ETF_SPECS: list[tuple[str, str, str]] = [
     ("518880.SH", "SH518880", "华安黄金ETF"),

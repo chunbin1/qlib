@@ -24,7 +24,7 @@ import websocket
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from small_cap_v2.run_on_colab import (
     _detect_content_prefix,
@@ -36,10 +36,10 @@ from small_cap_v2.run_on_colab import (
 )
 
 ENV_FILES = [
-    Path("/Users/lee/.qlib/cn_limit_lab_cache/.colab_runtime_l4.env"),
-    Path("/Users/lee/.qlib/cn_limit_lab_cache/.colab_runtime.env"),
+    Path("~/.qlib/cn_limit_lab_cache/.colab_runtime_l4.env").expanduser(),
+    Path("~/.qlib/cn_limit_lab_cache/.colab_runtime.env").expanduser(),
 ]
-LOCAL_CACHE = Path("/Users/lee/.qlib/cn_limit_lab_cache/catalyst")
+LOCAL_CACHE = Path("~/.qlib/cn_limit_lab_cache/catalyst").expanduser()
 THIS_DIR = Path(__file__).resolve().parent
 
 

@@ -34,8 +34,8 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-RAW_CACHE_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full/small_cap_cache")
-V2_CACHE_DIR = Path("/Users/lee/.qlib/small_cap_v2_cache")
+RAW_CACHE_DIR = Path("~/.qlib/qlib_data/cn_data_full/small_cap_cache").expanduser()
+V2_CACHE_DIR = Path("~/.qlib/small_cap_v2_cache").expanduser()
 CHINEXT_20PCT_DATE = pd.Timestamp("2020-08-24")
 ANCHOR_DATE = pd.Timestamp("2019-01-02")
 

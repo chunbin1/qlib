@@ -11,18 +11,17 @@ from __future__ import annotations
 import argparse
 import io
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
 import tarfile
 import tempfile
 import uuid
-from typing import Any, Sequence
+from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.v2.colab_auto_runtime import (
     ColabAutoRuntime,

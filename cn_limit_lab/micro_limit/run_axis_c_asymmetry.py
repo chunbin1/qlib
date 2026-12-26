@@ -23,7 +23,7 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 import numpy as np
 import pandas as pd
 
-from micro_limit_engine import (
+from cn_limit_lab.micro_limit.micro_limit_engine import (
     ANCHOR_DATE,
     AccountSimConfig,
     FastMarketStore,
@@ -36,8 +36,8 @@ from micro_limit_engine import (
     precompute_daily_orders,
     run_account_lot_sim,
 )
-from run_axis_a_rules import build_pit_hygiene_rank, build_rule_family_signals, pack_row, print_table
-from run_axis_b_hybrid import load_v2_ml_signals, pivot_pred_col
+from cn_limit_lab.micro_limit.run_axis_a_rules import build_pit_hygiene_rank, build_rule_family_signals, pack_row, print_table
+from cn_limit_lab.micro_limit.run_axis_b_hybrid import load_v2_ml_signals, pivot_pred_col
 
 
 # ---------------------------------------------------------------------------
@@ -470,9 +470,9 @@ def main() -> None:
     t0 = time.time()
     data_dir_env = os.environ.get("MICRO_DATA_DIR")
     data_dir = Path(data_dir_env).expanduser() if data_dir_env else None
-    v2_dir = data_dir if (data_dir and (data_dir / "pred_gbdt_oof.parquet").is_file()) else Path("/Users/lee/.qlib/small_cap_v2_cache")
-    csi_path = (data_dir / "v3_live_signals.parquet") if (data_dir and (data_dir / "v3_live_signals.parquet").is_file()) else Path("/Users/lee/.qlib/csi300_v2_cache/v3_live_signals.parquet")
-    out_dir = Path(os.environ.get("MICRO_OUT_DIR", "/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")).expanduser()
+    v2_dir = data_dir if (data_dir and (data_dir / "pred_gbdt_oof.parquet").is_file()) else Path("~/.qlib/small_cap_v2_cache").expanduser()
+    csi_path = (data_dir / "v3_live_signals.parquet") if (data_dir and (data_dir / "v3_live_signals.parquet").is_file()) else Path("~/.qlib/csi300_v2_cache/v3_live_signals.parquet").expanduser()
+    out_dir = Path(os.environ.get("MICRO_OUT_DIR", "~/.qlib/cn_limit_lab_cache/micro_limit")).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     axis_a_json = json.loads((out_dir / "axis_a_results.json").read_text(encoding="utf-8"))

@@ -14,8 +14,8 @@ Designed to stay lightweight (<90s total runtime locally) while testing:
     plus full mandatory stress tests (Close/NextOpen × 0/5/10bp, 50万/100万 100股一手).
 
 Outputs:
-  - /Users/lee/code/qlib/outputs/csi300_v2/v3_summary.json
-  - /Users/lee/code/qlib/outputs/csi300_v2/v3_comparison_report.md
+  - ~/code/qlib/outputs/csi300_v2/v3_summary.json
+  - ~/code/qlib/outputs/csi300_v2/v3_comparison_report.md
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ from typing import Any
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
-import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -316,8 +315,6 @@ def main() -> None:
     is_cands = ["v3_zscore_close", "v3_rank_close", "v3_gbdt_close", "v3_gbdt_plus_deep_v2"]
     is_scores = {c: results[f"{c}_cascade_t20_h5"]["windows"]["2020-2022"]["ir"] for c in is_cands}
     best_v3_pure = max(is_cands, key=lambda c: is_scores[c])
-    is_ir_z = is_scores["v3_zscore_close"]
-    is_ir_r = is_scores["v3_rank_close"]
     print(f"  -> Pure non-v1 V3 winner strictly on 2020-2022 IS IR (Cascade Top20/h5): {best_v3_pure} | IS IRs={ {k: round(v,3) for k,v in is_scores.items()} }", flush=True)
 
     # 3) Lightweight CVXPY (IS-frozen λ*=1.0, ±5%) + Track B trend_breadth_step on key V3 champions

@@ -17,8 +17,8 @@ from small_cap.research_v1_baseline import build_buffer_weights
 from small_cap.research_v2_factors import cs_rank_pct
 from small_cap.research_v3_timing_and_final import build_timed_weights, load_other_strategies_2023_2026
 
-MODEL_DIR = Path("/Users/lee/.qlib/models/rolling_small_cap")
-OUT_DIR = Path("/Users/lee/.gemini/antigravity/worktrees/qlib/star_market_strategy_backtest/outputs/small_cap")
+MODEL_DIR = Path("~/.qlib/models/rolling_small_cap").expanduser()
+OUT_DIR = Path(__file__).resolve().parents[1] / "outputs" / "small_cap"
 
 
 def exp_vol_target(micro_ew: pd.Series, target_vol: float = 0.22, min_exp: float = 0.25, rebal_freq: int = 5) -> pd.Series:

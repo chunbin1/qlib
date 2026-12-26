@@ -31,7 +31,7 @@ from run_axis_a_rules import build_rule_family_signals, pack_row, print_table
 
 def main() -> None:
     t0 = time.time()
-    out_dir = Path(os.environ.get("MICRO_OUT_DIR", "/Users/lee/.qlib/cn_limit_lab_cache/micro_limit")).expanduser()
+    out_dir = Path(os.environ.get("MICRO_OUT_DIR", "~/.qlib/cn_limit_lab_cache/micro_limit")).expanduser()
     store = load_fast_market_store(None)
     facs = build_pure_panel_factors(store)
     base_cfg_25w = AccountSimConfig(capital=250_000.0, min_comm=5.0, sc_slip_rt_bps=30.0)

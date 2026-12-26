@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 import mlflow
 from filelock import FileLock
 from mlflow.exceptions import MlflowException, RESOURCE_ALREADY_EXISTS, ErrorCode
@@ -233,7 +234,8 @@ class ExpManager:
             # So we supported it in the interface wrapper
             pr = urlparse(self.uri)
             if pr.scheme == "file":
-                with FileLock(Path(os.path.join(pr.netloc, pr.path.lstrip("/"), "filelock"))):  # pylint: disable=E0110
+                lock_path = self._resolve_file_lock_path(pr)
+                with FileLock(lock_path):  # pylint: disable=E0110
                     return self.create_exp(experiment_name), True
             # NOTE: for other schemes like http, we double check to avoid create exp conflicts
             try:
@@ -243,6 +245,18 @@ class ExpManager:
                     self._get_exp(experiment_id=experiment_id, experiment_name=experiment_name),
                     False,
                 )
+
+    @staticmethod
+    def _resolve_file_lock_path(pr) -> Path:
+        """Resolve a ``file://`` URI to a valid local lockfile path on POSIX & Windows."""
+        local_path = url2pathname(pr.path)
+        if pr.netloc and pr.netloc.lower() != "localhost":
+            base = Path(os.path.join(pr.netloc, local_path.lstrip("/")))
+        else:
+            base = Path(local_path)
+        lock_path = base / "filelock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        return lock_path
 
     def _get_exp(self, experiment_id=None, experiment_name=None) -> Experiment:
         """

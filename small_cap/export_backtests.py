@@ -30,9 +30,9 @@ from small_cap.research_v4_safe_k50_opt import exp_slow_trend, sim_portfolio_all
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = REPO_ROOT / "outputs" / "micro_picks"
-MAIN_OUT_DIR = Path("/Users/lee/code/qlib/outputs/micro_picks")
-MODEL_DIR = Path("/Users/lee/.qlib/models/rolling_small_cap")
-CSI300_SUMMARY = Path("/Users/lee/code/qlib/outputs/daily_picks/backtest_summary.json")
+MAIN_OUT_DIR = Path("~/code/qlib/outputs/micro_picks").expanduser()
+MODEL_DIR = Path("~/.qlib/models/rolling_small_cap").expanduser()
+CSI300_SUMMARY = Path("~/code/qlib/outputs/daily_picks/backtest_summary.json").expanduser()
 
 
 def _json_default(obj: Any) -> Any:

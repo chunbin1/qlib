@@ -10,7 +10,7 @@ Verifies per `#48`:
      fed with the hub-backed T1 (`cbonds`), T2 (`etfs`), and `store.load_regime()` streams across `25w_min5` & `50w_mian5`,
      `1x` & `2x` slippage + `2024-06-28` truncation directly through `build_hub_backed_t3_pillar_tracks(..., as_of="2024-06-28")`.
 
-Outputs `/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/hub_v2_t0_parity.json`.
+Outputs `~/.qlib/cn_limit_lab_cache/t0_multi/hub_v2_t0_parity.json`.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.t0_multi.hub_v2_loader import (
@@ -57,7 +57,7 @@ from cn_limit_lab.t0_multi.run_pillar_t3_meta import (
     simulate_meta_portfolio,
 )
 
-CACHE_DIR = Path("/Users/lee/.qlib/cn_limit_lab_cache/t0_multi")
+CACHE_DIR = Path("~/.qlib/cn_limit_lab_cache/t0_multi").expanduser()
 
 
 def main() -> None:

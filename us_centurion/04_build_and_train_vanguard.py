@@ -1775,7 +1775,7 @@ def run_colab_18fold_and_install(
     """Upload enriched <=09:35 event panel to active Colab L4 GPU, run 18-fold + live-fold training, verify & install, and release GPU."""
     repo_root = Path(__file__).resolve().parent.parent
     if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
+        sys.path.append(str(repo_root))
 
     from cn_data_hub.v2.colab_auto_runtime import (
         ColabAutoRuntime,
@@ -2039,7 +2039,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--event-panel",
         default=str(Path.home() / ".qlib" / "us_hub_v1" / "gold" / "us_centurion" / "intraday_event_panel.parquet"),
     )
-    parser.add_argument("--ib-5m-dir", default="/Users/lee/code/cb-quant/data/ib")
+    parser.add_argument("--ib-5m-dir", default=str(Path(os.environ.get("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser() / "data" / "ib"))
     parser.add_argument("--enriched-panel", default="")
     parser.add_argument("--out-dir", default=str(Path.home() / ".qlib" / "us_centurion_cache"))
     parser.add_argument("--models-dir", default=str(Path.home() / ".qlib" / "us_centurion_models"))

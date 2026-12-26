@@ -15,12 +15,12 @@ Runs 5 evaluation modules (strictly IS 2020-2022 for all model/rule selections; 
   5. 3-strategy portfolio synergy (SmallCap V2 + CSI300 V3+V1 + STAR on 2023-2026 OOS)
 
 Writes:
-  - /Users/lee/code/qlib/outputs/small_cap_v2/evaluation_results.json
-  - /Users/lee/code/qlib/outputs/small_cap_v2/comparison_report.md
+  - ~/code/qlib/outputs/small_cap_v2/evaluation_results.json
+  - ~/code/qlib/outputs/small_cap_v2/comparison_report.md
 
 Usage:
-    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \\
-        /Users/lee/code/qlib/small_cap_v2/run_evaluation.py
+    KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 ~/code/qlib/.venv/bin/python \\
+        ~/code/qlib/small_cap_v2/run_evaluation.py
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 
 from small_cap_v2.backtest_engine import (
     RAW_CACHE_DIR,
@@ -72,7 +72,7 @@ from small_cap_v2.backtest_engine import (
     sim_portfolio_allocator,
 )
 
-V1_MODEL_DIR = Path("/Users/lee/.qlib/models/rolling_small_cap")
+V1_MODEL_DIR = Path("~/.qlib/models/rolling_small_cap").expanduser()
 OUT_DIR_DEFAULT = REPO_ROOT / "outputs" / "small_cap_v2"
 CSI300_DAILY_PICKS_SUMMARY = REPO_ROOT / "outputs" / "daily_picks" / "backtest_summary.json"
 STAR_SUMMARY = REPO_ROOT / "outputs" / "star_picks" / "backtest_summary.json"

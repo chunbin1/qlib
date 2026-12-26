@@ -99,8 +99,8 @@ def fetch_star50_latest(*, skip_fetch: bool = False) -> dict[str, Any]:
                 prev = bars[-2] if len(bars) >= 2 else last
                 chg_pct = (float(last[2]) / float(prev[2]) - 1.0) * 100.0 if float(prev[2]) > 0 else 0.0
                 return {"date": last[0], "close": round(float(last[2]), 2), "change_pct": round(chg_pct, 2)}
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] failed to refresh sh000688 daily bar from remote source: {exc}", file=sys.stderr)
     candidates: list[Path] = []
     env_csv = os.environ.get("QLIB_STAR50_CSV", "").strip()
     if env_csv:
@@ -856,7 +856,7 @@ def generate_picks(
             )
 
     if mirror_main:
-        main_out = Path("/Users/lee/code/qlib/outputs/star_picks")
+        main_out = Path("~/code/qlib/outputs/star_picks").expanduser()
         if main_out.parent.is_dir():
             main_out.mkdir(parents=True, exist_ok=True)
             for p in (csv_path, meta_path, md_path):

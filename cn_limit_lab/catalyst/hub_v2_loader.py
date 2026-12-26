@@ -2,7 +2,7 @@
 
 Loads ALL equity bars, execution limit masks, delisting financial-risk mask, PIT industry IDs,
 benchmarks, defensive ETFs, PIT fundamental catalyst features, and daily microstructure/price/liquidity
-features exclusively from `/Users/lee/.qlib/hub_v2` via `cn_data_hub.v2.query.HubStore`
+features exclusively from `~/.qlib/hub_v2` via `cn_data_hub.v2.query.HubStore`
 (zero reads from legacy `small_cap_cache/panels` or `small_cap_cache/yjbb`; external Hithink 320-industry
 and 09:25 auction side-inputs remain separate external files when diagnostic Tracks H1/H2 are invoked).
 """
@@ -23,13 +23,13 @@ import pyarrow as pa
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.append(str(REPO_ROOT))
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from cn_data_hub.v2.query import HubStore
-from catalyst_engine import (
+from cn_limit_lab.catalyst.catalyst_engine import (
     CatalystStore,
     build_feature_workspace,
     derive_limit_and_fried_masks,
@@ -136,7 +136,7 @@ def _scatter_df_to_panels(
 def load_catalyst_store_from_hub(
     truncate_end_date: str | None = None,
     *,
-    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
+    hub_root: Path | str = Path("~/.qlib/hub_v2").expanduser(),
     legacy_end_date: str = "2026-12-14",
     codes_order: list[str] | None = None,
 ) -> CatalystStore:
@@ -322,7 +322,7 @@ def load_catalyst_store_from_hub(
 def build_feature_workspace_from_hub(
     store: CatalystStore,
     *,
-    hub_root: Path | str = "/Users/lee/.qlib/hub_v2",
+    hub_root: Path | str = Path("~/.qlib/hub_v2").expanduser(),
     use_hub_gold_micro: bool = True,
 ) -> dict[str, Any]:
     """Build Catalyst FeatureWorkspace backed by `HubStore`, optionally overriding daily micro/price/vol cols directly from Hub Gold."""

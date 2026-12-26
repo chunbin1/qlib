@@ -200,7 +200,7 @@ def prepare_dynamic_colab_pack(
 
     repo_root = Path(__file__).resolve().parents[1]
     if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
+        sys.path.append(str(repo_root))
 
     from us_supercore.dynamic_cluster_engine import (
         DYNAMIC_ANCHORS_FILENAME,

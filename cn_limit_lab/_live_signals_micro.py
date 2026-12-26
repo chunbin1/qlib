@@ -14,7 +14,7 @@ import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.append(str(_REPO_ROOT))
 
 from cn_data_hub.v2.micro_5m import MICRO_5M_CORE8_COLS
 from cn_data_hub.v2.query import HubStore
@@ -51,7 +51,7 @@ def score_live_m1_dates_from_hub(
     """Score `focal_minesweep_blend` on `target_dates` (`>= 2026-12-15`) in `< 1s` using live fold weights."""
     import lightgbm as lgb
     from catboost import CatBoostRegressor
-    from export_live_m1_on_colab import quantize_domain_features_u8
+    from cn_limit_lab.micro_limit.export_live_m1_on_colab import quantize_domain_features_u8
 
     meta_p = model_dir / "live_meta.json"
     if not meta_p.is_file():
@@ -499,8 +499,8 @@ def build_m2_zero_ml_5m_composite(
     Computes equal-weight cross-sectional percentile rank of ``-f_k`` inside ``pm_base`` (Bot400 20M)
     per trading day, requiring at least ``min_factors`` finite factors per stock-day.
     """
-    from micro_limit_engine import cs_rank_pct_np
-    from run_axis_b_hybrid import pivot_pred_col
+    from cn_limit_lab.micro_limit.micro_limit_engine import cs_rank_pct_np
+    from cn_limit_lab.micro_limit.run_axis_b_hybrid import pivot_pred_col
 
     n_cal, n_stocks = len(cal), len(codes)
     if fg_5m_df is None or fg_5m_df.empty:
@@ -552,7 +552,7 @@ def blend_m2_microsoft_signal(
     - On days where 5m data is absent or coverage ``< min_coverage``: safely falls back to ``Z(fms)``
       (100% FocalMS ranking preserved) and sets ``fallback_mask[t] = True``.
     """
-    from micro_limit_engine import cs_zscore_np
+    from cn_limit_lab.micro_limit.micro_limit_engine import cs_zscore_np
 
     n_cal, n_stocks = fms.shape
     has_b = np.isfinite(fms)
@@ -640,7 +640,7 @@ def export_micro_m1_or_r1(
     names_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     from cn_limit_lab.micro_limit.hub_v2_loader import load_fast_market_store_from_hub
-    from micro_limit_engine import (
+    from cn_limit_lab.micro_limit.micro_limit_engine import (
         AccountSimConfig,
         PortfolioSpec,
         build_causal_micro_regime,
@@ -650,9 +650,9 @@ def export_micro_m1_or_r1(
         precompute_daily_orders,
         run_account_lot_sim,
     )
-    from run_axis_a_rules import build_rule_family_signals
-    from run_axis_b_hybrid import pivot_pred_col
-    from run_axis_c_asymmetry import build_causal_etf_sleeve_weights, overlay_twostage_panic_vbottom
+    from cn_limit_lab.micro_limit.run_axis_a_rules import build_rule_family_signals
+    from cn_limit_lab.micro_limit.run_axis_b_hybrid import pivot_pred_col
+    from cn_limit_lab.micro_limit.run_axis_c_asymmetry import build_causal_etf_sleeve_weights, overlay_twostage_panic_vbottom
 
     spec = STRATEGY_SPECS[strategy_key]
     names = names_map or load_security_names(hub_root)

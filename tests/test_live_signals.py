@@ -452,7 +452,7 @@ def test_m2_microsoft_spec_and_signal_blend_with_graceful_fallback() -> None:
     assert diag["coverage_by_day"][2] == pytest.approx(0.0)
 
     # On Day 0 (5m active), stock 9's score is pulled DOWN relative to pure Z(fms) while stock 0 is pulled UP
-    from micro_limit_engine import cs_zscore_np
+    from cn_limit_lab.micro_limit.micro_limit_engine import cs_zscore_np
 
     zb = np.nan_to_num(cs_zscore_np(fms, pm), nan=0.0)
     assert blended[0, 0] > zb[0, 0]

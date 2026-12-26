@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-_CBQ_ROOT = Path(os.getenv("CBQ_ROOT", "/Users/lee/code/cb-quant")).expanduser()
+_CBQ_ROOT = Path(os.getenv("CBQ_ROOT", str(Path.home() / "code" / "cb-quant"))).expanduser()
 _CBQ_SRC = _CBQ_ROOT / "src"
 if _CBQ_SRC.is_dir() and str(_CBQ_SRC) not in sys.path:
     sys.path.insert(0, str(_CBQ_SRC))
