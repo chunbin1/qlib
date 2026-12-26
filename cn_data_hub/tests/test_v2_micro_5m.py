@@ -518,8 +518,8 @@ def test_cr_commercial_bronze_preserved_and_overlap_breaker_and_long_suspension(
     br_inc.mkdir()
     b_early.to_parquet(br_inc / "2025.parquet", index=False)
     h_inc = tmp_path / "h_susp_inc"
-    build_all_micro_5m(br_inc, h_inc, start_year=2025, emit_start_date="2025-07-01", hot_year=2026)
-    update_daily_micro_5m(h_inc, target_date=date_resume, bars_5m_df=b_resume, lookback_calendar_days=40, hot_year=2026)
+    build_all_micro_5m(br_inc, h_inc, start_year=2025, emit_start_date="2025-07-01", hot_year=2025)
+    update_daily_micro_5m(h_inc, target_date=date_resume, bars_5m_df=b_resume, lookback_calendar_days=40, hot_year=2025)
 
     df_b = HubStore(h_batch).load_features(groups=["fg_micro_5m"], start=date_resume, end=date_resume)
     df_i = HubStore(h_inc).load_features(groups=["fg_micro_5m"], start=date_resume, end=date_resume)

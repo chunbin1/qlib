@@ -263,7 +263,7 @@ def _models_need_retrain(force: bool) -> bool:
         return True
 
 
-def _incremental_infer() -> None:
+def _incremental_infer(*, allow_overwrite: bool = False) -> None:
     import torch
 
     t0 = time.time()
@@ -275,46 +275,65 @@ def _incremental_infer() -> None:
 
     panel = pd.read_parquet(CACHE_DIR / "us_apex_panel.parquet")
     panel["date"] = pd.to_datetime(panel["date"])
-    sub_panel = panel[panel["date"] >= pd.Timestamp(fold_start)].copy()
-    if "raw_vol_20d" not in sub_panel.columns or "raw_log_dv_20d" not in sub_panel.columns:
-        missing_raw = [c for c in ("raw_vol_20d", "raw_log_dv_20d") if c not in sub_panel.columns]
-        # Only fall back to un-normalized raw vol_20d / log_dv_20d when verified raw (non-negative & not [-1,1] ranked)
-        for raw_c, base_c in (("raw_vol_20d", "vol_20d"), ("raw_log_dv_20d", "log_dv_20d")):
-            if raw_c in missing_raw:
-                if base_c not in sub_panel.columns:
-                    raise RuntimeError(f"us_apex_panel 缺少风控原始列 {raw_c}（且无 {base_c}），拒绝静默退化")
-                vals = pd.to_numeric(sub_panel[base_c], errors="coerce").dropna()
-                if vals.empty or float(vals.min()) < 0.0:
-                    raise RuntimeError(
-                        f"us_apex_panel 缺少 {raw_c} 且 {base_c} 含负值（疑似已截面标准化），拒绝冒充原始风控列"
-                    )
-                sub_panel[raw_c] = sub_panel[base_c]
-
-    new_trees = m04.predict_trees_from_models(sub_panel, models_dir=MODELS_DIR)
     old_trees = pd.read_parquet(CACHE_DIR / "pred_monotone_trees.parquet")
-    merged_trees = _merge_predictions(
-        old_trees,
-        new_trees,
-        keep_cols=[
-            "date", "symbol", "fwd_open_40", "fwd_open_1",
-            "raw_vol_20d", "raw_log_dv_20d",
-            "pred_lgb_mono", "pred_cat_mono", "pred_nofb_mono", "pred_no5m_mono",
-        ],
-        preserve_nonnull_cols=("pred_nofb_mono", "pred_no5m_mono"),
-    )
-    _atomic_to_parquet(merged_trees, CACHE_DIR / "pred_monotone_trees.parquet")
+    old_trees_max_dt = pd.to_datetime(old_trees["date"]).max() if not old_trees.empty else None
+
+    if allow_overwrite or old_trees_max_dt is None:
+        sub_panel = panel[panel["date"] >= pd.Timestamp(fold_start)].copy()
+    else:
+        # Append-Only: score ONLY truly new dates > max_existing_date (and >= fold_start)
+        sub_panel = panel[(panel["date"] > old_trees_max_dt) & (panel["date"] >= pd.Timestamp(fold_start))].copy()
+
+    if not sub_panel.empty:
+        if "raw_vol_20d" not in sub_panel.columns or "raw_log_dv_20d" not in sub_panel.columns:
+            missing_raw = [c for c in ("raw_vol_20d", "raw_log_dv_20d") if c not in sub_panel.columns]
+            for raw_c, base_c in (("raw_vol_20d", "vol_20d"), ("raw_log_dv_20d", "log_dv_20d")):
+                if raw_c in missing_raw:
+                    if base_c not in sub_panel.columns:
+                        raise RuntimeError(f"us_apex_panel 缺少风控原始列 {raw_c}（且无 {base_c}），拒绝静默退化")
+                    vals = pd.to_numeric(sub_panel[base_c], errors="coerce").dropna()
+                    if vals.empty or float(vals.min()) < 0.0:
+                        raise RuntimeError(
+                            f"us_apex_panel 缺少 {raw_c} 且 {base_c} 含负值（疑似已截面标准化），拒绝冒充原始风控列"
+                        )
+                    sub_panel[raw_c] = sub_panel[base_c]
+
+        new_trees = m04.predict_trees_from_models(sub_panel, models_dir=MODELS_DIR)
+        merged_trees = _merge_predictions(
+            old_trees,
+            new_trees,
+            keep_cols=[
+                "date", "symbol", "fwd_open_40", "fwd_open_1",
+                "raw_vol_20d", "raw_log_dv_20d",
+                "pred_lgb_mono", "pred_cat_mono", "pred_nofb_mono", "pred_no5m_mono",
+            ],
+            preserve_nonnull_cols=("pred_nofb_mono", "pred_no5m_mono"),
+            allow_overwrite=allow_overwrite,
+        )
+        _atomic_to_parquet(merged_trees, CACHE_DIR / "pred_monotone_trees.parquet")
+    else:
+        merged_trees = old_trees
 
     mg_ckpt = torch.load(MODELS_DIR / "master_gate.pt", map_location="cpu", weights_only=False)
     mg_fold_start = str(mg_ckpt.get("fold_start") or fold_start)
     mkt_raw = pd.read_parquet(CACHE_DIR / "market_state.parquet")
-    new_mg = m05.predict_master_from_model(panel, mkt_raw, models_dir=MODELS_DIR, min_date=mg_fold_start)
     old_mg = pd.read_parquet(CACHE_DIR / "pred_master_gate.parquet")
-    merged_mg = _merge_predictions(
-        old_mg,
-        new_mg,
-        keep_cols=["date", "symbol", "fwd_open_40", "pred_master_gate"],
-    )
-    _atomic_to_parquet(merged_mg, CACHE_DIR / "pred_master_gate.parquet")
+    old_mg_max_dt = pd.to_datetime(old_mg["date"]).max() if not old_mg.empty else None
+    if allow_overwrite or old_mg_max_dt is None:
+        mg_min_str = mg_fold_start
+    else:
+        next_mg_dt = max(pd.Timestamp(mg_fold_start), old_mg_max_dt + pd.Timedelta(days=1))
+        mg_min_str = next_mg_dt.strftime("%Y-%m-%d")
+    has_new_mg_dates = bool((panel["date"] >= pd.Timestamp(mg_min_str)).any())
+    if has_new_mg_dates:
+        new_mg = m05.predict_master_from_model(panel, mkt_raw, models_dir=MODELS_DIR, min_date=mg_min_str)
+        merged_mg = _merge_predictions(
+            old_mg,
+            new_mg,
+            keep_cols=["date", "symbol", "fwd_open_40", "pred_master_gate"],
+            allow_overwrite=allow_overwrite,
+        )
+        _atomic_to_parquet(merged_mg, CACHE_DIR / "pred_master_gate.parquet")
     mx = pd.to_datetime(merged_trees["date"]).max().strftime("%Y-%m-%d")
     print(f"[Refresh] Incremental inference updated cache through {mx} in {time.time() - t0:.1f}s", flush=True)
 

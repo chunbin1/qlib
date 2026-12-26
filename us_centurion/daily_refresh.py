@@ -946,6 +946,7 @@ def run_post_close(
     *,
     skip_apex_refresh: bool = False,
     now_et: datetime | None = None,
+    allow_insample: bool = False,
 ) -> dict[str, Any]:
     """盘后增量推理：先刷新 us_apex_cache，再从 APEX_CACHE 构建 > max_hist_d 新增日特征并推理 H=5，绝不以 0 填补缺失模型分。"""
     t0 = time.time()
@@ -997,6 +998,17 @@ def run_post_close(
 
     appended_rows = 0
     if not new_dp.empty:
+        if not allow_insample:
+            train_end_daily_raw = str(meta.get("train_end_daily") or meta.get("live_train_end_daily") or "").strip()
+            if train_end_daily_raw:
+                te_daily_ts = pd.Timestamp(_norm_ymd(train_end_daily_raw))
+                new_dts = pd.to_datetime(new_dp["date_dt"]).dt.normalize()
+                bad_daily = sorted({d.strftime("%Y-%m-%d") for d in new_dts[new_dts <= te_daily_ts]})
+                if bad_daily:
+                    raise ValueError(
+                        f"Anti-backfill hard guard blocked Centurion H=5 inference for in-sample dates "
+                        f"{bad_daily[:5]} (<= train_end_daily={te_daily_ts.strftime('%Y-%m-%d')})"
+                    )
         from us_centurion._post_close_helpers import (
             attach_authentic_h40_h10_5s,
             compute_exact_zero_ml_rule,
@@ -1052,7 +1064,7 @@ def run_post_close(
         out_new = _align_df_to_schema(out_new_raw, ps_old)
         merged = pd.concat([ps_old, out_new], ignore_index=True)
         merged = (
-            merged.drop_duplicates(["date", "symbol"], keep="last")
+            merged.drop_duplicates(["date", "symbol"], keep="first")
             .sort_values(["date", "symbol"], kind="mergesort")
             .reset_index(drop=True)
         )

@@ -46,6 +46,8 @@ from .contract import (
     DATE_ARROW_TYPE,
     DEFAULT_BRONZE_5M_DIR,
     DEFAULT_HOT_YEAR,
+    default_hot_year,
+    read_year_shards_dedup_arrow,
     DEFAULT_HUB_ROOT,
     SILVER_MICRO_5M_DAILY_RELPATH,
     list_shards_for_range,
@@ -1035,7 +1037,7 @@ def update_daily_micro_5m(
     bars_5m_df: pd.DataFrame,
     bronze_dir: Path | str | None = None,
     lookback_calendar_days: int = 75,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
     shift_plus_5min: bool | None = None,
     _precomputed_daily: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
@@ -1098,26 +1100,32 @@ def update_daily_micro_5m(
     max_target = max(target_dates)
     lookback_start = min_target - pd.Timedelta(days=int(lookback_calendar_days))
 
+    eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(h_root)
     with hub_io.StoreLock(h_root, name=".hub_v2_micro_5m.lock"):
         silver_out_dir.mkdir(parents=True, exist_ok=True)
         gold_out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Upsert Silver by year
+        # Upsert Silver by year (guard against mutating sealed cold era or creating 1-day cold shard!)
         for yr, grp in daily_new.groupby(daily_new["date"].dt.year, sort=True):
-            s_path = silver_out_dir / shard_filename(int(yr), hot_year=hot_year)
+            if int(yr) < int(eff_hot_year):
+                raise RuntimeError(
+                    f"Invariant I1 violation blocked on micro_5m Silver: attempted to append year={yr} "
+                    f"into frozen cold era (< {eff_hot_year})"
+                )
+            s_path = silver_out_dir / shard_filename(int(yr), hot_year=eff_hot_year)
             _upsert_year_shard(s_path, grp[list(SILVER_MICRO_5M_DAILY_COLS)], SILVER_MICRO_5M_DAILY_SCHEMA)
 
-        # Load trailing lookback window from Silver (automatically spans prior year if Jan!)
+        # Load trailing lookback window from Silver with cold-precedence dual-shard dedup
         shards = list_shards_for_range(silver_out_dir, start=lookback_start, end=max_target)
-        win_parts: list[pd.DataFrame] = []
-        for sp in shards:
-            df_s = pq.read_table(sp).to_pandas()
-            df_s["date"] = pd.to_datetime(df_s["date"]).dt.tz_localize(None)
-            sub_s = df_s[(df_s["date"] >= lookback_start) & (df_s["date"] <= max_target)]
-            if not sub_s.empty:
-                win_parts.append(sub_s)
-
-        win_df = pd.concat(win_parts, ignore_index=True) if win_parts else daily_new
+        if shards:
+            s_tbl = read_year_shards_dedup_arrow(shards)
+            win_df = s_tbl.to_pandas()
+            win_df["date"] = pd.to_datetime(win_df["date"]).dt.tz_localize(None)
+            win_df = win_df[(win_df["date"] >= lookback_start) & (win_df["date"] <= max_target)].reset_index(drop=True)
+            if win_df.empty:
+                win_df = daily_new
+        else:
+            win_df = daily_new
 
         # Long-suspension safeguard: if any target stock has < 20 trailing rows in lookback_start..max_target,
         # backfill its pre-suspension rows (< lookback_start) from Silver shards so 20d rolling stays 0-ULP exact!
@@ -1156,7 +1164,12 @@ def update_daily_micro_5m(
         gold_emit = gold_win[gold_win["date"].isin(target_dates)].reset_index(drop=True)
 
         for yr, grp in gold_emit.groupby(gold_emit["date"].dt.year, sort=True):
-            g_path = gold_out_dir / shard_filename(int(yr), hot_year=hot_year)
+            if int(yr) < int(eff_hot_year):
+                raise RuntimeError(
+                    f"Invariant I1 violation blocked on micro_5m Gold: attempted to append year={yr} "
+                    f"into frozen cold era (< {eff_hot_year})"
+                )
+            g_path = gold_out_dir / shard_filename(int(yr), hot_year=eff_hot_year)
             _upsert_year_shard(g_path, grp[["date", "code"] + list(FG_MICRO_5M_COLS)], FG_MICRO_5M_SCHEMA)
 
         meta_path = gold_out_dir / MICRO_5M_META_FILENAME
@@ -1429,7 +1442,7 @@ def sync_micro_5m(
     providers: Sequence[str] | str | None = None,
     ssh_host: str = "win-gpu",
     win_python: str | None = None,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
     fetch_bars_fn: Callable[..., pd.DataFrame] | None = None,
     tencent_fetcher: Callable[..., pd.DataFrame] | None = None,
     sina_fetcher: Callable[..., pd.DataFrame] | None = None,
@@ -1665,12 +1678,13 @@ def sync_micro_5m(
                         "elapsed_sec": round(time.perf_counter() - t0, 2),
                     }
 
+    eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(h_root)
     upd = update_daily_micro_5m(
         h_root,
         target_date=None,
         bars_5m_df=bars_df,
         bronze_dir=b_dir,
-        hot_year=hot_year,
+        hot_year=eff_hot_year,
         shift_plus_5min=shift_plus_5min,
         _precomputed_daily=daily_preview,
     )
@@ -1682,7 +1696,7 @@ def sync_micro_5m(
     if update_manifest and upd.get("ok"):
         from .cloud import build_manifest
 
-        m = build_manifest(h_root, preserve_existing=True, write=True, hot_year=hot_year)
+        m = build_manifest(h_root, preserve_existing=True, write=True, hot_year=eff_hot_year)
         upd["manifest_sha256"] = m.get("manifest_sha256")
     return upd
 
@@ -1696,7 +1710,7 @@ def sync_micro_5m_from_xtdata(
     codes_qmt: Sequence[str] | None = None,
     ssh_host: str = "win-gpu",
     win_python: str | None = None,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
     fetch_bars_fn: Callable[..., pd.DataFrame] | None = None,
     update_manifest: bool = False,
     max_overlap_diff_bp: float = 25.0,

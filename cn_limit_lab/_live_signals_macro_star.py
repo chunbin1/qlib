@@ -634,16 +634,20 @@ def _fill_star_oof_missing_dates(
     *,
     eval_start: str = "2023-01-03",
     allow_d20_mom60_fallback: bool = True,
+    d20_model_available: bool = False,
     diag_out: dict[str, Any] | None = None,
     first_valid_live_score_date: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Independently detect and backfill all-NaN dates for each STAR OOF branch without altering existing OOF values.
 
-    - Uses authentic `lgb_dual20_plus_20d` predictions whenever `score_live_fn` returns a 3-tuple with non-None `live_d20`.
+    - Whenever `d20_model_available=True` (or `allow_d20_mom60_fallback=False`), `missing_d20` is ALWAYS
+      passed to `score_live_fn` even when 5d branches are already current, ensuring newly installed
+      `lgb_dual20_plus_20d.txt` is invoked.
     - When `lgb_dual20_plus_20d` is absent and `missing_d20` is non-empty:
       - If `allow_d20_mom60_fallback=False`, raises `FileNotFoundError` (strict Fail-Closed).
       - If `allow_d20_mom60_fallback=True`, emits an explicit stderr `[WARN][DEGRADED]` and records
-        `diag_out["degraded"] = True` + `diag_out["degraded_reasons"]` (never silent substitution!).
+        `diag_out["degraded"] = True`, `diag_out["degraded_reasons"]`, and `diag_out["d20_fallback_dates"]`
+        (and callers MUST keep those fallback dates as `NaN` in the persistent model ledger!).
     - Enforces `first_valid_live_score_date` anti-backfill hard guard when supplied.
     """
     eval_cal = cal[cal >= pd.Timestamp(eval_start)]
@@ -654,7 +658,11 @@ def _fill_star_oof_missing_dates(
     missing_pure = list(eval_cal[~oof_pure.loc[eval_cal, star_cols].notna().any(axis=1)])
     missing_d20 = list(eval_cal[~oof_d20.loc[eval_cal, star_cols].notna().any(axis=1)])
 
-    live_booster_dates = sorted(set(missing_plus) | set(missing_pure) | (set(missing_d20) if not allow_d20_mom60_fallback else set()))
+    live_booster_dates = sorted(
+        set(missing_plus)
+        | set(missing_pure)
+        | (set(missing_d20) if (d20_model_available or not allow_d20_mom60_fallback) else set())
+    )
     if first_valid_live_score_date is not None:
         all_req_live = sorted(set(missing_plus) | set(missing_pure) | set(missing_d20))
         viol = [d for d in all_req_live if d < first_valid_live_score_date]
@@ -710,6 +718,107 @@ def _fill_star_oof_missing_dates(
                 oof_d20.loc[idx_d20, star_cols] = mom60_sh_all.loc[idx_d20, star_cols].astype("float32")
 
     return oof_plus, oof_pure, oof_d20
+
+
+def _resolve_star_c3_oof_with_ledger(
+    *,
+    cal: pd.DatetimeIndex,
+    codes: list[str],
+    star_cols: list[str],
+    oof_plus: pd.DataFrame,
+    oof_pure: pd.DataFrame,
+    oof_d20: pd.DataFrame,
+    mom60_sh_all: pd.DataFrame,
+    score_live_fn: Callable[[list[pd.Timestamp], list[str]], tuple[pd.DataFrame, ...]],
+    hub_root: Path,
+    d20_model_available: bool,
+    eval_start: str = "2023-01-03",
+    allow_d20_mom60_fallback: bool = True,
+    first_valid_live_score_date: pd.Timestamp | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Overlay frozen Append-Only ledger, score missing dates, and persist ONLY authentic model scores.
+
+    Critically: when `d20` degrades to `mom60_sh` (no authentic `lgb_dual20_plus_20d` model),
+    `dual20_plus_20d` is written as `NaN` in `live_star_c3_preds.parquet` so:
+      1. Subsequent runs still detect missing 20d model scores and keep `degraded=True`.
+      2. Once `lgb_dual20_plus_20d.txt` is installed, authentic 20d scores fill those `NaN` slots
+         via `combine_first` without ever overwriting already-frozen 5d scores.
+    """
+    frozen_c3_path = Path(hub_root).expanduser() / "models" / "star_c3_live" / "live_star_c3_preds.parquet"
+    if frozen_c3_path.is_file():
+        f_df = pd.read_parquet(frozen_c3_path)
+        f_df["date"] = pd.to_datetime(f_df["date"]).dt.tz_localize(None)
+        for col_name, target_df in (
+            ("star_plus_5d", oof_plus),
+            ("dual20_pure_5d", oof_pure),
+            ("dual20_plus_20d", oof_d20),
+        ):
+            if col_name in f_df.columns:
+                piv = (
+                    f_df.pivot_table(index="date", columns="code", values=col_name, aggfunc="first")
+                    .reindex(index=cal, columns=codes)
+                    .astype("float32")
+                )
+                target_df.update(piv, overwrite=False)
+
+    eval_cal_star = cal[cal >= pd.Timestamp(eval_start)]
+    miss_plus_set = set(eval_cal_star[~oof_plus.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+    miss_pure_set = set(eval_cal_star[~oof_pure.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+    miss_d20_set = set(eval_cal_star[~oof_d20.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+    pre_missing_dates = sorted(miss_plus_set | miss_pure_set | miss_d20_set)
+
+    diag: dict[str, Any] = {}
+    oof_plus, oof_pure, oof_d20 = _fill_star_oof_missing_dates(
+        cal,
+        star_cols,
+        oof_plus,
+        oof_pure,
+        oof_d20,
+        mom60_sh_all,
+        score_live_fn,
+        eval_start=eval_start,
+        allow_d20_mom60_fallback=allow_d20_mom60_fallback,
+        d20_model_available=d20_model_available,
+        diag_out=diag,
+        first_valid_live_score_date=first_valid_live_score_date,
+    )
+
+    d20_fallback_set = set(diag.get("d20_fallback_dates") or [])
+    if pre_missing_dates:
+        new_rows: list[pd.DataFrame] = []
+        for dt_ts in pre_missing_dates:
+            dt_str = dt_ts.strftime("%Y-%m-%d")
+            plus_vals = (
+                oof_plus.loc[dt_ts, star_cols].to_numpy(dtype=np.float32)
+                if dt_ts in miss_plus_set
+                else np.full(len(star_cols), np.nan, dtype=np.float32)
+            )
+            pure_vals = (
+                oof_pure.loc[dt_ts, star_cols].to_numpy(dtype=np.float32)
+                if dt_ts in miss_pure_set
+                else np.full(len(star_cols), np.nan, dtype=np.float32)
+            )
+            # NEVER freeze rule-proxy mom60_sh scores into the model ledger!
+            d20_vals = (
+                oof_d20.loc[dt_ts, star_cols].to_numpy(dtype=np.float32)
+                if (dt_ts in miss_d20_set and dt_str not in d20_fallback_set)
+                else np.full(len(star_cols), np.nan, dtype=np.float32)
+            )
+            df_d = pd.DataFrame(
+                {
+                    "date": dt_ts,
+                    "code": star_cols,
+                    "star_plus_5d": plus_vals,
+                    "dual20_pure_5d": pure_vals,
+                    "dual20_plus_20d": d20_vals,
+                }
+            )
+            if df_d[["star_plus_5d", "dual20_pure_5d", "dual20_plus_20d"]].notna().any().any():
+                new_rows.append(df_d)
+        if new_rows:
+            _persist_live_star_c3_preds(pd.concat(new_rows, ignore_index=True), hub_root=hub_root, allow_overwrite=False)
+
+    return oof_plus, oof_pure, oof_d20, diag
 
 
 def export_star_c3_k6_catalyst_etf(
@@ -780,59 +889,31 @@ def export_star_c3_k6_catalyst_etf(
     oof_d20 = _load_oof_pkl("pred_lgb_dual20_plus_20d.pkl")
     oof_pure = _load_oof_pkl("pred_lgb_dual20_pure_5d.pkl")
 
-    # Append-Only anti-backfill: overlay frozen historical live STAR C3 predictions FIRST so retrains never rewrite past live scores
-    frozen_c3_path = Path(hub_root).expanduser() / "models" / "star_c3_live" / "live_star_c3_preds.parquet"
-    if frozen_c3_path.is_file():
-        f_df = pd.read_parquet(frozen_c3_path)
-        f_df["date"] = pd.to_datetime(f_df["date"]).dt.tz_localize(None)
-        for col_name, target_df in (("star_plus_5d", oof_plus), ("dual20_pure_5d", oof_pure), ("dual20_plus_20d", oof_d20)):
-            if col_name in f_df.columns:
-                piv = f_df.pivot_table(index="date", columns="code", values=col_name, aggfunc="first").reindex(
-                    index=cal, columns=codes
-                ).astype("float32")
-                target_df.update(piv, overwrite=False)
-
     s_meta: dict[str, Any] = {}
     if (DEFAULT_STAR_MODELS_DIR / "model_meta.json").is_file():
         s_meta = json.loads((DEFAULT_STAR_MODELS_DIR / "model_meta.json").read_text(encoding="utf-8"))
-    star_live_diag: dict[str, Any] = {}
     min_safe_star_dt = resolve_first_valid_live_score_date(s_meta)
-    eval_cal_star = cal[cal >= pd.Timestamp("2023-01-03")]
-    pre_missing_dates = sorted(
-        set(eval_cal_star[~oof_plus.loc[eval_cal_star, star_cols].notna().any(axis=1)])
-        | set(eval_cal_star[~oof_pure.loc[eval_cal_star, star_cols].notna().any(axis=1)])
-        | set(eval_cal_star[~oof_d20.loc[eval_cal_star, star_cols].notna().any(axis=1)])
+    d20_installed = (
+        (DEFAULT_STAR_MODELS_DIR / "lgb_dual20_plus_20d.txt").is_file()
+        and (DEFAULT_STAR_MODELS_DIR / "lgb_dual20_plus_20d_features.json").is_file()
     )
 
     mom60_sh_all = (fw["roc_60"] / (fw["vol20"] * math.sqrt(252.0) + 0.05)).astype("float32")
-    oof_plus, oof_pure, oof_d20 = _fill_star_oof_missing_dates(
-        cal,
-        star_cols,
-        oof_plus,
-        oof_pure,
-        oof_d20,
-        mom60_sh_all,
-        lambda dts, cols: _score_live_star_boosters_3way_from_hub(dts, cols, hub_root=hub_root),
+    oof_plus, oof_pure, oof_d20, star_live_diag = _resolve_star_c3_oof_with_ledger(
+        cal=cal,
+        codes=codes,
+        star_cols=star_cols,
+        oof_plus=oof_plus,
+        oof_pure=oof_pure,
+        oof_d20=oof_d20,
+        mom60_sh_all=mom60_sh_all,
+        score_live_fn=lambda dts, cols: _score_live_star_boosters_3way_from_hub(dts, cols, hub_root=hub_root),
+        hub_root=hub_root,
+        d20_model_available=d20_installed,
         eval_start="2023-01-03",
         allow_d20_mom60_fallback=True,
-        diag_out=star_live_diag,
         first_valid_live_score_date=min_safe_star_dt,
     )
-    if pre_missing_dates:
-        new_rows: list[pd.DataFrame] = []
-        for dt_ts in pre_missing_dates:
-            df_d = pd.DataFrame(
-                {
-                    "date": dt_ts,
-                    "code": star_cols,
-                    "star_plus_5d": oof_plus.loc[dt_ts, star_cols].to_numpy(dtype=np.float32),
-                    "dual20_pure_5d": oof_pure.loc[dt_ts, star_cols].to_numpy(dtype=np.float32),
-                    "dual20_plus_20d": oof_d20.loc[dt_ts, star_cols].to_numpy(dtype=np.float32),
-                }
-            )
-            new_rows.append(df_d)
-        if new_rows:
-            _persist_live_star_c3_preds(pd.concat(new_rows, ignore_index=True), hub_root=hub_root, allow_overwrite=False)
 
     p1 = cs_rank_pct(oof_plus, star_liq30)
     p2 = cs_rank_pct(oof_d20, star_liq30)

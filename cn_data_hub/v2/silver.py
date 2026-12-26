@@ -44,6 +44,8 @@ from .contract import (
     CBOND_BAR_COLUMNS,
     CBOND_BAR_SCHEMA,
     DEFAULT_HOT_YEAR,
+    default_hot_year,
+    read_year_shards_dedup_arrow,
     DEFAULT_SILVER_DIR,
     EQUITY_BAR_SCHEMA,
     ETF_BAR_SCHEMA,
@@ -1091,7 +1093,7 @@ def _append_etfs_unlocked(
     end_dt: str,
     *,
     etf_codes: Sequence[str] | None = None,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
 ) -> dict[str, Any]:
     """Incrementally append ETF daily bars strictly ``> etf_last_date`` into ``silver/bars_1d/etfs/`` (caller holds StoreLock)."""
     etf_dir = sdir / SILVER_DOMAIN_RELPATHS["etfs"]
@@ -1107,9 +1109,8 @@ def _append_etfs_unlocked(
             "warnings": etf_warnings,
         }
 
-    tail_shards = shards[-2:] if len(shards) >= 2 else shards[-1:]
-    tail_dfs = [pq.read_table(p).to_pandas() for p in tail_shards]
-    tail_df = pd.concat(tail_dfs, ignore_index=True)
+    tail_shards = shards[-3:] if len(shards) >= 3 else shards
+    tail_df = read_year_shards_dedup_arrow(tail_shards).to_pandas()
     tail_df["date"] = pd.to_datetime(tail_df["date"]).dt.tz_localize(None)
     tail_df = tail_df.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
 
@@ -1308,12 +1309,13 @@ def _append_etfs_unlocked(
     add_years = add_etf_df["date"].dt.year
     touched_etf_shards: list[str] = []
 
+    eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(sdir.parent if sdir.name == "silver" else sdir)
     for yr in sorted(add_years.unique().tolist()):
-        if int(yr) < int(hot_year):
+        if int(yr) < int(eff_hot_year):
             raise RuntimeError(
-                f"Invariant I1 violation blocked on ETFs: attempted to append year={yr} into frozen cold era (< {hot_year})"
+                f"Invariant I1 violation blocked on ETFs: attempted to append year={yr} into frozen cold era (< {eff_hot_year})"
             )
-        fn = shard_filename(int(yr), hot_year=hot_year)
+        fn = shard_filename(int(yr), hot_year=eff_hot_year)
         shard_path = etf_dir / fn
         sub_add = add_etf_df.loc[add_years == yr].reset_index(drop=True)
         add_tbl = pa.Table.from_pandas(sub_add, schema=ETF_BAR_SCHEMA, preserve_index=False)
@@ -1351,15 +1353,16 @@ def append_daily_etfs(
     silver_dir: Path | str = DEFAULT_SILVER_DIR,
     target_date: str | None = None,
     etf_codes: Sequence[str] | None = None,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
     lock_timeout_sec: float = 300.0,
 ) -> dict[str, Any]:
     """Incrementally append daily ETF bars strictly ``> last_date`` into ``silver/bars_1d/etfs/`` under ``StoreLock``."""
     sdir = Path(silver_dir).expanduser()
     hub_chain = chain if chain is not None else ProviderChain.default()
     end_dt = target_date or hub_chain._now().date().isoformat()
+    eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(sdir.parent if sdir.name == "silver" else sdir)
     with hub_io.StoreLock(sdir, timeout_sec=lock_timeout_sec):
-        return _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=hot_year)
+        return _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=eff_hot_year)
 
 
 def append_daily_equities(
@@ -1369,7 +1372,7 @@ def append_daily_equities(
     target_date: str | None = None,
     codes: Sequence[str] | None = None,
     etf_codes: Sequence[str] | None = None,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
     lock_timeout_sec: float = 300.0,
     quote_supplement: Mapping[str, Mapping[str, Any]] | None = None,
     append_benchmarks: bool = True,
@@ -1397,9 +1400,8 @@ def append_daily_equities(
             raise FileNotFoundError(f"No existing equity shards found in {eq_dir}; run bootstrap_equities_silver first")
 
         # Read trailing shard(s) to determine last_date and per-code anchors
-        tail_shards = shards[-2:] if len(shards) >= 2 else shards[-1:]
-        tail_dfs = [pq.read_table(p).to_pandas() for p in tail_shards]
-        tail_df = pd.concat(tail_dfs, ignore_index=True)
+        tail_shards = shards[-3:] if len(shards) >= 3 else shards
+        tail_df = read_year_shards_dedup_arrow(tail_shards).to_pandas()
         tail_df["date"] = pd.to_datetime(tail_df["date"]).dt.tz_localize(None)
         tail_df = tail_df.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
 
@@ -1720,6 +1722,7 @@ def append_daily_equities(
                         prev_ac = ac_val
                         prev_af = af_val
 
+        eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(sdir.parent if sdir.name == "silver" else sdir)
         eq_appended_dates: list[str] = []
         eq_appended_rows = 0
         if new_records:
@@ -1727,11 +1730,11 @@ def append_daily_equities(
             add_years = add_df["date"].dt.year
 
             for yr in sorted(add_years.unique().tolist()):
-                if int(yr) < int(hot_year):
+                if int(yr) < int(eff_hot_year):
                     raise RuntimeError(
-                        f"Invariant I1 violation blocked: attempted to append year={yr} into frozen cold era (< {hot_year})"
+                        f"Invariant I1 violation blocked: attempted to append year={yr} into frozen cold era (< {eff_hot_year})"
                     )
-                fn = shard_filename(int(yr), hot_year=hot_year)
+                fn = shard_filename(int(yr), hot_year=eff_hot_year)
                 shard_path = eq_dir / fn
                 sub_add = add_df.loc[add_years == yr].reset_index(drop=True)
                 add_tbl = pa.Table.from_pandas(sub_add, schema=EQUITY_BAR_SCHEMA, preserve_index=False)
@@ -1765,7 +1768,7 @@ def append_daily_equities(
             "warnings": [],
         }
         if append_etfs:
-            etf_res = _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=hot_year)
+            etf_res = _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=eff_hot_year)
             warnings_out.extend(etf_res.get("warnings") or [])
 
         # Optional benchmark append (runs even when equities was already caught up to end_dt!)
@@ -1814,7 +1817,7 @@ def update_daily_silver(
     target_date: str | None = None,
     codes: Sequence[str] | None = None,
     etf_codes: Sequence[str] | None = None,
-    hot_year: int = DEFAULT_HOT_YEAR,
+    hot_year: int | None = None,
     lock_timeout_sec: float = 300.0,
     quote_supplement: Mapping[str, Mapping[str, Any]] | None = None,
     append_benchmarks: bool = True,

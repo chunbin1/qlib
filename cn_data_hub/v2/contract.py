@@ -56,14 +56,21 @@ def default_hot_year(
         return now_yr
     root = Path(hub_root).expanduser()
     max_cold_yr: int | None = None
-    eq_dir = root / "silver" / SILVER_DOMAIN_RELPATHS["equities"]
-    if eq_dir.is_dir():
-        for p in eq_dir.glob("year=*.parquet"):
+    for cand_dir in (
+        root / "silver" / SILVER_DOMAIN_RELPATHS["equities"],
+        root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH,
+        root / "features" / "fg_price_vol",
+    ):
+        if not cand_dir.is_dir():
+            continue
+        for p in cand_dir.glob("year=*.parquet"):
             parsed = parse_shard_year(p)
             if parsed is not None and not parsed[1]:
                 yr = parsed[0]
                 if max_cold_yr is None or yr > max_cold_yr:
                     max_cold_yr = yr
+        if max_cold_yr is not None:
+            break
     manifest_hot_yr: int | None = None
     mpath = root / "manifests" / "manifest.json"
     if mpath.is_file():

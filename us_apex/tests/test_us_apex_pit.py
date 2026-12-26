@@ -169,11 +169,27 @@ def test_merge_predictions_preserves_ablation_when_missing() -> None:
         "pred_nofb_mono": [np.nan, np.nan],
         "pred_no5m_mono": [np.nan, 0.33],
     })
+    # Default Append-Only mode preserves frozen historical score on overlapping date
+    merged_append_only = dr._merge_predictions(
+        old_df,
+        new_df,
+        keep_cols=["date", "symbol", "pred_lgb_mono", "pred_nofb_mono", "pred_no5m_mono"],
+        preserve_nonnull_cols=("pred_nofb_mono", "pred_no5m_mono"),
+    )
+    row_02_ao = merged_append_only[merged_append_only["date"] == pd.Timestamp("2026-07-02")].iloc[0]
+    assert np.isclose(row_02_ao["pred_lgb_mono"], 0.2)
+    assert np.isclose(row_02_ao["pred_nofb_mono"], 0.22)
+    assert np.isclose(row_02_ao["pred_no5m_mono"], 0.23)
+    row_03_ao = merged_append_only[merged_append_only["date"] == pd.Timestamp("2026-07-03")].iloc[0]
+    assert np.isclose(row_03_ao["pred_no5m_mono"], 0.33)
+
+    # Explicit allow_overwrite=True updates overlapping primary pred while preserving non-null ablations
     merged = dr._merge_predictions(
         old_df,
         new_df,
         keep_cols=["date", "symbol", "pred_lgb_mono", "pred_nofb_mono", "pred_no5m_mono"],
         preserve_nonnull_cols=("pred_nofb_mono", "pred_no5m_mono"),
+        allow_overwrite=True,
     )
     row_02 = merged[merged["date"] == pd.Timestamp("2026-07-02")].iloc[0]
     assert np.isclose(row_02["pred_lgb_mono"], 0.25)

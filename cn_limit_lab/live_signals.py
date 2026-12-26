@@ -42,8 +42,6 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
-import pandas as pd
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MICRO_DIR = REPO_ROOT / "cn_limit_lab" / "micro_limit"
 CATALYST_DIR = REPO_ROOT / "cn_limit_lab" / "catalyst"
@@ -124,8 +122,11 @@ __all__ = [
     "_format_dual_metrics",
     "_opt_finite_round",
     "_persist_live_focal_preds",
+    "_persist_live_star_c3_preds",
     "_resolve_trades_payload_for_write",
     "_score_live_star_boosters_from_hub",
+    "resolve_first_valid_live_score_date",
+    "resolve_summary_window",
     "_write_strategy_outputs",
     "blend_m2_microsoft_signal",
     "build_m2_zero_ml_5m_composite",

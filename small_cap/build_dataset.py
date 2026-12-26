@@ -32,7 +32,6 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import pandas as pd
 import requests
-from tqdm import tqdm
 
 QLIB_DIR = Path("/Users/lee/.qlib/qlib_data/cn_data_full")
 CACHE_DIR = QLIB_DIR / "small_cap_cache"
@@ -318,7 +317,6 @@ def step_panels(univ: pd.DataFrame, cal: pd.DatetimeIndex) -> None:
 
     PANELS_DIR.mkdir(parents=True, exist_ok=True)
     codes = univ["code"].tolist()
-    code_set = set(codes)
 
     print("[panels] 1/5 Loading Tencent daily raw chunks...")
     chunk_files = sorted(TX_CHUNKS_DIR.glob("batch_*.parquet"))

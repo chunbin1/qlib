@@ -40,7 +40,6 @@ for _p in (_QLIB_ROOT, _MICRO_DIR, _CAT_DIR, _T0_DIR):
 
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.micro_limit.hub_v2_loader import (
-    DEFAULT_DEFENSIVE_ETFS,
     load_fast_market_store_from_hub,
 )
 from cn_limit_lab.micro_limit.micro_limit_engine import (
@@ -52,8 +51,6 @@ from cn_limit_lab.micro_limit.micro_limit_engine import (
     build_pure_panel_factors,
     calc_buy_lot_qty,
     calc_sell_lot_qty,
-    cs_rank_pct_np,
-    cs_zscore_np,
     precompute_daily_orders,
 )
 

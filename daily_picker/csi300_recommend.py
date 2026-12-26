@@ -28,6 +28,7 @@ import pickle
 import sys
 import warnings
 from pathlib import Path
+from typing import Any
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -44,7 +45,6 @@ import torch
 from cn_data_hub import codes as hub_codes
 from cn_data_hub.chain import ProviderChain
 from cn_data_hub.pipelines.csi300_csv import (
-    load_local_active_constituents as _load_local_active_constituents,
     update_csi300_store,
 )
 
@@ -727,7 +727,6 @@ def build_ranking_table(
     mkt_stats: dict[str, dict],
     blend: str = "zscore70",
 ) -> tuple[pd.DataFrame, set[str], str, str]:
-    rows: dict[str, dict] = {}
     has_both = "transformer" in preds and "lightgbm" in preds
 
     def _compute_day_scores(dt_str: str) -> pd.DataFrame:

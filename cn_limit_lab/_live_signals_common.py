@@ -1,6 +1,7 @@
 """Shared constants, strategy specs, and security helpers for `cn_limit_lab.live_signals`."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import math
 import os
@@ -283,13 +284,25 @@ def resolve_first_valid_live_score_date(
                 ts = pd.to_datetime(val, errors="coerce")
                 if pd.notna(ts):
                     return pd.Timestamp(ts).tz_localize(None)
+    candidates: list[pd.Timestamp] = []
     valid_end = meta.get("valid_end") or (splits.get("valid_end") if isinstance(splits, dict) else None)
     if valid_end:
         ve_ts = pd.to_datetime(valid_end, errors="coerce")
         if pd.notna(ve_ts):
-            purge = int(meta.get("purge_days", default_purge_calendar_days) or default_purge_calendar_days)
-            return pd.Timestamp(ve_ts).tz_localize(None) + pd.Timedelta(days=max(1, purge))
-    return None
+            if meta.get("purge_trading_days") is not None:
+                ptd = int(meta["purge_trading_days"])
+                cal_pad = max(1, int(math.ceil(ptd * 7.0 / 5.0)))
+            else:
+                cal_pad = max(1, int(meta.get("purge_days", default_purge_calendar_days) or default_purge_calendar_days))
+            candidates.append(pd.Timestamp(ve_ts).tz_localize(None) + pd.Timedelta(days=cal_pad))
+    valid_end_20d = meta.get("valid_end_20d") or (splits.get("valid_end_20d") if isinstance(splits, dict) else None)
+    if valid_end_20d:
+        ve20_ts = pd.to_datetime(valid_end_20d, errors="coerce")
+        if pd.notna(ve20_ts):
+            ptd20 = int(meta.get("purge_trading_days_20d", 22) or 22)
+            cal_pad20 = max(1, int(math.ceil(ptd20 * 7.0 / 5.0)))
+            candidates.append(pd.Timestamp(ve20_ts).tz_localize(None) + pd.Timedelta(days=cal_pad20))
+    return max(candidates) if candidates else None
 
 
 def resolve_summary_window(

@@ -40,6 +40,7 @@ from .contract import (
     DEFAULT_FEATURES_DIR,
     DEFAULT_HOT_YEAR,
     default_hot_year,
+    read_year_shards_dedup_arrow,
     DEFAULT_HUB_ROOT,
     DEFAULT_SILVER_DIR,
     FEATURE_GROUP_DIRS,
@@ -1820,7 +1821,7 @@ def load_silver_window(
     proj_cols = [c for c in _REQUIRED_SILVER_BAR_COLS if c in avail_names]
     date_type = dset.schema.field("date").type
     flt = build_date_filter(start=start_date, end=end_date, col="date", field_type=date_type)
-    tbl = dset.to_table(columns=proj_cols, filter=flt)
+    tbl = read_year_shards_dedup_arrow(shard_paths, columns=proj_cols, flt=flt)
     if tbl.num_rows == 0:
         raise ValueError(f"Silver equity shards in {eq_dir} contain 0 rows for [{start_date}, {end_date}]")
 

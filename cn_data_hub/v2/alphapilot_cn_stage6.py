@@ -58,11 +58,6 @@ from cn_data_hub.v2.contract import SILVER_CSI300_INTERVALS_RELPATH
 from cn_data_hub.v2.query import HubStore
 from cn_data_hub.v2._alphapilot_cn_stage6_dyn_audit import (
     DUAL_CUTOFF_DATES,
-    DYN_ANCHOR_STEP_TD,
-    DYN_KNN_K,
-    DYN_MAX_CLUSTER_SIZE,
-    DYN_MIN_CLUSTER_SIZE,
-    DYN_MIN_HISTORY_TD,
     FG_DYN_CLUSTER_CN_COLS,
     FWL_CONTROL_COLS,
     IS_END_DATE,

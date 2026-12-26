@@ -25,7 +25,6 @@ Standalone script (requires only numpy, pandas, pyarrow, scipy, torch) for seaml
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import math
 import os
@@ -1239,7 +1238,6 @@ def run_training_pipeline(
     # Pre-index rows
     row_t = df["datetime"].map(cal_map).to_numpy(dtype=np.int32)
     row_s = df["instrument"].map(stk_map).to_numpy(dtype=np.int32)
-    row_dates = df["datetime"].to_numpy()
 
     x_raw_all = df[feature_cols].to_numpy(dtype=np.float32)
 

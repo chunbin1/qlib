@@ -44,7 +44,6 @@ import requests
 from cn_data_hub.io import StoreLock, load_json, save_json_atomic
 from cn_data_hub.v2.contract import (
     DEFAULT_GDRIVE_FOLDER_NAME,
-    DEFAULT_HOT_YEAR,
     default_hot_year,
     DEFAULT_HUB_ROOT as _CONTRACT_HUB_ROOT,
     FEATURE_GROUP_ALIASES,
@@ -160,9 +159,14 @@ def compute_sha256(path: Path | str, *, chunk_size: int = 1024 * 1024) -> str:
     return compute_file_sha256(path, chunk_size=chunk_size)
 
 
-def classify_cold_or_hot(rel_path: str, *, hot_year: int | None = None) -> str:
+def classify_cold_or_hot(
+    rel_path: str,
+    *,
+    hot_year: int | None = None,
+    hub_root: Path | str | None = None,
+) -> str:
     """Classify a shard relative path as ``'cold'`` (frozen historical) or ``'hot'`` (mutable/YTD)."""
-    eff_hot_year = DEFAULT_HOT_YEAR if hot_year is None else int(hot_year)
+    eff_hot_year = default_hot_year(hub_root) if hot_year is None else int(hot_year)
     return classify_shard_tier(rel_path, hot_year=eff_hot_year)
 
 

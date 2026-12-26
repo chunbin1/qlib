@@ -130,24 +130,33 @@ def _merge_predictions(
     *,
     keep_cols: list[str],
     preserve_nonnull_cols: tuple[str, ...] = (),
+    allow_overwrite: bool = False,
 ) -> pd.DataFrame:
+    """Append-Only prediction merge (default keep='first' preserves frozen historical live scores)."""
     old = old_df.copy()
     new = new_df.copy()
     old["date"] = pd.to_datetime(old["date"])
     new["date"] = pd.to_datetime(new["date"])
-    if preserve_nonnull_cols:
-        old_idx = old.drop_duplicates(subset=["date", "symbol"], keep="last").set_index(["date", "symbol"])
-        new_idx = new.set_index(["date", "symbol"])
-        for col in preserve_nonnull_cols:
-            if col in new_idx.columns and col in old_idx.columns:
-                missing = new_idx[col].isna()
-                if missing.any():
-                    new_idx.loc[missing, col] = old_idx[col].reindex(new_idx.index[missing])
-        new = new_idx.reset_index()
-    min_new_date = new["date"].min()
-    head = old[old["date"] < min_new_date]
-    merged = pd.concat([head, new], ignore_index=True)
-    merged = merged.sort_values(["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="last")
+    if new.empty:
+        merged = old.sort_values(["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="first")
+    elif allow_overwrite:
+        if preserve_nonnull_cols:
+            old_idx = old.drop_duplicates(subset=["date", "symbol"], keep="last").set_index(["date", "symbol"])
+            new_idx = new.set_index(["date", "symbol"])
+            for col in preserve_nonnull_cols:
+                if col in new_idx.columns and col in old_idx.columns:
+                    missing = new_idx[col].isna()
+                    if missing.any():
+                        new_idx.loc[missing, col] = old_idx[col].reindex(new_idx.index[missing])
+            new = new_idx.reset_index()
+        min_new_date = new["date"].min()
+        head = old[old["date"] < min_new_date]
+        merged = pd.concat([head, new], ignore_index=True)
+        merged = merged.sort_values(["date", "symbol"]).drop_duplicates(subset=["date", "symbol"], keep="last")
+    else:
+        # Append-Only: existing (date, symbol) rows are immutable; only truly new dates/rows append
+        merged = pd.concat([old, new], ignore_index=True)
+        merged = merged.drop_duplicates(subset=["date", "symbol"], keep="first").sort_values(["date", "symbol"])
     for c in keep_cols:
         if c not in merged.columns:
             merged[c] = float("nan")

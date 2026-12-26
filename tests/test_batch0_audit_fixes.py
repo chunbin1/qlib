@@ -23,8 +23,6 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -601,3 +599,361 @@ def test_stage6_forward_open_labels_do_not_jump_across_long_suspension() -> None
     assert pd.isna(row_b3["y_5d_open"])
     assert pd.isna(row_b3["y_10d_open"])
     assert pd.isna(row_b3["exit_dt_5d"])
+
+
+# ===========================================================================
+# CR #26 Regression Tests (Items 1-5)
+# ===========================================================================
+
+
+def test_cr26_item1_load_security_names_and_resolve_20d_live_boundary(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """CR #26 Item 1 & 4: load_security_names must not hit NameError on datetime, and 20d valid_end+purge is enforced."""
+    import pyarrow as pa
+    from cn_data_hub.v2.contract import ETF_BAR_SCHEMA, write_parquet_zstd_atomic
+    from cn_limit_lab._live_signals_common import (
+        load_security_names,
+        resolve_first_valid_live_score_date,
+    )
+
+    etf_dir = tmp_path / "silver" / "bars_1d" / "etfs"
+    etf_dir.mkdir(parents=True)
+    yr = pd.Timestamp.now().year
+    df_etf = pd.DataFrame(
+        {
+            "date": [pd.Timestamp(f"{yr}-01-05")],
+            "code": ["SH519999"],
+            "name": ["测试ETF"],
+            "category": ["cn_broad"],
+            "is_t0": [False],
+            "true_list_date": ["2020-01-01"],
+            "listed_days": [1000],
+            "raw_open": [1.0],
+            "raw_high": [1.05],
+            "raw_low": [0.98],
+            "raw_close": [1.02],
+            "raw_preclose": [1.0],
+            "adj_open": [1.0],
+            "adj_high": [1.05],
+            "adj_low": [0.98],
+            "adj_close": [1.02],
+            "adj_factor": [1.0],
+            "vol_shares": [100000.0],
+            "amount_yuan": [102000.0],
+            "limit_up_open": [False],
+            "limit_down_open": [False],
+        }
+    )
+    write_parquet_zstd_atomic(
+        pa.Table.from_pandas(df_etf, schema=ETF_BAR_SCHEMA, preserve_index=False),
+        etf_dir / f"year={yr}_ytd.parquet",
+        schema=ETF_BAR_SCHEMA,
+    )
+
+    names = load_security_names(hub_root=tmp_path)
+    err = capsys.readouterr().err
+    assert "NameError" not in err
+    assert names.get("SH519999") == "测试ETF"
+
+    meta_5d_only = {"valid_end": "2026-10-15", "purge_trading_days": 5}
+    d_5d = resolve_first_valid_live_score_date(meta_5d_only)
+    assert d_5d == pd.Timestamp("2026-10-22")  # 2026-10-15 + ceil(5 * 7 / 5) = +7d
+
+    meta_with_20d = {
+        "valid_end": "2026-10-15",
+        "purge_trading_days": 5,
+        "valid_end_20d": "2026-10-19",
+        "purge_trading_days_20d": 20,
+    }
+    d_20d = resolve_first_valid_live_score_date(meta_with_20d)
+    assert d_20d == pd.Timestamp("2026-11-16")  # max(10-22, 10-19 + 28d)
+
+
+def test_cr26_item2_star_c3_20d_model_invocation_and_no_mom60_freeze(tmp_path: Path) -> None:
+    """CR #26 Item 2: never freeze mom60_sh into ledger; invoke 20d live model even when 5d is complete."""
+    from cn_limit_lab._live_signals_macro_star import _resolve_star_c3_oof_with_ledger
+
+    cal = pd.bdate_range("2026-12-21", periods=3)
+    codes = ["SH688001", "SH688002"]
+    mom60 = pd.DataFrame([[0.11, 0.22], [0.12, 0.23], [0.13, 0.24]], index=cal, columns=codes, dtype="float32")
+
+    def _base_oof() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        p = pd.DataFrame(np.nan, index=cal, columns=codes, dtype="float32")
+        q = pd.DataFrame(np.nan, index=cal, columns=codes, dtype="float32")
+        d = pd.DataFrame(np.nan, index=cal, columns=codes, dtype="float32")
+        # First 2 days are OOF; last day cal[2] is live
+        p.iloc[:2] = [[1.0, 2.0], [1.1, 2.1]]
+        q.iloc[:2] = [[0.5, 0.6], [0.55, 0.65]]
+        d.iloc[:2] = [[0.8, 0.9], [0.85, 0.95]]
+        return p, q, d
+
+    # Run 1: no 20d model installed -> 5d scored & frozen, 20d degrades to mom60 in-memory ONLY (NaN in ledger)
+    calls_1: list[list[pd.Timestamp]] = []
+
+    def score_5d_only(dts: list[pd.Timestamp], cols: list[str]):
+        calls_1.append(list(dts))
+        lp = pd.DataFrame([[3.1, 3.2]], index=dts, columns=cols, dtype="float32")
+        lq = pd.DataFrame([[4.1, 4.2]], index=dts, columns=cols, dtype="float32")
+        return lp, lq
+
+    p1, q1, d1, diag1 = _resolve_star_c3_oof_with_ledger(
+        cal=cal,
+        codes=codes,
+        star_cols=codes,
+        oof_plus=_base_oof()[0],
+        oof_pure=_base_oof()[1],
+        oof_d20=_base_oof()[2],
+        mom60_sh_all=mom60,
+        score_live_fn=score_5d_only,
+        hub_root=tmp_path,
+        d20_model_available=False,
+        eval_start=str(cal[0].date()),
+    )
+    assert calls_1 == [[cal[2]]]
+    assert diag1.get("degraded") is True
+    assert float(p1.loc[cal[2], "SH688001"]) == pytest.approx(3.1)
+    assert float(d1.loc[cal[2], "SH688001"]) == pytest.approx(0.13)  # in-memory mom60 fallback
+    ledger_p = tmp_path / "models" / "star_c3_live" / "live_star_c3_preds.parquet"
+    led1 = pd.read_parquet(ledger_p)
+    assert led1["dual20_plus_20d"].isna().all()  # NEVER froze mom60_sh!
+
+    # Run 2: still no 20d model -> 5d served from frozen ledger without calling score_live_fn, STILL degraded=True
+    calls_2: list[list[pd.Timestamp]] = []
+    p2, q2, d2, diag2 = _resolve_star_c3_oof_with_ledger(
+        cal=cal,
+        codes=codes,
+        star_cols=codes,
+        oof_plus=_base_oof()[0],
+        oof_pure=_base_oof()[1],
+        oof_d20=_base_oof()[2],
+        mom60_sh_all=mom60,
+        score_live_fn=lambda dts, cols: (calls_2.append(list(dts)) or score_5d_only(dts, cols)),
+        hub_root=tmp_path,
+        d20_model_available=False,
+        eval_start=str(cal[0].date()),
+    )
+    assert calls_2 == []  # 5d already frozen; no redundant 5d inference
+    assert diag2.get("degraded") is True  # degradation is NOT masked on Run 2!
+    assert float(p2.loc[cal[2], "SH688001"]) == pytest.approx(3.1)
+
+    # Run 3: real 20d model installed -> score_live_fn IS invoked despite 5d being complete,
+    # authentic 20d fills NaN slots, and frozen 5d scores stay immutable!
+    calls_3: list[list[pd.Timestamp]] = []
+
+    def score_with_20d(dts: list[pd.Timestamp], cols: list[str]):
+        calls_3.append(list(dts))
+        lp = pd.DataFrame([[99.0, 99.0]], index=dts, columns=cols, dtype="float32")  # attempt overwrite
+        lq = pd.DataFrame([[88.0, 88.0]], index=dts, columns=cols, dtype="float32")
+        ld = pd.DataFrame([[7.7, 7.8]], index=dts, columns=cols, dtype="float32")
+        return lp, lq, ld
+
+    p3, q3, d3, diag3 = _resolve_star_c3_oof_with_ledger(
+        cal=cal,
+        codes=codes,
+        star_cols=codes,
+        oof_plus=_base_oof()[0],
+        oof_pure=_base_oof()[1],
+        oof_d20=_base_oof()[2],
+        mom60_sh_all=mom60,
+        score_live_fn=score_with_20d,
+        hub_root=tmp_path,
+        d20_model_available=True,
+        eval_start=str(cal[0].date()),
+    )
+    assert calls_3 == [[cal[2]]]
+    assert not diag3.get("degraded")
+    assert float(d3.loc[cal[2], "SH688001"]) == pytest.approx(7.7)
+    led3 = pd.read_parquet(ledger_p)
+    row_001 = led3[(pd.to_datetime(led3["date"]) == cal[2]) & (led3["code"] == "SH688001")].iloc[0]
+    assert float(row_001["star_plus_5d"]) == pytest.approx(3.1)  # frozen 5d untouched!
+    assert float(row_001["dual20_plus_20d"]) == pytest.approx(7.7)  # authentic 20d persisted!
+
+
+def test_cr26_item3_hub_v2_2027_unsealed_ytd_rollover_and_load_silver_window_dedup(tmp_path: Path) -> None:
+    """CR #26 Item 3: 2027-01-04 unsealed 2026_ytd rollover preserves 2026 history, enforces I1, and dedups load_silver_window."""
+    import pyarrow as pa
+    from cn_data_hub.v2.contract import (
+        EQUITY_BAR_SCHEMA,
+        default_hot_year,
+        write_parquet_zstd_atomic,
+    )
+    from cn_data_hub.v2.features import load_silver_window
+    from cn_data_hub.v2.micro_5m import (
+        SILVER_MICRO_5M_DAILY_COLS,
+        SILVER_MICRO_5M_DAILY_SCHEMA,
+        update_daily_micro_5m,
+    )
+
+    def _micro_row(dt_str: str, code: str = "SH600001", val: float = 1.0) -> dict:
+        row = {c: np.float32(val) for c in SILVER_MICRO_5M_DAILY_COLS if c not in ("date", "code")}
+        row["date"] = pd.Timestamp(dt_str)
+        row["code"] = code
+        return row
+
+    m5_dir = tmp_path / "silver" / "micro_5m_daily"
+    m5_dir.mkdir(parents=True)
+    # Cold 2025 + unsealed hot 2026_ytd
+    write_parquet_zstd_atomic(
+        pa.Table.from_pandas(pd.DataFrame([_micro_row("2025-12-30", val=0.5)]), schema=SILVER_MICRO_5M_DAILY_SCHEMA, preserve_index=False),
+        m5_dir / "year=2025.parquet",
+        schema=SILVER_MICRO_5M_DAILY_SCHEMA,
+    )
+    write_parquet_zstd_atomic(
+        pa.Table.from_pandas(pd.DataFrame([_micro_row("2026-12-30", val=1.0)]), schema=SILVER_MICRO_5M_DAILY_SCHEMA, preserve_index=False),
+        m5_dir / "year=2026_ytd.parquet",
+        schema=SILVER_MICRO_5M_DAILY_SCHEMA,
+    )
+
+    # Even if calendar is in 2027+, unsealed 2026_ytd keeps default_hot_year == 2026!
+    assert default_hot_year(tmp_path) == 2026
+
+    # Append 2026-12-31 + 2027-01-04 with hot_year=None -> MUST append into 2026_ytd & create 2027_ytd, NEVER 1-day 2026.parquet!
+    new_daily = pd.DataFrame([_micro_row("2026-12-31", val=2.0), _micro_row("2027-01-04", val=3.0)])
+    res = update_daily_micro_5m(
+        tmp_path,
+        target_date=["2026-12-31", "2027-01-04"],
+        bars_5m_df=pd.DataFrame(),
+        _precomputed_daily=new_daily,
+        hot_year=None,
+    )
+    assert res["ok"] is True
+    assert not (m5_dir / "year=2026.parquet").exists()
+    assert (m5_dir / "year=2026_ytd.parquet").is_file()
+    assert (m5_dir / "year=2027_ytd.parquet").is_file()
+    df_2026 = pd.read_parquet(m5_dir / "year=2026_ytd.parquet")
+    assert sorted(pd.to_datetime(df_2026["date"]).dt.strftime("%Y-%m-%d").tolist()) == ["2026-12-30", "2026-12-31"]
+
+    # Invariant I1: appending sealed cold year 2025 must raise RuntimeError
+    with pytest.raises(RuntimeError, match="Invariant I1"):
+        update_daily_micro_5m(
+            tmp_path,
+            target_date="2025-12-31",
+            bars_5m_df=pd.DataFrame(),
+            _precomputed_daily=pd.DataFrame([_micro_row("2025-12-31", val=9.0)]),
+            hot_year=None,
+        )
+
+    # load_silver_window must deduplicate dual shards (cold priority + _ytd strictly > max_cold_date)
+    eq_dir = tmp_path / "silver" / "bars_1d" / "equities"
+    eq_dir.mkdir(parents=True)
+
+    def _eq_row(dt_str: str, close: float) -> dict:
+        return {
+            "date": pd.Timestamp(dt_str),
+            "code": "SH600001",
+            "board": "main",
+            "raw_open": close,
+            "raw_high": close,
+            "raw_low": close,
+            "raw_close": close,
+            "adj_open": close,
+            "adj_close": close,
+            "adj_factor": 1.0,
+            "vol_shares": 10000.0,
+            "amount_yuan": close * 10000.0,
+            "turn_pct": 1.0,
+            "float_shares": 1e8,
+            "circ_mv": 1e9,
+            "listed_days": 500,
+            "is_st": False,
+            "limit_up_open": False,
+            "limit_down_open": False,
+            "limit_up_close": False,
+            "limit_down_close": False,
+            "industry_id": 1,
+            "exact_pit_fin_risk": False,
+        }
+
+    write_parquet_zstd_atomic(
+        pa.Table.from_pandas(pd.DataFrame([_eq_row("2026-01-05", 10.0)]), schema=EQUITY_BAR_SCHEMA, preserve_index=False),
+        eq_dir / "year=2026.parquet",
+        schema=EQUITY_BAR_SCHEMA,
+    )
+    write_parquet_zstd_atomic(
+        pa.Table.from_pandas(
+            pd.DataFrame([_eq_row("2026-01-05", 99.0), _eq_row("2026-01-06", 11.0)]),
+            schema=EQUITY_BAR_SCHEMA,
+            preserve_index=False,
+        ),
+        eq_dir / "year=2026_ytd.parquet",
+        schema=EQUITY_BAR_SCHEMA,
+    )
+    win = load_silver_window(tmp_path / "silver", start_date="2026-01-01", end_date="2026-01-10")
+    rc = win["raw_close"]
+    assert list(rc.index.strftime("%Y-%m-%d")) == ["2026-01-05", "2026-01-06"]
+    assert float(rc.loc[pd.Timestamp("2026-01-05"), "SH600001"]) == pytest.approx(10.0)  # cold shard wins on overlap!
+    assert float(rc.loc[pd.Timestamp("2026-01-06"), "SH600001"]) == pytest.approx(11.0)
+
+
+def test_cr26_item4_centurion_train_end_daily_anti_backfill_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CR #26 Item 4: Centurion run_post_close blocks H=5 inference for dates <= train_end_daily."""
+    from us_centurion import daily_refresh as cdr
+
+    cache_dir = tmp_path / "centurion_cache"
+    models_dir = tmp_path / "centurion_models"
+    apex_dir = tmp_path / "apex_cache"
+    cache_dir.mkdir(parents=True)
+    models_dir.mkdir(parents=True)
+    apex_dir.mkdir(parents=True)
+
+    (models_dir / "centurion_live_meta.json").write_text(
+        json.dumps({"train_end_daily": "2026-12-20", "feats_h5": ["ret_20d"]}), encoding="utf-8"
+    )
+    pd.DataFrame({"date": [pd.Timestamp("2026-12-18")], "symbol": ["AAPL"], "pred_short": [0.1]}).to_parquet(
+        cache_dir / "preds_short_wf.parquet", index=False
+    )
+    pd.DataFrame({"date": [pd.Timestamp("2026-12-19")], "symbol": ["AAPL"], "ret_20d": [0.02]}).to_parquet(
+        apex_dir / "us_apex_panel.parquet", index=False
+    )
+    pd.DataFrame({"date": [pd.Timestamp("2026-12-19")], "symbol": ["AAPL"], "pred_lgb_mono": [0.1], "pred_cat_mono": [0.1]}).to_parquet(
+        apex_dir / "pred_monotone_trees.parquet", index=False
+    )
+    pd.DataFrame({"date": [pd.Timestamp("2026-12-19")], "symbol": ["AAPL"], "pred_master_gate": [0.1]}).to_parquet(
+        apex_dir / "pred_master_gate.parquet", index=False
+    )
+
+    monkeypatch.setattr(cdr, "CACHE_DIR", cache_dir)
+    monkeypatch.setattr(cdr, "MODELS_DIR", models_dir)
+    monkeypatch.setattr(cdr, "APEX_CACHE", apex_dir)
+
+    with pytest.raises(ValueError, match="Anti-backfill hard guard"):
+        cdr.run_post_close(as_of="2026-12-20", skip_apex_refresh=True, allow_insample=False)
+
+
+def test_cr26_item5_stage6_track2_and_track3_exit_dt_secondary_purge() -> None:
+    """CR #26 Item 5: stage6 colab_trainer propagates exit_dt_{1d,5d,10d} into Track 2/3 & enforces secondary Purge."""
+    s6_path = REPO_ROOT / "cn_limit_lab" / "stage6" / "colab_trainer.py"
+    src = s6_path.read_text(encoding="utf-8")
+
+    # Verify Track 3 CSI300 panel merges exit_dt_1d & exit_dt_5d and passes explicit exit_col to _fit_lgb_cat_14f
+    assert '"exit_dt_1d", "exit_dt_5d"' in src
+    assert 'exit_col="exit_dt_1d"' in src
+    assert 'exit_col="exit_dt_5d"' in src
+    # Verify Track 2 Expert C (_fit_master_gate_5s) builds exit_grid_ns & enforces per-fold secondary purge
+    assert "exit_grid_ns" in src
+    assert "vl_tr_f = vl & (exit_grid_ns < va_s_ns)" in src
+    assert "vl_va_f = vl & (exit_grid_ns < te_s_ns)" in src
+
+    # Also verify compute_forward_open_labels_from_bars emits exact exit_dt_1d, exit_dt_5d, exit_dt_10d
+    s6_mod = _load_mod("stage6_ct_cr26_test", s6_path)
+    cal = pd.bdate_range("2026-01-05", periods=15)
+    eq = pd.DataFrame(
+        [
+            {
+                "date": dt,
+                "code": "SH600001",
+                "adj_open": 10.0 + 0.1 * i,
+                "raw_close": 10.0 + 0.1 * i,
+                "amount_yuan": 1e7,
+                "listed_days": 500,
+                "is_st": False,
+                "exact_pit_fin_risk": False,
+            }
+            for i, dt in enumerate(cal)
+        ]
+    )
+    out = s6_mod.compute_forward_open_labels_from_bars(eq)
+    r0 = out.iloc[0]
+    assert pd.Timestamp(r0["exit_dt_1d"]) == cal[2]
+    assert pd.Timestamp(r0["exit_dt_5d"]) == cal[6]
+    assert pd.Timestamp(r0["exit_dt_10d"]) == cal[11]
+

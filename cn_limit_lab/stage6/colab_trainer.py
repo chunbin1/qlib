@@ -558,6 +558,7 @@ def run_remote_stage6_training(
         tag: str,
         use_gpu_cat: bool = True,
         n_jobs: int = 8,
+        exit_col: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
         X_all = _cs_rank_01(df_sub, feat_cols)
         dts = df_sub["date"].to_numpy()
@@ -567,7 +568,9 @@ def run_remote_stage6_training(
         f_audit: list[dict[str, Any]] = []
 
         exit_col_name: str | None = None
-        if folds:
+        if exit_col is not None and exit_col in df_sub.columns:
+            exit_col_name = exit_col
+        elif folds:
             h_td = int(folds[0].get("label_horizon_td", 0))
             cand_exit = f"exit_dt_{h_td}d"
             if cand_exit in df_sub.columns:
@@ -844,7 +847,12 @@ def run_remote_stage6_training(
         A_grid_t = torch.from_numpy(A_grid).to(device)
         M_all_t = torch.from_numpy(M_all).to(device)
 
-        def _fit_master_gate_5s(y_raw_col: str, folds_mg: list[dict[str, Any]], tag_mg: str) -> np.ndarray:
+        def _fit_master_gate_5s(
+            y_raw_col: str,
+            folds_mg: list[dict[str, Any]],
+            tag_mg: str,
+            exit_col_mg: str | None = None,
+        ) -> np.ndarray:
             y_ex = c4_df[y_raw_col] - c4_df.groupby("date", sort=False)[y_raw_col].transform("mean")
             y_clip = y_ex.clip(-0.30, 0.30).to_numpy(dtype=np.float32)
             yg = np.zeros((T_c4, N_c4), dtype=np.float32)
@@ -853,7 +861,15 @@ def run_remote_stage6_training(
             vl[ti_c4, si_c4] = has_l
             yg[ti_c4, si_c4] = np.nan_to_num(y_clip, nan=0.0)
             yg_t = torch.from_numpy(yg).to(device)
-            vl_t = torch.from_numpy(vl).to(device)
+
+            exit_grid_ns: np.ndarray | None = None
+            if exit_col_mg and exit_col_mg in c4_df.columns:
+                ex_ns = pd.to_datetime(c4_df[exit_col_mg]).to_numpy(dtype="datetime64[ns]").astype(np.int64)
+                exit_grid_ns = np.full((T_c4, N_c4), np.iinfo(np.int64).max, dtype=np.int64)
+                # NaT converts to int64 min -> map NaT to max so secondary purge treats missing exit_dt as invalid
+                nat_val = np.datetime64("NaT", "ns").astype(np.int64)
+                safe_ex = np.where(ex_ns == nat_val, np.iinfo(np.int64).max, ex_ns)
+                exit_grid_ns[ti_c4, si_c4] = safe_ex
 
             pred_grid = np.full((T_c4, N_c4), np.nan, dtype=np.float32)
             mg_seeds = [42, 102, 202, 302, 402]
@@ -861,11 +877,21 @@ def run_remote_stage6_training(
                 tr_ts = np.arange(f["train_start_idx"], f["train_end_idx"] + 1)
                 va_ts = np.arange(f["valid_start_idx"], f["valid_end_idx"] + 1)
                 te_ts = np.arange(f["test_start_idx"], f["test_end_idx"] + 1)
-                # Keep days with >= 30 valid stocks
-                tr_ts = [t for t in tr_ts if int(vl[t].sum()) >= 30]
-                va_ts = [t for t in va_ts if int(vl[t].sum()) >= 30]
+                if exit_grid_ns is not None:
+                    va_s_ns = np.datetime64(f["valid_start"], "ns").astype(np.int64)
+                    te_s_ns = np.datetime64(f["test_start"], "ns").astype(np.int64)
+                    vl_tr_f = vl & (exit_grid_ns < va_s_ns)
+                    vl_va_f = vl & (exit_grid_ns < te_s_ns)
+                else:
+                    vl_tr_f = vl
+                    vl_va_f = vl
+                # Keep days with >= 30 valid stocks after secondary purge
+                tr_ts = [t for t in tr_ts if int(vl_tr_f[t].sum()) >= 30]
+                va_ts = [t for t in va_ts if int(vl_va_f[t].sum()) >= 30]
                 if len(tr_ts) < 40 or len(va_ts) < 10 or len(te_ts) == 0:
                     continue
+                vl_tr_t = torch.from_numpy(vl_tr_f).to(device)
+                vl_va_t = torch.from_numpy(vl_va_f).to(device)
                 tr_t = torch.tensor(tr_ts, dtype=torch.long, device=device)
                 va_t = torch.tensor(va_ts, dtype=torch.long, device=device)
                 te_t = torch.tensor(te_ts, dtype=torch.long, device=device)
@@ -890,7 +916,7 @@ def run_remote_stage6_training(
                             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                                 pad_m = ~A_grid_t[bt]
                                 sc = net(X_grid_t[bt], M_all_t[bt], pad_m)
-                                loss = batched_topk_ic_loss(sc, yg_t[bt], vl_t[bt], temp=0.15)
+                                loss = batched_topk_ic_loss(sc, yg_t[bt], vl_tr_t[bt], temp=0.15)
                             loss.backward()
                             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                             opt.step()
@@ -898,7 +924,7 @@ def run_remote_stage6_training(
                         net.eval()
                         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                             v_sc = net(X_grid_t[va_t], M_all_t[va_t], ~A_grid_t[va_t])
-                            v_loss = float(batched_topk_ic_loss(v_sc, yg_t[va_t], vl_t[va_t], temp=0.15).item())
+                            v_loss = float(batched_topk_ic_loss(v_sc, yg_t[va_t], vl_va_t[va_t], temp=0.15).item())
                         if math.isfinite(v_loss) and v_loss < best_vl:
                             best_vl = v_loss
                             best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
@@ -913,8 +939,8 @@ def run_remote_stage6_training(
             print(f"  [{tag_mg}] finished {len(folds_mg)} folds x 5 seeds", flush=True)
             return pred_grid[ti_c4, si_c4]
 
-        pc_mg10 = _fit_master_gate_5s("y_10d_open", folds_10d, "c4_expC_mg10_5s")
-        pc_mg5 = _fit_master_gate_5s("y_5d_open", folds_5d, "c4_expC_mg5_5s")
+        pc_mg10 = _fit_master_gate_5s("y_10d_open", folds_10d, "c4_expC_mg10_5s", exit_col_mg="exit_dt_10d")
+        pc_mg5 = _fit_master_gate_5s("y_5d_open", folds_5d, "c4_expC_mg5_5s", exit_col_mg="exit_dt_5d")
 
         c4_out = c4_df[["date", "code", "y_5d_open", "y_10d_open"]].copy()
         c4_out["c4_expA_10d"] = (0.5 * _cs_zscore_1d(c4_dates_ns, pa_l10, 3.0) + 0.5 * _cs_zscore_1d(c4_dates_ns, pa_c10, 3.0)).astype(np.float32)
@@ -966,8 +992,8 @@ def run_remote_stage6_training(
         y5_csi = _cs_zscore_1d(csi_dates_ns, csi_df["y_5d_open"].to_numpy(dtype=np.float32), clip=3.0)
         y1_csi = _cs_zscore_1d(csi_dates_ns, csi_df["y_1d_open"].to_numpy(dtype=np.float32), clip=3.0)
         print(f"\n=== [Track 3] CSI300 V4 Stage 6 Orth Expert ({len(csi_cols)} feats) ===", flush=True)
-        p5_l, p5_c, _ = _fit_lgb_cat_14f(csi_df, csi_cols, y5_csi, folds_5d, tag="csi300_s6_5d", use_gpu_cat=(device.type == "cuda"), n_jobs=n_cpus)
-        p1_l, p1_c, _ = _fit_lgb_cat_14f(csi_df, csi_cols, y1_csi, folds_5d, tag="csi300_s6_1d", use_gpu_cat=(device.type == "cuda"), n_jobs=n_cpus)
+        p5_l, p5_c, _ = _fit_lgb_cat_14f(csi_df, csi_cols, y5_csi, folds_5d, tag="csi300_s6_5d", use_gpu_cat=(device.type == "cuda"), n_jobs=n_cpus, exit_col="exit_dt_5d")
+        p1_l, p1_c, _ = _fit_lgb_cat_14f(csi_df, csi_cols, y1_csi, folds_5d, tag="csi300_s6_1d", use_gpu_cat=(device.type == "cuda"), n_jobs=n_cpus, exit_col="exit_dt_1d")
 
         csi_out = csi_df[["date", "code", "y_1d_open", "y_5d_open"]].copy()
         csi_out["csi_s6_5d"] = (0.5 * _cs_zscore_1d(csi_dates_ns, p5_l, 3.0) + 0.5 * _cs_zscore_1d(csi_dates_ns, p5_c, 3.0)).astype(np.float32)
@@ -1097,7 +1123,6 @@ def prepare_and_dispatch_colab_l4(
         colab_ensure_dir,
         colab_run_kernel_code,
         colab_upload_bytes_parallel,
-        scrub_secrets,
     )
     from cn_data_hub.v2.query import HubStore
 
@@ -1234,7 +1259,7 @@ def prepare_and_dispatch_colab_l4(
         csi_u = pd.concat([ds_idx, csi_u], ignore_index=True).drop_duplicates(["date", "code"])
         csi_codes = sorted(csi_u["code"].unique())
 
-    csi_df = csi_u.merge(eq_lbl[["date", "code", "y_1d_open", "y_5d_open"]], on=["date", "code"], how="inner")
+    csi_df = csi_u.merge(eq_lbl[["date", "code", "y_1d_open", "y_5d_open", "exit_dt_1d", "exit_dt_5d"]], on=["date", "code"], how="inner")
     csi_hub_5m = hs.load_features(groups=["fg_micro_5m"], columns=hub_5m_cols, codes=csi_codes, start=TRAIN_START_DATE, end=eff_data_end)
     csi_hub_pit = hs.load_features(
         groups=["pit_fundamental"],
@@ -1260,10 +1285,12 @@ def prepare_and_dispatch_colab_l4(
     }
 
     # Compact strictly per-date uint8 rank packing (10x smaller upload, 0 cross-date leakage!)
+    _NON_QUANT_META = {"date", "code", "y_1d_open", "y_5d_open", "y_10d_open", "exit_dt_1d", "exit_dt_5d", "exit_dt_10d"}
+
     def _compact_u8(df_x: pd.DataFrame, keep_c: list[str]) -> pd.DataFrame:
         cols_u = list(dict.fromkeys(keep_c))
         sub = df_x[cols_u].copy()
-        feat_u = [c for c in cols_u if c not in ("date", "code", "y_1d_open", "y_5d_open", "y_10d_open")]
+        feat_u = [c for c in cols_u if c not in _NON_QUANT_META]
         sub = quantize_panel_cs_u8(sub, feat_u)
         for yc in ("y_1d_open", "y_5d_open", "y_10d_open"):
             if yc in sub.columns:
@@ -1277,9 +1304,9 @@ def prepare_and_dispatch_colab_l4(
     tmp_mkt = out_dir / "_tmp_mkt.parquet"
     tmp_sp = out_dir / "_tmp_specs.json"
 
-    _compact_u8(m3_df, ["date", "code", "y_5d_open", "y_10d_open"] + full106_cols + m3_tower4_cols).to_parquet(tmp_m3, index=False, compression="zstd", compression_level=7)
-    _compact_u8(c4_df, ["date", "code", "y_5d_open", "y_10d_open"] + c4_expA_cols + c4_expB_cols + c4_expC_cols).to_parquet(tmp_c4, index=False, compression="zstd", compression_level=7)
-    _compact_u8(csi_df, ["date", "code", "y_1d_open", "y_5d_open"] + csi300_v4_cols).to_parquet(tmp_csi, index=False, compression="zstd", compression_level=7)
+    _compact_u8(m3_df, ["date", "code", "y_5d_open", "y_10d_open", "exit_dt_5d", "exit_dt_10d"] + full106_cols + m3_tower4_cols).to_parquet(tmp_m3, index=False, compression="zstd", compression_level=7)
+    _compact_u8(c4_df, ["date", "code", "y_5d_open", "y_10d_open", "exit_dt_5d", "exit_dt_10d"] + c4_expA_cols + c4_expB_cols + c4_expC_cols).to_parquet(tmp_c4, index=False, compression="zstd", compression_level=7)
+    _compact_u8(csi_df, ["date", "code", "y_1d_open", "y_5d_open", "exit_dt_1d", "exit_dt_5d"] + csi300_v4_cols).to_parquet(tmp_csi, index=False, compression="zstd", compression_level=7)
     reg_df.to_parquet(tmp_mkt, compression="zstd", compression_level=6)
     tmp_sp.write_text(json.dumps(specs_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 

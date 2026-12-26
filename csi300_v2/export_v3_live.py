@@ -33,7 +33,6 @@ import argparse
 import json
 import os
 import sys
-import tarfile
 import time
 import warnings
 from datetime import datetime, timezone
