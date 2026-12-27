@@ -37,7 +37,6 @@ import pyarrow.parquet as pq
 
 from us_data_hub.v1.hub import LEGACY_SUPERCORE_CACHE
 from us_supercore.supply_chain_graph import (
-    ECOSYSTEM_DEFS,
     collect_supply_chain_regime_boundaries,
     load_supply_chain_map,
     resolve_ecosystem_edges_as_of,
@@ -1272,7 +1271,6 @@ def compute_supply_chain_resonance(
     """
     if sc_map is None:
         sc_map = load_supply_chain_map()
-    ecosystems = sc_map.get("ecosystems") or ECOSYSTEM_DEFS
 
     df = panel_df.copy()
     df["date"] = pd.to_datetime(df["date"]).dt.normalize()

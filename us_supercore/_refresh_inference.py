@@ -410,14 +410,23 @@ def _infer_fundamental_models_on_dates(
     mg_mkt_cols = [str(c) for c in mg_ckpt["mkt_cols"]]
 
     all_feat_cols = sorted({f for f, _ in tree_spec} | {f for f, _ in mg_spec})
+    cond_missing = {"cond_log_dv_20d", "blowoff_ext_pen"} & (set(all_feat_cols) - set(sub.columns))
+    if cond_missing and {"idio_mom_120d", "anal_fb_60d", "mom_252_21", "high_252_ratio", "log_dv_20d"}.issubset(
+        sub.columns
+    ):
+        from us_supercore.fundamental_demand import compute_trend_conditioned_features
+
+        sub = compute_trend_conditioned_features(sub)
+    missing_feat_cols = [c for c in all_feat_cols if c not in sub.columns]
+    if missing_feat_cols:
+        raise SuperCoreRefreshError(
+            f"Missing required feature columns for {file_prefix} inference (refusing silent 0.0 fallback): {missing_feat_cols}"
+        )
     rk_df = pd.DataFrame(index=sub.index)
     grp = sub.groupby("date", sort=False)
     for c in all_feat_cols:
-        if c not in sub.columns:
-            rk_df[c] = np.float32(0.0)
-        else:
-            rk = grp[c].rank(pct=True)
-            rk_df[c] = (rk * 2.0 - 1.0).fillna(0.0).astype(np.float32)
+        rk = grp[c].rank(pct=True)
+        rk_df[c] = (rk * 2.0 - 1.0).fillna(0.0).astype(np.float32)
 
     out = sub[["date", "symbol"]].copy()
 

@@ -249,7 +249,9 @@ def download_alphapilot_cn_raw(
     refresh_active: bool = False,
 ) -> Path:
     """Download AlphaPilot CN & US-Treasury Parquet tables into isolated `stage6_alphapilot/raw/` (2027+ year-dynamic)."""
-    cur_yr = date.today().year
+    from zoneinfo import ZoneInfo
+
+    cur_yr = datetime.now(ZoneInfo("Asia/Shanghai")).year
     eff_years_fin = years_financials if years_financials is not None else range(2016, cur_yr + 1)
     eff_years_mgn = years_margin if years_margin is not None else range(2017, cur_yr + 1)
     eff_years_tsy = years_treasury if years_treasury is not None else range(2017, cur_yr + 1)
@@ -290,7 +292,7 @@ def download_alphapilot_cn_raw(
         if refresh_active and is_active and dst.exists() and dst.stat().st_size > 0:
             cmd.extend(["-z", str(dst)])
         cmd.extend(["-o", str(tmp), url])
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
         if res.returncode != 0:
             if tmp.exists():
                 tmp.unlink()

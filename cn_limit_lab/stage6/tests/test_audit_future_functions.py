@@ -504,7 +504,7 @@ def test_l2_stage6_1430_circuit_breaker_never_peeks_1500_close_limit_down() -> N
 
 
 def _build_synthetic_catalyst_store(cal: pd.DatetimeIndex, codes: list[str]) -> CatalystStore:
-    n_d, n_c = len(cal), len(codes)
+    _n_d, _n_c = len(cal), len(codes)
     px = pd.DataFrame(10.0, index=cal, columns=codes, dtype="float32")
     amt = pd.DataFrame(5e7, index=cal, columns=codes, dtype="float32")
     f_bool = pd.DataFrame(False, index=cal, columns=codes, dtype=bool)

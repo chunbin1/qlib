@@ -110,6 +110,7 @@ def fetch_url(url, timeout=15):
         out = subprocess.check_output(
             ["curl", "-sL", "--max-time", str(timeout), "-A", HEADERS["User-Agent"], url],
             stderr=subprocess.DEVNULL,
+            timeout=max(30, int(timeout) + 15),
         )
         return out.decode("utf-8-sig", errors="ignore")
     req = urllib.request.Request(url, headers=HEADERS)
@@ -476,8 +477,14 @@ def fetch_sfc_short_positions(target_codes, as_of: str, force_full: bool = False
 
 
 def main():
+    from zoneinfo import ZoneInfo
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    parser.add_argument(
+        "--as-of",
+        default=datetime.datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat(),
+        help="As-of date YYYY-MM-DD",
+    )
     parser.add_argument("--force-sfc", action="store_true", help="Force full SFC weekly re-fetch (use after universe expansion)")
     args = parser.parse_args()
     as_of = args.as_of

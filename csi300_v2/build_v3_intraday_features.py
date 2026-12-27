@@ -27,10 +27,31 @@ from pathlib import Path
 import sys
 import time
 import warnings
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
+
+import importlib.machinery
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if "qlib" not in sys.modules and not any(
+    (_REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
+    _wt_resolved = str(_REPO_ROOT.resolve())
+    _saved_sys_path = list(sys.path)
+    try:
+        sys.path[:] = [
+            p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+        ]
+        import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = _saved_sys_path
 
 import numpy as np
 import pandas as pd
@@ -53,7 +74,7 @@ OUT_PARQUET = CACHE_DIR / "csi300_v3_extra_features.parquet"
 OUT_META = CACHE_DIR / "csi300_v3_meta.json"
 
 START_DATE = "2015-01-01"
-END_DATE = os.getenv("CSI300_V3_END_DATE") or datetime.now().strftime("%Y-%m-%d")
+END_DATE = os.getenv("CSI300_V3_END_DATE") or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
 LABEL_FETCH_END = os.getenv("CSI300_V3_LABEL_FETCH_END") or (pd.Timestamp(END_DATE) + pd.Timedelta(days=20)).strftime("%Y-%m-%d")
 
 OVERNIGHT_INTRADAY_FEATURES: list[str] = [

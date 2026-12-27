@@ -363,7 +363,8 @@ def _record_status(
     if prev_p.is_file():
         try:
             prev = json.loads(prev_p.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError) as exc:
+            print(f"[us_supercore][WARN] failed reading {prev_p.name}: {exc}", file=sys.stderr)
             prev = {}
 
     payload: dict[str, Any] = {

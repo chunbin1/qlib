@@ -563,6 +563,7 @@ def update_csi300_store(
                     "open,high,low,close,volume,vwap,factor",
                 ],
                 check=True,
+                timeout=600,
                 stdout=subprocess.DEVNULL,
             )
 

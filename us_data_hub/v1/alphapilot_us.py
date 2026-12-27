@@ -140,7 +140,7 @@ def _to_date(val: Any) -> date | None:
         if y < 1990 or y > 2100:
             return None
         return date(y, m, d)
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 
@@ -159,7 +159,7 @@ def download_alphapilot_raw(
     - When `refresh_active=True`, uses conditional `curl -z` to refresh single-file tables and active
       current/prior year shards without re-downloading frozen historical years.
     """
-    cur_yr = date.today().year
+    cur_yr = datetime.now(timezone.utc).year
     eff_years_kline = years_kline if years_kline is not None else range(2016, cur_yr + 1)
     eff_years_events = years_events if years_events is not None else range(2015, cur_yr + 1)
     raw_path = Path(raw_dir).expanduser() if raw_dir else (DEFAULT_STAGE4_DIR / "raw")
@@ -193,7 +193,7 @@ def download_alphapilot_raw(
         if refresh_active and is_active and dst.exists() and dst.stat().st_size > 0:
             cmd.extend(["-z", str(dst)])
         cmd.extend(["-o", str(tmp), url])
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
         if res.returncode != 0:
             if tmp.exists():
                 tmp.unlink()

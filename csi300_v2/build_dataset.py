@@ -23,14 +23,36 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
 import warnings
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
+
+import importlib.machinery
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if "qlib" not in sys.modules and not any(
+    (_REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
+    _wt_resolved = str(_REPO_ROOT.resolve())
+    _saved_sys_path = list(sys.path)
+    try:
+        sys.path[:] = [
+            p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+        ]
+        import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = _saved_sys_path
 
 import numpy as np
 import pandas as pd
@@ -39,6 +61,8 @@ from qlib.constant import REG_CN
 from qlib.contrib.data.loader import Alpha158DL
 from qlib.data import D
 import requests
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
 
 # ---------------------------------------------------------------------------
 # Paths & Constants
@@ -51,7 +75,7 @@ OUT_DIR = Path("~/.qlib/csi300_v2_cache").expanduser()
 RAW_SOURCES_DIR = OUT_DIR / "raw_sources"
 
 START_DATE = "2015-01-01"
-END_DATE = os.getenv("CSI300_V2_END_DATE") or datetime.now().strftime("%Y-%m-%d")
+END_DATE = os.getenv("CSI300_V2_END_DATE") or datetime.now(CN_TZ).strftime("%Y-%m-%d")
 LABEL_FETCH_END = os.getenv("CSI300_V2_LABEL_FETCH_END") or (pd.Timestamp(END_DATE) + pd.Timedelta(days=20)).strftime("%Y-%m-%d")
 
 TX_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
@@ -950,7 +974,7 @@ def neutralize_cross_section(
     out = pd.Series(np.nan, index=df.index, dtype="float32")
     dates = df.index.get_level_values("datetime")
 
-    for dt, grp in df.groupby(dates, sort=False):
+    for _dt, grp in df.groupby(dates, sort=False):
         y = grp[y_col].values.astype(np.float64)
         valid = np.isfinite(y)
         n_valid = int(valid.sum())

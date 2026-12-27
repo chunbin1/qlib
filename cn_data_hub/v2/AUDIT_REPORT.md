@@ -2,7 +2,7 @@
 
 > 审阅人：`@hub-verifier`（跨模型独立审阅，与作者 `@hub-silver` / `@hub-features` / `@hub-cloud` 不同模型）
 > 审阅对象：`cn_data_hub/v2/{contract,bitemporal,silver,features,query,legacy_views,cloud,cli}.py` + 物理库 `~/.qlib/hub_v2/{silver,features,features_u8,manifests}`
-> 设计依据：[2026-12-16-cn-data-hub-v2-design.md](file:///Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/docs/superpowers/specs/2026-12-16-cn-data-hub-v2-design.md)
+> 设计依据：[2026-12-16-cn-data-hub-v2-design.md](../../docs/superpowers/specs/2026-12-16-cn-data-hub-v2-design.md)
 > 审阅原则：不信任作者贴出的表格，全部用**独立脚本**重算；脚本与中间产物只写在审阅人 scratch 目录，对 `~/.qlib/hub_v2` 只读。
 
 ## 0. 结论速览

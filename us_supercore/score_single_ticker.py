@@ -197,7 +197,8 @@ def _read_parquet_date_window(
                 filters=[(date_col, ">=", min_ts), (date_col, "<=", max_ts_end)],
             )
         df = tbl.to_pandas()
-    except Exception:
+    except Exception as exc:
+        print(f"[score_single_ticker][WARN] pyarrow filter read fallback on {path.name}: {exc}", file=sys.stderr)
         df = pd.read_parquet(path, columns=read_cols)
     ts_s = pd.to_datetime(df[date_col], errors="coerce")
     if getattr(ts_s.dt, "tz", None) is not None:
@@ -276,7 +277,8 @@ def _build_live_fundamental_block(
             )
             fund_peers["symbol"] = fund_peers["symbol"].astype(str).str.strip().str.upper()
             fund_peers = fund_peers[fund_peers["symbol"] != sym].copy()
-        except Exception:
+        except Exception as exc:
+            print(f"[score_single_ticker][WARN] failed reading peer PIT demand from {fund_p.name}: {exc}", file=sys.stderr)
             fund_peers = pd.DataFrame(columns=peer_pit_cols)
     else:
         fund_peers = pd.DataFrame(columns=peer_pit_cols)
@@ -436,7 +438,8 @@ def _build_live_fundamental_block(
                 "leaders": dc_meta.get("leaders") or [],
                 "nearest_peers": [{"symbol": p, "corr": c} for p, c in near_peers[:6]],
             }
-    except Exception:
+    except Exception as exc:
+        print(f"[score_single_ticker][WARN] dynamic cluster lookup skipped for {sym}: {exc}", file=sys.stderr)
         dyn_cluster_payload = None
 
     return {
@@ -662,7 +665,8 @@ def _load_ticker_bars(
         if splits_p.is_file():
             try:
                 sp = pq.read_table(splits_p, filters=[("symbol", "in", variants)]).to_pandas()
-            except Exception:
+            except Exception as exc:
+                print(f"[score_single_ticker][WARN] pyarrow splits filter fallback: {exc}", file=sys.stderr)
                 sp = pd.read_parquet(splits_p)
                 sp = sp[sp["symbol"].isin(variants)]
             if not sp.empty:
@@ -718,7 +722,8 @@ def _build_single_ticker_finbert_series(
             columns=["trade_date", "symbols", "is_earnings", "is_analyst", "fb_score"],
             date_col="trade_date",
         )
-    except Exception:
+    except Exception as exc:
+        print(f"[score_single_ticker][WARN] failed reading {fb_p.name} for {sym}: {exc}", file=sys.stderr)
         fb = pd.DataFrame()
 
     if fb.empty:
@@ -1158,7 +1163,8 @@ def score_single_ticker(
             earn_sym_df = pq.read_table(earn_p, filters=[("symbol", "in", variants)]).to_pandas()
             if not earn_sym_df.empty:
                 earn_sym_df["symbol"] = sym
-        except Exception:
+        except Exception as exc:
+            print(f"[score_single_ticker][WARN] failed reading {earn_p.name} for {sym}: {exc}", file=sys.stderr)
             earn_sym_df = pd.DataFrame()
     else:
         earn_sym_df = pd.DataFrame()
@@ -1224,7 +1230,8 @@ def score_single_ticker(
         ]
         try:
             s3_sym = pq.read_table(s3_p, columns=s3_cols, filters=[("symbol", "in", variants)]).to_pandas()
-        except Exception:
+        except Exception as exc:
+            print(f"[score_single_ticker][WARN] failed reading {s3_p.name} for {sym}: {exc}", file=sys.stderr)
             s3_sym = pd.DataFrame()
         if not s3_sym.empty:
             s3_sym["symbol"] = sym

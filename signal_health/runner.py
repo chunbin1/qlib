@@ -11,13 +11,35 @@ import argparse
 import json
 import os
 import pickle
+import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+class _NumpyCompatUnpickler(pickle.Unpickler):
+    """Unpickler bridging NumPy 2.x `numpy._core.*` pickles into NumPy 1.x `numpy.core.*` runtimes."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "numpy._core" or module.startswith("numpy._core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                mapped = "numpy.core" + module[len("numpy._core") :]
+                return super().find_class(mapped, name)
+        return super().find_class(module, name)
+
+
+def _load_pickle_compat(path: Path) -> Any:
+    with path.open("rb") as fh:
+        return _NumpyCompatUnpickler(fh).load()
 
 from .live_scores import DEFAULT_LIVE_SCORES_DIR, load_live_scores
 from .metrics import (
@@ -41,7 +63,7 @@ def _expand(p: str | Path) -> Path:
 
 
 def _now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def _parse_date_col(series: pd.Series) -> pd.Series:
@@ -72,8 +94,8 @@ def _latest_json_date(path: Path, keys: tuple[str, ...] = ("as_of", "signal_date
                 if len(s) == 8 and s.isdigit():
                     return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
                 return s[:10]
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        print(f"[signal_health][WARN] failed parsing JSON date from {path}: {exc}", file=sys.stderr)
     return None
 
 
@@ -96,8 +118,8 @@ def _latest_picks_date(picks_dir: str | Path | None) -> str | None:
             payload = json.loads(latest_json.read_text(encoding="utf-8"))
             if payload.get("latest_date"):
                 return str(payload["latest_date"])[:10]
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"[signal_health][WARN] failed parsing latest.json in {d}: {exc}", file=sys.stderr)
     csvs = sorted(d.glob("picks_????-??-??.csv"))
     if csvs:
         return csvs[-1].name[6:-4]
@@ -110,7 +132,7 @@ def _build_freshness(
     *,
     now_dt: pd.Timestamp | None = None,
 ) -> dict[str, Any]:
-    ref = (now_dt or pd.Timestamp.now()).normalize()
+    ref = (now_dt if now_dt is not None else pd.Timestamp.now(tz=CN_TZ).tz_localize(None)).normalize()
     lag_days: int | None = None
     stale = False
     if latest_signal_date:
@@ -118,7 +140,8 @@ def _build_freshness(
             sig_ts = pd.Timestamp(latest_signal_date).normalize()
             lag_days = max(0, int((ref - sig_ts).days))
             stale = lag_days > STALE_CALENDAR_DAYS
-        except Exception:
+        except (ValueError, TypeError) as exc:
+            print(f"[signal_health][WARN] invalid latest_signal_date {latest_signal_date!r}: {exc}", file=sys.stderr)
             lag_days = None
     else:
         stale = True
@@ -197,7 +220,7 @@ class _PriceCache:
             lu = raw.pivot_table(index="date", columns="code", values="limit_up_open", aggfunc="last").reindex(
                 index=wide.index, columns=wide.columns
             )
-            self._cn_limit_up_open_wide = lu.fillna(False).astype(bool)
+            self._cn_limit_up_open_wide = lu.where(lu.notna(), False).astype(bool)
         else:
             self._cn_limit_up_open_wide = None
         return wide
@@ -217,7 +240,7 @@ class _PriceCache:
         fwd = (sell_open / buy_open - 1.0).replace([np.inf, -np.inf], np.nan)
         # Filter out T+1 one-word limit-up unbuyable stocks so Signal Health IC/TopK reflects tradable fills
         if self._cn_limit_up_open_wide is not None:
-            lu_next = self._cn_limit_up_open_wide.shift(-1).fillna(False).astype(bool)
+            lu_next = self._cn_limit_up_open_wide.shift(-1, fill_value=False).astype(bool)
             fwd = fwd.mask(lu_next)
         # Clip extreme tails instead of dropping (preserves real delisting/crash losses <= -90%)
         fwd = fwd.clip(lower=-0.99, upper=5.0)
@@ -312,8 +335,7 @@ def _load_star_c3_v4(
         fp = models_dir / fname
         if not fp.exists():
             return pd.DataFrame(columns=["date", "symbol", col_name])
-        with fp.open("rb") as fh:
-            obj = pickle.load(fh)
+        obj = _load_pickle_compat(fp)
         if isinstance(obj, pd.Series):
             s = obj
         elif isinstance(obj, pd.DataFrame):

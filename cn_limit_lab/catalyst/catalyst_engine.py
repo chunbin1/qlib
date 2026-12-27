@@ -1634,20 +1634,20 @@ def run_catalyst_lot_backtest(
                 delist_closes += 1
                 sell_trades += 1
 
-        def _etf_open_val() -> float:
+        def _etf_open_val(_t: int = t) -> float:
             tot = 0.0
             for ec, sh in etf_adj_shares.items():
-                if sh > 1e-12 and np.isfinite(etf_ao[ec][t]) and etf_ao[ec][t] > 0:
-                    tot += sh * float(etf_ao[ec][t])
+                if sh > 1e-12 and np.isfinite(etf_ao[ec][_t]) and etf_ao[ec][_t] > 0:
+                    tot += sh * float(etf_ao[ec][_t])
             return tot
 
-        def _sell_etf(ec: str, frac: float = 1.0) -> None:
+        def _sell_etf(ec: str, frac: float = 1.0, _t: int = t) -> None:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_slip_rmb, etf_trades
             sh = etf_adj_shares[ec]
             if sh <= 1e-12:
                 return
-            ao_e = float(etf_ao[ec][t])
-            ro_e = float(etf_ro[ec][t])
+            ao_e = float(etf_ao[ec][_t])
+            ro_e = float(etf_ro[ec][_t])
             if not (np.isfinite(ao_e) and ao_e > 0 and np.isfinite(ro_e) and ro_e > 0):
                 return
             eff = ao_e / ro_e
@@ -1669,15 +1669,15 @@ def run_catalyst_lot_backtest(
             total_slip_rmb += gross_mid * etf_slip
             etf_trades += 1
 
-        def _buy_etf(ec: str, budget: float) -> None:
+        def _buy_etf(ec: str, budget: float, _t: int = t) -> None:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, etf_trades
             if ec not in etf_adj_shares:
                 return
             bud = min(budget, cash)
             if bud <= 100.0:
                 return
-            ao_e = float(etf_ao[ec][t])
-            ro_e = float(etf_ro[ec][t])
+            ao_e = float(etf_ao[ec][_t])
+            ro_e = float(etf_ro[ec][_t])
             if not (np.isfinite(ao_e) and ao_e > 0 and np.isfinite(ro_e) and ro_e > 0):
                 return
             unit_fill = ro_e * (1.0 + etf_slip)
@@ -1704,11 +1704,16 @@ def run_catalyst_lot_backtest(
         pre_def_val = _etf_open_val()
         pre_nav = cash + pre_eq_val + pre_def_val
 
-        def _exec_sell(j: int, qty_adj: float) -> bool:
+        def _exec_sell(
+            j: int,
+            qty_adj: float,
+            _d_adj: np.ndarray = d_adj,
+            _hold_days: np.ndarray = hold_days,
+        ) -> bool:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_stamp_rmb, total_slip_rmb, sell_trades
             if qty_adj <= 1e-12:
                 return False
-            px_j = float(d_adj[j])
+            px_j = float(_d_adj[j])
             gross_mid = qty_adj * px_j
             fill_notl = gross_mid * (1.0 - slip_sell)
             comm = max(cfg.min_comm, fill_notl * cfg.sell_comm_rate)
@@ -1717,7 +1722,7 @@ def run_catalyst_lot_backtest(
             adj_shares[j] -= qty_adj
             if adj_shares[j] <= 1e-12:
                 adj_shares[j] = 0.0
-                hold_days[j] = 0
+                _hold_days[j] = 0
             day_sell_notl += fill_notl
             total_comm_rmb += comm
             total_stamp_rmb += stamp
@@ -1725,13 +1730,19 @@ def run_catalyst_lot_backtest(
             sell_trades += 1
             return True
 
-        def _exec_buy(j: int, slot_budget: float) -> bool:
+        def _exec_buy(
+            j: int,
+            slot_budget: float,
+            _buy_raw_px: np.ndarray = buy_raw_px,
+            _buy_adj_px: np.ndarray = buy_adj_px,
+            _bought_today: np.ndarray = bought_today,
+        ) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, buy_trades, star_lot_skips, main_lot_skips
             bud = min(slot_budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(buy_raw_px[j])
-            adj_p = float(buy_adj_px[j])
+            raw_p = float(_buy_raw_px[j])
+            adj_p = float(_buy_adj_px[j])
             if not (math.isfinite(raw_p) and raw_p > 0.0 and math.isfinite(adj_p) and adj_p > 0.0):
                 return False
             unit_raw_fill = raw_p * (1.0 + slip_buy)
@@ -1753,7 +1764,7 @@ def run_catalyst_lot_backtest(
             qty_adj = float(n_raw) / eff_factor
             cash -= notl + comm
             if adj_shares[j] <= 1e-12:
-                bought_today[j] = True
+                _bought_today[j] = True
             adj_shares[j] += qty_adj
             day_buy_notl += notl
             total_comm_rmb += comm

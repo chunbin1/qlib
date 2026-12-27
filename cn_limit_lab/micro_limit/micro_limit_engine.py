@@ -1094,11 +1094,19 @@ def run_account_lot_sim(
         pre_etf_eq = float(np.sum(etf_shares[etf_pos_idx] * e_open_mark[etf_pos_idx])) if len(etf_pos_idx) else 0.0
         pre_nav = cash + pre_sc_eq + pre_def_eq + pre_etf_eq
 
-        def _sell_stock(sh_arr: np.ndarray, hd_arr: np.ndarray, j: int, qty_adj: float, slip: float, is_sc_leg: bool) -> bool:
+        def _sell_stock(
+            sh_arr: np.ndarray,
+            hd_arr: np.ndarray,
+            j: int,
+            qty_adj: float,
+            slip: float,
+            is_sc_leg: bool,
+            _ao: np.ndarray = ao,
+        ) -> bool:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_stamp_rmb, total_slip_rmb, sc_sell_trades, def_sell_trades
             if qty_adj <= 1e-12:
                 return False
-            gross_mid = qty_adj * float(ao[j])
+            gross_mid = qty_adj * float(_ao[j])
             fill_notl = gross_mid * (1.0 - slip)
             comm = max(cfg.min_comm, fill_notl * cfg.sell_comm_rate)
             stamp = fill_notl * cfg.stamp_duty
@@ -1117,14 +1125,23 @@ def run_account_lot_sim(
                 def_sell_trades += 1
             return True
 
-        def _buy_stock(sh_arr: np.ndarray, bought_arr: np.ndarray, j: int, budget: float, slip: float, is_sc_leg: bool) -> bool:
+        def _buy_stock(
+            sh_arr: np.ndarray,
+            bought_arr: np.ndarray,
+            j: int,
+            budget: float,
+            slip: float,
+            is_sc_leg: bool,
+            _ro: np.ndarray = ro,
+            _ao: np.ndarray = ao,
+        ) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb
             nonlocal sc_buy_trades, def_buy_trades, sc_star_skips, sc_main_skips, def_high_price_skips
             bud = min(budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(ro[j])
-            adj_p = float(ao[j])
+            raw_p = float(_ro[j])
+            adj_p = float(_ao[j])
             n_raw, notl, comm = calc_buy_lot_qty(
                 is_star=bool(is_star[j]),
                 budget=bud,
@@ -1156,11 +1173,16 @@ def run_account_lot_sim(
                 def_buy_trades += 1
             return True
 
-        def _sell_etf(e_idx: int, qty_adj: float) -> bool:
+        def _sell_etf(
+            e_idx: int,
+            qty_adj: float,
+            _e_valid_open: np.ndarray = e_valid_open,
+            _e_ao: np.ndarray = e_ao,
+        ) -> bool:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_slip_rmb, etf_sell_trades
-            if qty_adj <= 1e-12 or not bool(e_valid_open[e_idx]):
+            if qty_adj <= 1e-12 or not bool(_e_valid_open[e_idx]):
                 return False
-            gross_mid = qty_adj * float(e_ao[e_idx])
+            gross_mid = qty_adj * float(_e_ao[e_idx])
             fill_notl = gross_mid * (1.0 - etf_slip)
             comm = max(cfg.min_comm, fill_notl * cfg.sell_comm_rate)
             # ETFs have 0 stamp duty in A-shares!
@@ -1175,13 +1197,20 @@ def run_account_lot_sim(
             etf_sell_trades += 1
             return True
 
-        def _buy_etf(e_idx: int, budget: float) -> bool:
+        def _buy_etf(
+            e_idx: int,
+            budget: float,
+            _e_valid_open: np.ndarray = e_valid_open,
+            _e_ro: np.ndarray = e_ro,
+            _e_ao: np.ndarray = e_ao,
+            _etf_bought_today: np.ndarray = etf_bought_today,
+        ) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, etf_buy_trades
             bud = min(budget, cash)
-            if bud <= 1e-6 or not bool(e_valid_open[e_idx]):
+            if bud <= 1e-6 or not bool(_e_valid_open[e_idx]):
                 return False
-            raw_p = float(e_ro[e_idx])
-            adj_p = float(e_ao[e_idx])
+            raw_p = float(_e_ro[e_idx])
+            adj_p = float(_e_ao[e_idx])
             n_raw, notl, comm = calc_buy_lot_qty(
                 is_star=False,
                 budget=bud,
@@ -1195,7 +1224,7 @@ def run_account_lot_sim(
             qty_adj = float(n_raw) / eff_factor
             cash -= notl + comm
             if etf_shares[e_idx] <= 1e-12:
-                etf_bought_today[e_idx] = True
+                _etf_bought_today[e_idx] = True
             etf_shares[e_idx] += qty_adj
             day_buy_notl += notl
             total_comm_rmb += comm

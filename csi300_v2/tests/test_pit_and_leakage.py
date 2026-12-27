@@ -644,7 +644,7 @@ class TestModelStage:
         print(f"\n[purge] {metrics_path.name}: (fold, train->valid td, valid->test td) {rows}")
         assert all(g1 >= MIN_PURGE_TD and g2 >= MIN_PURGE_TD for _, g1, g2 in rows)
         tests = sorted((pd.Timestamp(f["test_start"]), pd.Timestamp(f["test_end"])) for f in folds)
-        for (s0, e0), (s1, _) in zip(tests, tests[1:]):
+        for (_s0, e0), (s1, _) in zip(tests, tests[1:]):
             assert e0 < s1, "overlapping test windows"
 
     def test_oos_coverage_and_alignment(self, pred_path, metrics_path):

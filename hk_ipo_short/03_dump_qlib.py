@@ -73,7 +73,7 @@ def main():
         "--include_fields", ",".join(EXPORT_FIELDS),
     ]
     print("Running Qlib dump_bin.py ...")
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=600)
 
     # Write consumer & food18 instrument lists alongside all.txt
     inst_dir = os.path.join(QLIB_OUT, "instruments")

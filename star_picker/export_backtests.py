@@ -348,20 +348,28 @@ def simulate_with_trades(
         turn_today = 0.0
         is_rebal = first_valid or (i % rebal_freq == 0)
 
-        def _rec(sym: str, action: str, dw: float, reason: str) -> None:
+        def _rec(
+            sym: str,
+            action: str,
+            dw: float,
+            reason: str,
+            _dt: pd.Timestamp = dt,
+            _dt_str: str = dt_str,
+            _regime: str = regime,
+        ) -> None:
             if not record_trades:
                 return
-            px = raw_px_mat.loc[dt].get(sym, np.nan)
+            px = raw_px_mat.loc[_dt].get(sym, np.nan)
             trades.append(
                 {
-                    "date": dt_str,
+                    "date": _dt_str,
                     "code": sym,
                     "name": names.get(sym, ""),
                     "action": action,
                     "price": round(float(px), 2) if pd.notna(px) else None,
                     "weight_pct": round(float(abs(dw)) * 100.0, 2),
                     "reason": reason,
-                    "regime": regime,
+                    "regime": _regime,
                 }
             )
 

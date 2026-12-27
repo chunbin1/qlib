@@ -583,7 +583,7 @@ def compute_cn_is_ic_and_fwl_audit(
             for lcol in ("fwd_open_5d", "fwd_open_10d"):
                 y_all = merged[lcol].to_numpy(dtype=np.float64)
                 ics: list[float] = []
-                for d, rp in pool_date_rows.items():
+                for _d, rp in pool_date_rows.items():
                     fv = f_all[rp]
                     yv = y_all[rp]
                     m = np.isfinite(fv) & np.isfinite(yv)
@@ -604,7 +604,7 @@ def compute_cn_is_ic_and_fwl_audit(
                     m_ic, icir = float("nan"), float("nan")
 
                 fwl_ics: list[float] = []
-                for d, (rp, X) in ctrl_X_by_date.items():
+                for _d, (rp, X) in ctrl_X_by_date.items():
                     fv = f_all[rp]
                     yv = y_all[rp]
                     m = np.isfinite(fv) & np.isfinite(yv)

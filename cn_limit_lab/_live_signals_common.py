@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Any
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -15,10 +16,31 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import pandas as pd
 
+CN_TZ = ZoneInfo("Asia/Shanghai")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MICRO_DIR = REPO_ROOT / "cn_limit_lab" / "micro_limit"
 CATALYST_DIR = REPO_ROOT / "cn_limit_lab" / "catalyst"
 T0_DIR = REPO_ROOT / "cn_limit_lab" / "t0_multi"
+# When running inside an uncompiled git worktree, pre-import compiled `qlib` Cython extensions
+# from `.venv`'s editable finder before `REPO_ROOT` on `sys.path` can shadow `qlib.data._libs.rolling`.
+import importlib.machinery
+
+if "qlib" not in sys.modules and not any(
+    (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
+    _wt_resolved = str(REPO_ROOT.resolve())
+    _saved_sys_path = list(sys.path)
+    try:
+        sys.path[:] = [
+            p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+        ]
+        import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = _saved_sys_path
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
@@ -238,7 +260,7 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
                 print(f"[WARN] Failed loading security names from {jp.name}: {exc}", file=sys.stderr, flush=True)
     try:
         hs = HubStore(hub_root)
-        etf_start = f"{datetime.now().year - 1}-01-01"
+        etf_start = f"{datetime.now(CN_TZ).year - 1}-01-01"
         edf = hs.load_bars("etfs", columns=["name"], start=etf_start)
         if not isinstance(edf, pd.DataFrame) or edf.empty:
             edf = hs.load_bars("etfs", columns=["name"])
@@ -255,7 +277,9 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
 
 def latest_hub_equity_date(hs: HubStore, *, lookback_days: int = 90) -> str:
     """Return latest trading date in Hub-v2 equities using a relative lookback window (no hardcoded year)."""
-    rel_start = (pd.Timestamp.now().normalize() - pd.Timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
+    rel_start = (
+        pd.Timestamp.now(tz=CN_TZ).tz_localize(None).normalize() - pd.Timedelta(days=int(lookback_days))
+    ).strftime("%Y-%m-%d")
     tbl = hs.load_bars("equities", columns=["raw_close"], start=rel_start, as_arrow=True)
     if tbl.num_rows == 0:
         tbl = hs.load_bars("equities", columns=["raw_close"], as_arrow=True)

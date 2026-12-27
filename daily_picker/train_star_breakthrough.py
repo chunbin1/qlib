@@ -6,13 +6,11 @@
 from __future__ import annotations
 
 import gc
-import json
 import os
 import sys
 import time
 import warnings
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +23,6 @@ import numpy as np
 import pandas as pd
 import qlib
 from qlib.constant import REG_CN
-from qlib.contrib.data.loader import Alpha158DL
 from qlib.data import D
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

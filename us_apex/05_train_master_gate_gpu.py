@@ -5,7 +5,7 @@ import argparse
 from collections.abc import Sequence
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -336,7 +336,7 @@ def main() -> None:
             "train_start_date": TRAIN_START_DATE,
             "fold_start": t_s.strftime("%Y-%m-%d"),
             "train_end_date": dates[train_end_t].strftime("%Y-%m-%d"),
-            "trained_at": datetime.now().isoformat(timespec="seconds"),
+            "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         print(f"  [MASTER-Gate] Fold {t_s.strftime('%Y-%m-%d')}..{t_e.strftime('%Y-%m-%d')} (val={best_val:.4f}, {time.time()-t0:.1f}s)", flush=True)
 

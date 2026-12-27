@@ -1,4 +1,7 @@
-# cn_data_hub Operational Runbook
+# cn_data_hub v1 Operational Runbook
+
+> [!NOTE]
+> For the current Hub-v2 bitemporal data lake (`~/.qlib/hub_v2`, `python -m cn_data_hub.v2.cli`) and full cross-repo artifact contracts, see [`docs/AGENT_MAP.md`](./AGENT_MAP.md). This runbook covers the v1 `ProviderChain` pipelines (`star_picker` & `daily_picker`).
 
 Unified A-share data layer powering `star_picker` (`cn_data_full` STAR Market) and `daily_picker` (`baostock_csi300` / `cn_data_csi300`) with zero BaoStock dependency.
 
@@ -125,6 +128,6 @@ Before enabling production writes on live stores:
 
 ---
 
-## 6. Phase 2 Scope Note (`small_cap` / `small_cap_v2`)
+## 6. Phase 2 Evolution Note (`small_cap_v2` & `hub_v2`)
 
-`small_cap/`, `small_cap_v2/`, and `~/.qlib/qlib_data/cn_data_full/small_cap_cache/` are explicitly **untouched in Phase 1**. See `docs/cn_data_hub_design.md` §10 for the planned opt-in adapter interface (`SMALL_CAP_DATA_SOURCE=hub`) once active research concludes.
+`small_cap_v2` panel updates (`cn_data_hub/pipelines/micro_panels.py`) and the unified Hub-v2 bitemporal store (`cn_data_hub/v2/`) have since been delivered; see [`docs/AGENT_MAP.md`](./AGENT_MAP.md) for active production entrypoints.

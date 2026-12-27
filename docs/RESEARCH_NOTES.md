@@ -1,6 +1,7 @@
-# Qlib 量化研究实验记录（`my-research` 分支）
+# Qlib 早期基准研究实验归档（2026-11）
 
-> 记录 2026-11-29 ~ 2026-11-30 在 Mac (Apple M5) 与远程 Windows WSL2 (RTX 4070 Ti SUPER) 上围绕 A 股沪深 300 与美股标普 500 开展的基准实验、工程适配与核心结论。
+> [!NOTE]
+> **历史实验归档**：本文档记录 2026-11-29 ~ 2026-11-30 早期围绕 A 股沪深 300 与美股标普 500 开展的基础模型对比实验。现行生产主力体系（`us_supercore`、`us_centurion`、`us_apex`、`cn_data_hub/v2`、`cn_limit_lab`、`csi300_v2`、`small_cap_v2`、`signal_health`）请查阅 [`docs/AGENT_MAP.md`](./AGENT_MAP.md)。
 
 ---
 

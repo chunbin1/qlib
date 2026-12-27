@@ -532,8 +532,12 @@ def evaluate_signal_v3(
             if s_sub.empty:
                 continue
             by_d = s_sub.groupby(level=0, sort=False)
-            ic_ser = by_d.apply(lambda g: g["score"].corr(g[tgt], method="pearson") if len(g) >= 10 else np.nan).dropna()
-            ric_ser = by_d.apply(lambda g: g["score"].corr(g[tgt], method="spearman") if len(g) >= 10 else np.nan).dropna()
+            ic_ser = by_d.apply(
+                lambda g, _t=tgt: g["score"].corr(g[_t], method="pearson") if len(g) >= 10 else np.nan
+            ).dropna()
+            ric_ser = by_d.apply(
+                lambda g, _t=tgt: g["score"].corr(g[_t], method="spearman") if len(g) >= 10 else np.nan
+            ).dropna()
             ic_m = float(ic_ser.mean()) if len(ic_ser) else float("nan")
             ric_m = float(ric_ser.mean()) if len(ric_ser) else float("nan")
             ric_s = float(ric_ser.std()) if len(ric_ser) > 1 else float("nan")
@@ -947,7 +951,12 @@ def main() -> None:
             if c1 == c2:
                 corr_matrix[c1][c2] = 1.0
             else:
-                cs_c = corr_df[[c1, c2]].dropna().groupby(level=0, sort=False).apply(lambda g: g[c1].corr(g[c2], method="spearman"))
+                cs_c = (
+                    corr_df[[c1, c2]]
+                    .dropna()
+                    .groupby(level=0, sort=False)
+                    .apply(lambda g, _c1=c1, _c2=c2: g[_c1].corr(g[_c2], method="spearman"))
+                )
                 corr_matrix[c1][c2] = round(float(cs_c.mean()), 4)
 
     print("\n=== V3 Short-Horizon GBDT Headline Metrics ===", flush=True)

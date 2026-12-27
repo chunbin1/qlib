@@ -453,6 +453,7 @@ def _fit_lgb_huber_model(
     n_estimators = 30 if smoke else 1000
     early_stop = 10 if smoke else 60
     min_child = max(5, min(20, len(X_tr) // 20)) if smoke else 200
+    eff_n_jobs = 1 if (sys.platform == "darwin" and "torch" in sys.modules) else n_jobs
 
     model = lgb.LGBMRegressor(
         objective="huber",
@@ -469,7 +470,7 @@ def _fit_lgb_huber_model(
         reg_lambda=20.0 if smoke else 80.0,
         n_estimators=n_estimators,
         random_state=seed,
-        n_jobs=n_jobs,
+        n_jobs=eff_n_jobs,
         force_col_wise=True,
         verbose=-1,
     )

@@ -25,7 +25,7 @@ import os
 import sys
 import tarfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -408,7 +408,7 @@ def run_remote_training(work_dir: Path, out_dir: Path, run_midcap: bool = False)
     si_oos = si[oos_mask]
 
     meta_summary: dict[str, Any] = {
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "gpu_name": gpu_name,
         "bf16": use_bf16,
         "tree_seeds": TREE_SEEDS,
@@ -1100,7 +1100,7 @@ def run_insider_ablation_remote(
 
     diag_report: dict[str, Any] = {
         "schema_version": "us_supercore.insider_ablation.v1",
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "gpu_name": gpu_name,
         "bf16": use_bf16,
         "label_col": lcol,

@@ -161,8 +161,8 @@ def main() -> None:
             pm = p_dict[pool_k] & has_f
             hm = p_dict["hold_safe"]
 
-            def _rk(a: np.ndarray) -> np.ndarray:
-                return np.nan_to_num(cs_rank_pct_np(a, pm), nan=0.5).astype(np.float32)
+            def _rk(a: np.ndarray, _pm: np.ndarray = pm) -> np.ndarray:
+                return np.nan_to_num(cs_rank_pct_np(a, _pm), nan=0.5).astype(np.float32)
 
             rk_sz = _rk(facs["neg_mv"])
             rk_lt = _rk(-facs["turn20"])

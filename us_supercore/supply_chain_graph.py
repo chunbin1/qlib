@@ -834,7 +834,7 @@ def build_supply_chain_map(
 
     # Populate symbol_to_ecosystem strictly honoring SYMBOL_ECOSYSTEM_HISTORY as of `as_of_iso`
     all_curated_syms: set[str] = set()
-    for eco_key, eco_entry in ecosystems.items():
+    for _eco_key, eco_entry in ecosystems.items():
         for s in eco_entry["peers"]:
             all_curated_syms.add(s)
     all_curated_syms.update(SYMBOL_ECOSYSTEM_HISTORY.keys())

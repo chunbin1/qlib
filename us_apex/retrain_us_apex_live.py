@@ -528,8 +528,12 @@ def train_us_apex_live_fold_local(
         ("us_apex_live_meta.json", lambda p: p.write_text(json.dumps(live_meta, ensure_ascii=False, indent=2), encoding="utf-8")),
     ):
         tmp_p = out_dir / f".{fn}.tmp.{pid}"
-        saver(tmp_p)
-        os.replace(tmp_p, out_dir / fn)
+        try:
+            saver(tmp_p)
+            os.replace(tmp_p, out_dir / fn)
+        except BaseException:
+            tmp_p.unlink(missing_ok=True)
+            raise
 
     print(f"[US-Apex:{backend_label}] Saved live fold weights & metas -> {out_dir} in {time.time()-t0:.1f}s", flush=True)
     return live_meta

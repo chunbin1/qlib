@@ -134,7 +134,7 @@ def _inspect_parquet(path: Path) -> tuple[int | None, str | None, str | None, in
     """Return ``(row_count, min_date, max_date, n_cols)`` via Parquet footer metadata."""
     try:
         pf = pq.ParquetFile(path)
-    except Exception:
+    except (OSError, ValueError, pq.lib.ArrowException):
         return None, None, None, None
     meta = pf.metadata
     row_count = int(meta.num_rows) if meta is not None else None

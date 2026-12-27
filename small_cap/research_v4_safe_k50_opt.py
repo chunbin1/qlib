@@ -302,12 +302,18 @@ def main() -> None:
         w_rp = w_rp.ffill().fillna(1.0 / 3.0)
 
         # 4. Core (50% EW) + Mobile (50% top-1 by 40d Sharpe mom, cash if top mom < 0)
-        def make_core_rot(mom_win: int = 40, rebal_d: int = 10) -> pd.DataFrame:
-            mom = nav_df / nav_df.shift(mom_win) - 1.0
-            vol = ret_df.rolling(mom_win, min_periods=15).std().clip(lower=1e-4)
+        def make_core_rot(
+            mom_win: int = 40,
+            rebal_d: int = 10,
+            _nav_df: pd.DataFrame = nav_df,
+            _ret_df: pd.DataFrame = ret_df,
+            _idx: pd.Index = idx,
+        ) -> pd.DataFrame:
+            mom = _nav_df / _nav_df.shift(mom_win) - 1.0
+            vol = _ret_df.rolling(mom_win, min_periods=15).std().clip(lower=1e-4)
             sh_mom = mom / vol
-            w_out = pd.DataFrame(np.nan, index=idx, columns=nav_df.columns)
-            for i in range(0, len(idx), rebal_d):
+            w_out = pd.DataFrame(np.nan, index=_idx, columns=_nav_df.columns)
+            for i in range(0, len(_idx), rebal_d):
                 row_w = np.array([0.5 / 3.0, 0.5 / 3.0, 0.5 / 3.0])
                 scores = sh_mom.iloc[i].values
                 raw_m = mom.iloc[i].values
@@ -319,12 +325,18 @@ def main() -> None:
             return w_out.ffill().fillna(1.0 / 3.0)
 
         # 5. Full Dynamic Positive Sharpe-Momentum Rotation
-        def make_full_rot(mom_win: int = 40, rebal_d: int = 10) -> pd.DataFrame:
-            mom = nav_df / nav_df.shift(mom_win) - 1.0
-            vol = ret_df.rolling(mom_win, min_periods=15).std().clip(lower=1e-4)
+        def make_full_rot(
+            mom_win: int = 40,
+            rebal_d: int = 10,
+            _nav_df: pd.DataFrame = nav_df,
+            _ret_df: pd.DataFrame = ret_df,
+            _idx: pd.Index = idx,
+        ) -> pd.DataFrame:
+            mom = _nav_df / _nav_df.shift(mom_win) - 1.0
+            vol = _ret_df.rolling(mom_win, min_periods=15).std().clip(lower=1e-4)
             sh_mom = mom / vol
-            w_out = pd.DataFrame(np.nan, index=idx, columns=nav_df.columns)
-            for i in range(0, len(idx), rebal_d):
+            w_out = pd.DataFrame(np.nan, index=_idx, columns=_nav_df.columns)
+            for i in range(0, len(_idx), rebal_d):
                 scores = np.maximum(sh_mom.iloc[i].values, 0.0)
                 if np.nansum(scores) > 1e-6:
                     row_w = np.nan_to_num(scores) / np.nansum(scores)

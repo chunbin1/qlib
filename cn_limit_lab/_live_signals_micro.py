@@ -604,27 +604,35 @@ def _persist_live_focal_preds(
         return None
     clean["focal_minesweep_blend"] = clean["focal_minesweep_blend"].astype(np.float32)
 
+    import threading
+    from cn_data_hub.io import StoreLock
+
     out_dir = Path(hub_root).expanduser() / "models" / "micro_m1_focal_live"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "live_focal_preds.parquet"
 
-    if out_path.is_file():
-        old_df = pd.read_parquet(out_path, columns=req)
-        old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
-        old_df["code"] = old_df["code"].astype(str)
-        old_df["focal_minesweep_blend"] = old_df["focal_minesweep_blend"].astype(np.float32)
-        merged = pd.concat([old_df, clean], ignore_index=True)
-    else:
-        merged = clean
+    with StoreLock(out_dir, name=".live_focal_preds.lock", timeout_sec=60):
+        if out_path.is_file():
+            old_df = pd.read_parquet(out_path, columns=req)
+            old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
+            old_df["code"] = old_df["code"].astype(str)
+            old_df["focal_minesweep_blend"] = old_df["focal_minesweep_blend"].astype(np.float32)
+            merged = pd.concat([old_df, clean], ignore_index=True)
+        else:
+            merged = clean
 
-    merged = (
-        merged.drop_duplicates(subset=["date", "code"], keep="last" if allow_overwrite else "first")
-        .sort_values(["date", "code"], kind="mergesort")
-        .reset_index(drop=True)
-    )
-    tmp_path = out_dir / f".live_focal_preds.{os.getpid()}.tmp.parquet"
-    merged.to_parquet(tmp_path, index=False, compression="zstd")
-    os.replace(tmp_path, out_path)
+        merged = (
+            merged.drop_duplicates(subset=["date", "code"], keep="last" if allow_overwrite else "first")
+            .sort_values(["date", "code"], kind="mergesort")
+            .reset_index(drop=True)
+        )
+        tmp_path = out_dir / f".live_focal_preds.{os.getpid()}.{threading.get_ident()}.tmp.parquet"
+        try:
+            merged.to_parquet(tmp_path, index=False, compression="zstd")
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return out_path
 
 

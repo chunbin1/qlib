@@ -39,20 +39,29 @@ from typing import Any
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
+import importlib.machinery
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if (
     "qlib" not in sys.modules
     and (REPO_ROOT / "qlib" / "data" / "_libs").is_dir()
-    and not list((REPO_ROOT / "qlib" / "data" / "_libs").glob("*.so"))
+    and not any(
+        (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+        for ext in importlib.machinery.EXTENSION_SUFFIXES
+    )
 ):
+    _wt_resolved = str(REPO_ROOT.resolve())
     _orig_sys_path = list(sys.path)
-    sys.path = [p for p in sys.path if p not in ("", ".", str(REPO_ROOT))]
+    sys.path[:] = [
+        p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+    ]
     try:
         import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
     except ImportError:
         pass
     finally:
-        sys.path = _orig_sys_path
+        sys.path[:] = _orig_sys_path
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 

@@ -108,8 +108,10 @@ def compute_strict_splits() -> dict[str, str | int]:
 
 
 def _archive_existing(models_dir: Path) -> None:
+    from zoneinfo import ZoneInfo
+
     if models_dir.is_dir() and (models_dir / "model_meta.json").is_file():
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S")
         arch = models_dir / "archive" / stamp
         arch.mkdir(parents=True, exist_ok=True)
         for p in models_dir.glob("*"):

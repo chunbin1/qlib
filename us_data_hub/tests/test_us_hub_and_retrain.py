@@ -241,8 +241,9 @@ def test_apex_models_need_retrain_handles_utc_and_naive_timestamps(tmp_path: Pat
     assert dr._models_need_retrain(False) is False
 
     # 3) naive local ISO (legacy 04_train_monotone_qlib.py) -> must NOT trigger retrain
+    naive_local_iso = now_utc.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
     (models_dir / "trees_meta.json").write_text(
-        json.dumps({"trained_at": datetime.now().isoformat(timespec="seconds")}), encoding="utf-8"
+        json.dumps({"trained_at": naive_local_iso}), encoding="utf-8"
     )
     assert dr._models_need_retrain(False) is False
 

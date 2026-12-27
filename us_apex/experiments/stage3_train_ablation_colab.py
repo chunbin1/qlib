@@ -19,7 +19,7 @@ import argparse
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import lightgbm as lgb
@@ -330,7 +330,7 @@ def main() -> None:
     si_oos = si[oos_mask]
 
     meta_summary: dict = {
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "gpu_name": gpu_name,
         "bf16": use_bf16,
         "embargo_td": EMBARGO_TD,

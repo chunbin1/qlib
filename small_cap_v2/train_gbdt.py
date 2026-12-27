@@ -942,6 +942,7 @@ def train_predict_lgb_huber(
     early_stop = 8 if smoke else 60
     min_child = max(5, min(20, len(X_tr) // 20)) if smoke else 200
     num_leaves = 15 if smoke else 31
+    eff_n_jobs = 1 if (sys.platform == "darwin" and "torch" in sys.modules) else n_jobs
 
     preds = np.zeros(len(X_te), dtype=np.float64)
     best_iters: list[int] = []
@@ -962,7 +963,7 @@ def train_predict_lgb_huber(
             reg_lambda=20.0 if smoke else 80.0,
             n_estimators=n_estimators,
             random_state=seed,
-            n_jobs=n_jobs,
+            n_jobs=eff_n_jobs,
             force_col_wise=True,
             verbose=-1,
         )
@@ -1013,6 +1014,7 @@ def train_predict_lgb_rank_3d(
 
     preds = np.zeros(len(X_te), dtype=np.float64)
     best_iters: list[int] = []
+    eff_n_jobs = 1 if (sys.platform == "darwin" and "torch" in sys.modules) else n_jobs
 
     for seed in seeds:
         model = lgb.LGBMRanker(
@@ -1032,7 +1034,7 @@ def train_predict_lgb_rank_3d(
             reg_lambda=20.0 if smoke else 100.0,
             n_estimators=n_estimators,
             random_state=seed,
-            n_jobs=n_jobs,
+            n_jobs=eff_n_jobs,
             force_col_wise=True,
             verbose=-1,
         )
@@ -1833,10 +1835,17 @@ def train_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         te_dates_dt = dates_dt[te_pos]
         te_dates_ns = dates_ns[te_pos]
 
-        def _split_indices(fit_key: str, eval_key: str) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-            tr_idx = np.flatnonzero(tr_m & np.isfinite(targets[fit_key]))
-            va_idx = np.flatnonzero(va_m & np.isfinite(targets[fit_key]) & np.isfinite(targets[eval_key]))
-            sp = assert_actual_split_gaps(dates_dt[tr_idx], dates_dt[va_idx], te_dates_dt, fold, cal_map)
+        def _split_indices(
+            fit_key: str,
+            eval_key: str,
+            _tr_m: np.ndarray = tr_m,
+            _va_m: np.ndarray = va_m,
+            _te_dates_dt: np.ndarray = te_dates_dt,
+            _fold: dict[str, Any] = fold,
+        ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+            tr_idx = np.flatnonzero(_tr_m & np.isfinite(targets[fit_key]))
+            va_idx = np.flatnonzero(_va_m & np.isfinite(targets[fit_key]) & np.isfinite(targets[eval_key]))
+            sp = assert_actual_split_gaps(dates_dt[tr_idx], dates_dt[va_idx], _te_dates_dt, _fold, cal_map)
             return tr_idx, va_idx, sp
 
         # Model 1: lgb_open_1d

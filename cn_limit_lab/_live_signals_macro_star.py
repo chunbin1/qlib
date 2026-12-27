@@ -593,33 +593,41 @@ def _persist_live_star_c3_preds(
     if work.empty:
         return None
 
+    import threading
+    from cn_data_hub.io import StoreLock
+
     out_dir = Path(hub_root).expanduser() / "models" / "star_c3_live"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "live_star_c3_preds.parquet"
-    if out_path.is_file():
-        old_df = pd.read_parquet(out_path)
-        old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
-        old_df["code"] = old_df["code"].astype(str)
-        for c in cols[2:]:
-            if c not in old_df.columns:
-                old_df[c] = np.nan
-            old_df[c] = pd.to_numeric(old_df[c], errors="coerce").astype(np.float32)
-        if allow_overwrite:
-            merged = pd.concat([old_df[cols], work], ignore_index=True).drop_duplicates(
-                subset=["date", "code"], keep="last"
-            )
+    with StoreLock(out_dir, name=".live_star_c3_preds.lock", timeout_sec=60):
+        if out_path.is_file():
+            old_df = pd.read_parquet(out_path)
+            old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
+            old_df["code"] = old_df["code"].astype(str)
+            for c in cols[2:]:
+                if c not in old_df.columns:
+                    old_df[c] = np.nan
+                old_df[c] = pd.to_numeric(old_df[c], errors="coerce").astype(np.float32)
+            if allow_overwrite:
+                merged = pd.concat([old_df[cols], work], ignore_index=True).drop_duplicates(
+                    subset=["date", "code"], keep="last"
+                )
+            else:
+                # Preserve frozen per-branch values (combine_first keeps existing non-nulls, fills only missing)
+                idx_old = old_df[cols].drop_duplicates(subset=["date", "code"], keep="first").set_index(["date", "code"])
+                idx_new = work.drop_duplicates(subset=["date", "code"], keep="first").set_index(["date", "code"])
+                merged = idx_old.combine_first(idx_new).reset_index()[cols]
         else:
-            # Preserve frozen per-branch values (combine_first keeps existing non-nulls, fills only missing)
-            idx_old = old_df[cols].drop_duplicates(subset=["date", "code"], keep="first").set_index(["date", "code"])
-            idx_new = work.drop_duplicates(subset=["date", "code"], keep="first").set_index(["date", "code"])
-            merged = idx_old.combine_first(idx_new).reset_index()[cols]
-    else:
-        merged = work.drop_duplicates(subset=["date", "code"], keep="first")
+            merged = work.drop_duplicates(subset=["date", "code"], keep="first")
 
-    merged = merged.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
-    tmp_path = out_dir / f".live_star_c3_preds.{os.getpid()}.tmp.parquet"
-    merged.to_parquet(tmp_path, index=False, compression="zstd")
-    os.replace(tmp_path, out_path)
+        merged = merged.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
+        tmp_path = out_dir / f".live_star_c3_preds.{os.getpid()}.{threading.get_ident()}.tmp.parquet"
+        try:
+            merged.to_parquet(tmp_path, index=False, compression="zstd")
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return out_path
 
 

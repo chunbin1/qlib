@@ -802,7 +802,7 @@ def refresh_stage5_alphapilot_panels_incremental(
         if dst.is_file() and not dst.is_symlink():
             cmd.extend(["-z", str(dst)])
         cmd.extend(["-o", str(tmp), url])
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(30, int(timeout_sec) + 30))
         if proc.returncode != 0:
             tmp.unlink(missing_ok=True)
             if allow_404 and "404" in (proc.stderr or ""):

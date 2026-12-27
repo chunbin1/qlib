@@ -212,12 +212,16 @@ class TestMicroDataUpdater(unittest.TestCase):
             self.assertTrue(umd._is_post_close_timestamp(good_ts), f"Should accept {good_ts!r}")
 
     def test_suspended_day_nan_padding_limits_and_st_filter(self) -> None:
+        # Use pre-2026-07-06 dates so Main-Board ST 5% vs non-ST 10% limit distinction applies
         with tempfile.TemporaryDirectory() as td:
-            qlib_dir, cache_dir = _make_synthetic_cache(Path(td))
+            qlib_dir, cache_dir = _make_synthetic_cache(
+                Path(td),
+                dates=["2026-05-25", "2026-05-26", "2026-05-27", "2026-05-28", "2026-05-29"],
+            )
             panels_dir = cache_dir / "panels"
-            prev_rc = pd.read_parquet(panels_dir / "raw_close.parquet").loc[pd.Timestamp("2026-11-30")]
-            prev_ac = pd.read_parquet(panels_dir / "adj_close.parquet").loc[pd.Timestamp("2026-11-30")]
-            prev_fs = pd.read_parquet(panels_dir / "float_shares.parquet").loc[pd.Timestamp("2026-11-30")]
+            prev_rc = pd.read_parquet(panels_dir / "raw_close.parquet").loc[pd.Timestamp("2026-05-29")]
+            prev_ac = pd.read_parquet(panels_dir / "adj_close.parquet").loc[pd.Timestamp("2026-05-29")]
+            prev_fs = pd.read_parquet(panels_dir / "float_shares.parquet").loc[pd.Timestamp("2026-05-29")]
             names = json.loads((qlib_dir / "cn_stock_names.json").read_text(encoding="utf-8"))
 
             def _bar(dt_s: str, cl: float) -> dict[str, Any]:
@@ -234,26 +238,26 @@ class TestMicroDataUpdater(unittest.TestCase):
                 }
 
             bars_by_code = {
-                "SH600000": [_bar("2026-12-01", round(float(prev_rc["SH600000"]) * 1.10, 2)), _bar("2026-12-02", round(float(prev_rc["SH600000"]) * 1.11, 2))],
+                "SH600000": [_bar("2026-06-01", round(float(prev_rc["SH600000"]) * 1.10, 2)), _bar("2026-06-02", round(float(prev_rc["SH600000"]) * 1.11, 2))],
                 "SH600238": [
-                    _bar("2026-12-01", round(float(prev_rc["SH600238"]) * 1.05, 2)),
-                    _bar("2026-12-02", round(round(float(prev_rc["SH600238"]) * 1.05, 2) * 1.05, 2)),
+                    _bar("2026-06-01", round(float(prev_rc["SH600238"]) * 1.05, 2)),
+                    _bar("2026-06-02", round(round(float(prev_rc["SH600238"]) * 1.05, 2) * 1.05, 2)),
                 ],
-                "SH600678": [_bar("2026-12-01", round(float(prev_rc["SH600678"]) * 1.01, 2)), _bar("2026-12-02", round(float(prev_rc["SH600678"]) * 1.02, 2))],
-                "SZ000001": [_bar("2026-12-01", round(float(prev_rc["SZ000001"]) * 0.90, 2)), _bar("2026-12-02", round(float(prev_rc["SZ000001"]) * 0.92, 2))],
-                "SZ300001": [_bar("2026-12-02", round(float(prev_rc["SZ300001"]) * 1.02, 2))],  # suspended on 12-01!
-                "SH688001": [_bar("2026-12-01", round(float(prev_rc["SH688001"]) * 1.20, 2)), _bar("2026-12-02", round(float(prev_rc["SH688001"]) * 1.18, 2))],
-                "SH688999": [_bar("2026-12-01", round(float(prev_rc["SH688999"]) * 1.03, 2)), _bar("2026-12-02", round(float(prev_rc["SH688999"]) * 1.04, 2))],
+                "SH600678": [_bar("2026-06-01", round(float(prev_rc["SH600678"]) * 1.01, 2)), _bar("2026-06-02", round(float(prev_rc["SH600678"]) * 1.02, 2))],
+                "SZ000001": [_bar("2026-06-01", round(float(prev_rc["SZ000001"]) * 0.90, 2)), _bar("2026-06-02", round(float(prev_rc["SZ000001"]) * 0.92, 2))],
+                "SZ300001": [_bar("2026-06-02", round(float(prev_rc["SZ300001"]) * 1.02, 2))],  # suspended on 06-01!
+                "SH688001": [_bar("2026-06-01", round(float(prev_rc["SH688001"]) * 1.20, 2)), _bar("2026-06-02", round(float(prev_rc["SH688001"]) * 1.18, 2))],
+                "SH688999": [_bar("2026-06-01", round(float(prev_rc["SH688999"]) * 1.03, 2)), _bar("2026-06-02", round(float(prev_rc["SH688999"]) * 1.04, 2))],
             }
 
             res = umd.apply_incremental_panel_update(
                 cache_dir,
-                base_date="2026-11-30",
-                new_dates=["2026-12-01", "2026-12-02"],
+                base_date="2026-05-29",
+                new_dates=["2026-06-01", "2026-06-02"],
                 bars_by_code=bars_by_code,
                 stock_names=names,
             )
-            self.assertEqual(res["appended_dates"], ["2026-12-01", "2026-12-02"])
+            self.assertEqual(res["appended_dates"], ["2026-06-01", "2026-06-02"])
             self.assertEqual(res["st_names_flagged"], 3)
 
             rc_df = pd.read_parquet(panels_dir / "raw_close.parquet")
@@ -265,7 +269,7 @@ class TestMicroDataUpdater(unittest.TestCase):
             ld_df = pd.read_parquet(panels_dir / "limit_down.parquet")
             days_df = pd.read_parquet(panels_dir / "listed_days.parquet")
 
-            d1, d2 = pd.Timestamp("2026-12-01"), pd.Timestamp("2026-12-02")
+            d1, d2 = pd.Timestamp("2026-06-01"), pd.Timestamp("2026-06-02")
 
             # Suspended day NaN padding
             self.assertTrue(pd.isna(rc_df.loc[d1, "SZ300001"]))
@@ -297,9 +301,9 @@ class TestMicroDataUpdater(unittest.TestCase):
             self.assertTrue(bool(ld_df.loc[d1, "SZ000001"]))
             self.assertFalse(bool(lu_df.loc[d1, "SH688999"]))
 
-            # listed_days calendar increment
-            self.assertEqual(int(days_df.loc[d1, "SH600000"] - days_df.loc[pd.Timestamp("2026-11-30"), "SH600000"]), 1)
-            self.assertEqual(int(days_df.loc[d2, "SH600000"] - days_df.loc[pd.Timestamp("2026-11-30"), "SH600000"]), 2)
+            # listed_days calendar increment (2026-05-29 Friday -> 2026-06-01 Monday = +3, -> 2026-06-02 = +4)
+            self.assertEqual(int(days_df.loc[d1, "SH600000"] - days_df.loc[pd.Timestamp("2026-05-29"), "SH600000"]), 3)
+            self.assertEqual(int(days_df.loc[d2, "SH600000"] - days_df.loc[pd.Timestamp("2026-05-29"), "SH600000"]), 4)
 
     def test_partial_failure_preserves_official_end_date_and_retries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -620,6 +624,7 @@ class TestMicroDataUpdater(unittest.TestCase):
                     out_dir=out_dir,
                     target_date=expected_date,
                     skip_fetch=False,
+                    use_data_hub=False,
                     cache_dir=cache_dir,
                     models_dir=models_dir,
                 )

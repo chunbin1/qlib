@@ -103,7 +103,7 @@ def main() -> None:
         "v2_hybrid_50_50": signal_series_to_matrix(v2_hybrid, market),
     }
 
-    base_exec = ExecutionConfig(
+    _base_exec = ExecutionConfig(
         start_date="2020-01-02",
         end_date="2026-11-26",
         initial_cash=100_000_000.0,
@@ -351,7 +351,7 @@ def main() -> None:
     md.append("## 1. Baseline v1 + Track B Regime Overlay (`trend_breadth_step` & `trend_vol_light`)")
     md.append("")
     p1_rows = []
-    for k, item in part1_runs.items():
+    for _k, item in part1_runs.items():
         m23 = item["windows"]["2023-2026"]
         m20 = item["windows"]["2020-2026"]
         m25 = item["windows"]["2025"]
@@ -384,7 +384,7 @@ def main() -> None:
         ("lot_50w_open_5bp", "50万 Open+5bp"),
         ("lot_100w_open_5bp", "100万 Open+5bp"),
     ]
-    for cid, cdata in p1_stress.items():
+    for _cid, cdata in p1_stress.items():
         md.append(f"**{cdata['label']}**")
         md.append("")
         srows = []

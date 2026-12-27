@@ -442,8 +442,14 @@ def predict_batched(model, X, device, batch_size=2048):
 
 
 def main():
+    from zoneinfo import ZoneInfo
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    parser.add_argument(
+        "--as-of",
+        default=datetime.datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat(),
+        help="As-of date YYYY-MM-DD",
+    )
     parser.add_argument("--infer-only", action="store_true", help="Fast daily inference using cached Transformer weights")
     args = parser.parse_args()
 
@@ -599,7 +605,7 @@ def main():
         ("pred_ens_v2", "V2 Tri-Model (2/3 Tab + 1/3 TF)"),
     ]:
         dic = oos.groupby("date").apply(
-            lambda g: spearmanr(g[col], g["fwd_excess_20d"])[0] if g[col].notna().sum() >= 10 else np.nan
+            lambda g, _c=col: spearmanr(g[_c], g["fwd_excess_20d"])[0] if g[_c].notna().sum() >= 10 else np.nan
         ).dropna()
         ic_table[name] = {
             "mean_ic": round(float(dic.mean()), 4),

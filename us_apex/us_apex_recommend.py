@@ -5,12 +5,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 
 import numpy as np
 import pandas as pd
 
 CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 OUT_DIR = Path(__file__).resolve().parent
+RULE_COLS: tuple[str, ...] = ("m5_amihud_20d_fill", "idio_mom_120d", "fip_cont_60d", "anal_fb_60d", "fb_sent_20d")
 
 
 def main() -> None:
@@ -19,17 +21,36 @@ def main() -> None:
     parser.add_argument("--k", type=int, default=15, help="Number of long positions")
     parser.add_argument("--target-vol", type=float, default=0.22, help="Annualized target vol")
     parser.add_argument("--json-out", type=Path, default=OUT_DIR / "latest_recommendation.json")
+    parser.add_argument(
+        "--allow-missing-master-gate",
+        action="store_true",
+        help="Explicitly permit degraded trees+rule fallback when pred_master_gate.parquet is missing",
+    )
     args = parser.parse_args()
 
+    degraded_reasons: list[str] = []
     trees = pd.read_parquet(CACHE_DIR / "pred_monotone_trees.parquet")
     mg_path = CACHE_DIR / "pred_master_gate.parquet"
-    has_mg = mg_path.exists()
+    has_mg = mg_path.is_file()
+    if not has_mg and not args.allow_missing_master_gate:
+        raise FileNotFoundError(
+            f"Missing required MASTER-Gate predictions: {mg_path} "
+            "(pass --allow-missing-master-gate to explicitly opt into degraded trees+rule mode)"
+        )
     if has_mg:
         mg = pd.read_parquet(mg_path)
+        if mg.empty or "pred_master_gate" not in mg.columns:
+            raise RuntimeError(f"Corrupt or empty MASTER-Gate prediction table: {mg_path}")
         df = trees.merge(mg[["date", "symbol", "pred_master_gate"]], on=["date", "symbol"], how="left")
     else:
+        print(
+            f"[WARN][DEGRADED] {mg_path} missing; running explicit degraded trees+rule fallback (--allow-missing-master-gate)",
+            file=sys.stderr,
+            flush=True,
+        )
+        degraded_reasons.append("missing_pred_master_gate")
         df = trees.copy()
-        df["pred_master_gate"] = 0.0
+        df["pred_master_gate"] = np.nan
 
     dates = np.sort(df["date"].unique())
     as_of = pd.Timestamp(args.as_of) if args.as_of else pd.Timestamp(dates[-1])
@@ -40,10 +61,16 @@ def main() -> None:
         as_of = pd.Timestamp(prior[-1])
 
     day_df = df[df["date"] == as_of].copy()
+    req_pred_cols = ["pred_lgb_mono", "pred_cat_mono"] + (["pred_master_gate"] if has_mg else [])
+    for col in req_pred_cols:
+        if col not in day_df.columns or pd.to_numeric(day_df[col], errors="coerce").notna().sum() == 0:
+            raise RuntimeError(
+                f"Required prediction column {col!r} has 0 valid values on as_of={as_of.strftime('%Y-%m-%d')} (fail-closed)"
+            )
     for col in ["pred_lgb_mono", "pred_cat_mono", "pred_master_gate"]:
         m = day_df[col].mean()
         s = day_df[col].std()
-        day_df[f"{col}_z"] = ((day_df[col] - m) / (s + 1e-9)).fillna(0.0) if s > 1e-9 else 0.0
+        day_df[f"{col}_z"] = ((day_df[col] - m) / (s + 1e-9)).fillna(0.0) if (pd.notna(s) and s > 1e-9) else 0.0
 
     trees_mono = 0.5 * (day_df["pred_lgb_mono_z"] + day_df["pred_cat_mono_z"])
     if has_mg:
@@ -57,7 +84,16 @@ def main() -> None:
         columns=["date", "symbol", "close", "beta_spy_60", "fip_cont_60d", "idio_mom_120d", "fb_sent_20d", "fb_sent_accel", "earn_pead_score", "m5_amihud_20d_fill", "anal_fb_60d"],
     )
     day_panel = panel[panel["date"] == as_of].copy()
-    for c in ["m5_amihud_20d_fill", "idio_mom_120d", "fip_cont_60d", "anal_fb_60d", "fb_sent_20d"]:
+    if day_panel.empty:
+        raise RuntimeError(f"us_apex_panel.parquet has 0 rows on as_of={as_of.strftime('%Y-%m-%d')} (fail-closed)")
+    missing_rule_cols = [
+        c for c in RULE_COLS if c not in day_panel.columns or pd.to_numeric(day_panel[c], errors="coerce").notna().sum() == 0
+    ]
+    if missing_rule_cols:
+        raise RuntimeError(
+            f"us_apex_panel.parquet has all-NaN or missing zero_ml_rule columns on {as_of.strftime('%Y-%m-%d')}: {missing_rule_cols}"
+        )
+    for c in RULE_COLS:
         day_panel[f"rk_{c}"] = day_panel[c].rank(pct=True).fillna(0.5)
     day_panel["zero_ml_rule"] = (
         (1.0 - day_panel["rk_m5_amihud_20d_fill"]) + day_panel["rk_idio_mom_120d"] + day_panel["rk_fip_cont_60d"]
@@ -142,14 +178,14 @@ def main() -> None:
         ],
     }
     # Check upstream micro_5m staleness marker and surface degraded flag when stale
-    degraded_reasons: list[str] = []
     m5_fresh_p = CACHE_DIR / "micro_5m_freshness.json"
     if m5_fresh_p.is_file():
         try:
             m5_doc = json.loads(m5_fresh_p.read_text(encoding="utf-8"))
             if isinstance(m5_doc, dict) and bool(m5_doc.get("degraded")):
                 degraded_reasons.append(str(m5_doc.get("reason") or "stale_micro_5m"))
-        except Exception:
+        except (OSError, ValueError) as exc:
+            print(f"[WARN] Failed reading {m5_fresh_p}: {exc}", file=sys.stderr, flush=True)
             degraded_reasons.append("corrupt_micro_5m_freshness_meta")
     payload["degraded"] = bool(degraded_reasons)
     payload["degraded_reasons"] = degraded_reasons

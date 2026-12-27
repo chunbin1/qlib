@@ -220,11 +220,18 @@ def run_dual_lot_backtest(
         sc_bought_today = np.zeros(n_stocks, dtype=bool)
         def_bought_today = np.zeros(n_stocks, dtype=bool)
 
-        def _force_delist(sh_arr: np.ndarray, hd_arr: np.ndarray, slip: float, is_sc: bool) -> None:
+        def _force_delist(
+            sh_arr: np.ndarray,
+            hd_arr: np.ndarray,
+            slip: float,
+            is_sc: bool,
+            _consec_halted: np.ndarray = consec_halted,
+            _open_mark: np.ndarray = open_mark,
+        ) -> None:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_stamp_rmb, total_slip_rmb, delist_closes, sc_sell_trades, def_sell_trades
             for j in np.where(sh_arr > 1e-12)[0]:
-                if consec_halted[j] >= halted_thresh:
-                    gross = sh_arr[j] * open_mark[j]
+                if _consec_halted[j] >= halted_thresh:
+                    gross = sh_arr[j] * _open_mark[j]
                     fill_g = gross * (1.0 - slip) * (1.0 - cfg.delist_haircut)
                     comm = max(cfg.min_comm, fill_g * cfg.sell_comm_rate) if fill_g > 0 else 0.0
                     stamp = fill_g * cfg.stamp_duty if fill_g > 0 else 0.0
@@ -248,11 +255,19 @@ def run_dual_lot_backtest(
         pre_def_eq = float(np.sum(def_shares[def_shares > 1e-12] * open_mark[def_shares > 1e-12]))
         pre_nav = cash + pre_sc_eq + pre_def_eq
 
-        def _sell_shares(sh_arr: np.ndarray, hd_arr: np.ndarray, j: int, qty_adj: float, slip: float, is_sc: bool) -> bool:
+        def _sell_shares(
+            sh_arr: np.ndarray,
+            hd_arr: np.ndarray,
+            j: int,
+            qty_adj: float,
+            slip: float,
+            is_sc: bool,
+            _ao: np.ndarray = ao,
+        ) -> bool:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_stamp_rmb, total_slip_rmb, sc_sell_trades, def_sell_trades
             if qty_adj <= 1e-12:
                 return False
-            gross_mid = qty_adj * float(ao[j])
+            gross_mid = qty_adj * float(_ao[j])
             fill_notl = gross_mid * (1.0 - slip)
             comm = max(cfg.min_comm, fill_notl * cfg.sell_comm_rate)
             stamp = fill_notl * cfg.stamp_duty
@@ -278,14 +293,16 @@ def run_dual_lot_backtest(
             budget: float,
             slip: float,
             is_sc: bool,
+            _ro: np.ndarray = ro,
+            _ao: np.ndarray = ao,
         ) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb
             nonlocal sc_buy_trades, def_buy_trades, sc_star_skips, sc_main_skips, def_star_skips, def_high_price_skips
             bud = min(budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(ro[j])
-            adj_p = float(ao[j])
+            raw_p = float(_ro[j])
+            adj_p = float(_ao[j])
             n_raw, notl, comm = calc_buy_lot_order(
                 code=codes[j],
                 budget=bud,

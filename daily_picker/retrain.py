@@ -476,15 +476,34 @@ def train_transformer_remote(
             f"{ssh_host}:~/.qlib/qlib_data/cn_data_csi300/",
         ],
         check=True,
+        timeout=900,
     )
 
     subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", ssh_host, f"mkdir -p {remote_qlib_dir}/outputs {remote_stage}"],
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            ssh_host,
+            f"mkdir -p {remote_qlib_dir}/outputs {remote_stage}",
+        ],
         check=True,
+        timeout=60,
     )
     subprocess.run(
-        ["scp", "-o", "BatchMode=yes", str(script_path), f"{ssh_host}:{remote_script}"],
+        [
+            "scp",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            str(script_path),
+            f"{ssh_host}:{remote_script}",
+        ],
         check=True,
+        timeout=120,
     )
 
     remote_pkl = f"{remote_stage}/transformer_params.pkl"
@@ -504,12 +523,24 @@ def train_transformer_remote(
         f"--n-jobs 8"
     )
     print(f"[Transformer][Remote:{ssh_host}] 启动远程 GPU 训练...", flush=True)
-    subprocess.run(["ssh", "-o", "BatchMode=yes", ssh_host, remote_cmd], check=True)
+    subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host, remote_cmd],
+        check=True,
+        timeout=3600,
+    )
 
     out_pkl.parent.mkdir(parents=True, exist_ok=True)
     local_audit = out_pkl.parent / "transformer_audit.json"
-    subprocess.run(["scp", "-o", "BatchMode=yes", f"{ssh_host}:{remote_pkl}", str(out_pkl)], check=True)
-    subprocess.run(["scp", "-o", "BatchMode=yes", f"{ssh_host}:{remote_audit}", str(local_audit)], check=True)
+    subprocess.run(
+        ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"{ssh_host}:{remote_pkl}", str(out_pkl)],
+        check=True,
+        timeout=300,
+    )
+    subprocess.run(
+        ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"{ssh_host}:{remote_audit}", str(local_audit)],
+        check=True,
+        timeout=120,
+    )
     return json.loads(local_audit.read_text(encoding="utf-8"))
 
 
@@ -540,8 +571,10 @@ def archive_and_swap_models(
     staged_lgb_pkl: Path,
     model_meta: dict[str, Any],
 ) -> Path | None:
+    from zoneinfo import ZoneInfo
+
     models_dir.mkdir(parents=True, exist_ok=True)
-    ts_tag = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts_tag = dt.datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S")
     archive_dir = models_dir / "archive" / ts_tag
 
     archived_any = False
@@ -781,6 +814,7 @@ def main() -> None:
                     str(models_dir),
                 ],
                 check=True,
+                timeout=600,
             )
 
     print(

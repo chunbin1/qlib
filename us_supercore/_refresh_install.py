@@ -152,6 +152,7 @@ def download_alphapilot_incremental(
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=max(30, int(timeout) + 30),
             )
             http_code = (proc.stdout or "").strip()[-3:]
             if proc.returncode != 0:

@@ -424,8 +424,14 @@ def build_stock_panel(
 
 
 def main():
+    from zoneinfo import ZoneInfo
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    parser.add_argument(
+        "--as-of",
+        default=datetime.datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat(),
+        help="As-of date YYYY-MM-DD",
+    )
     args = parser.parse_args()
     as_of = args.as_of
 

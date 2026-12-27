@@ -1542,7 +1542,7 @@ def sync_micro_5m(
                 eff_end = mx.strftime("%Y-%m-%d")
                 break
         if eff_end is None:
-            eff_end = pd.Timestamp.now().strftime("%Y-%m-%d")
+            eff_end = pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y-%m-%d")
 
     eff_start = start_date
     if eff_start is None:

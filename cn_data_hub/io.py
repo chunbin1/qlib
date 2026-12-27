@@ -216,7 +216,7 @@ class StoreLock:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except Exception:
+        except (OSError, ValueError):
             return {}
 
     def acquire(self) -> "StoreLock":
@@ -252,8 +252,8 @@ class StoreLock:
         self._fh = fh
         try:
             cleanup_stale_tmp(self.root)
-        except Exception:
-            pass
+        except OSError as exc:
+            print(f"[cn_data_hub][WARN] cleanup_stale_tmp skipped for {self.root}: {exc}", file=sys.stderr)
         return self
 
     def release(self) -> None:

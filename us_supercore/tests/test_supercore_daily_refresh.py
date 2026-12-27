@@ -789,3 +789,42 @@ def test_overnight_and_v25_inference_compatible_with_clean_33f_and_trimmed_short
     )
     assert np.isfinite(pc).all() and np.isfinite(pl).all() and np.isfinite(pg).all()
 
+
+def test_infer_fundamental_models_fails_closed_on_missing_feature_col(tmp_path: Path) -> None:
+    """`_infer_fundamental_models_on_dates` must raise SuperCoreRefreshError instead of filling missing features with 0.0."""
+    import torch
+
+    from us_supercore._refresh_inference import MASTERFactorGateNet, _infer_fundamental_models_on_dates
+
+    models_root = tmp_path / "models"
+    fdir = models_root / "fund_v1"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "fund_v1_meta.json").write_text(
+        json.dumps({"tree_spec": [["idio_mom_120d", 1], ["missing_nonexistent_feat", 1]]}),
+        encoding="utf-8",
+    )
+    net = MASTERFactorGateNet(1, 1)
+    torch.save(
+        {
+            "state_dicts": [net.state_dict()],
+            "mono_spec": [["idio_mom_120d", 1]],
+            "mkt_cols": ["spy_ret_20d"],
+        },
+        fdir / "fund_v1_mg_5s.pt",
+    )
+    panel = pd.DataFrame(
+        {
+            "date": [pd.Timestamp("2026-12-18"), pd.Timestamp("2026-12-18")],
+            "symbol": ["AAPL", "MSFT"],
+            "idio_mom_120d": [0.1, 0.2],
+        }
+    )
+    mkt = pd.DataFrame({"spy_ret_20d": [0.02]}, index=pd.DatetimeIndex(["2026-12-18"]))
+    with pytest.raises(SuperCoreRefreshError, match="missing_nonexistent_feat"):
+        _infer_fundamental_models_on_dates(
+            panel_df=panel,
+            mkt_all=mkt,
+            target_dates=[pd.Timestamp("2026-12-18")],
+            models_dir=models_root,
+        )
+
