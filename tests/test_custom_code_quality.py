@@ -351,8 +351,22 @@ def test_us_apex_recommend_fail_closed_when_master_gate_or_rule_cols_missing(
         rec.main()
 
 
+def _expand_braces(pattern: str) -> list[str]:
+    """Expand a single `{a,b,c}` brace group in a relative path pattern."""
+    import re
+
+    m = re.search(r"\{([^{}]+)\}", pattern)
+    if not m:
+        return [pattern]
+    prefix, suffix = pattern[: m.start()], pattern[m.end() :]
+    results: list[str] = []
+    for opt in m.group(1).split(","):
+        results.extend(_expand_braces(f"{prefix}{opt.strip()}{suffix}"))
+    return results
+
+
 def test_agent_docs_map_and_custom_doc_links_valid() -> None:
-    """Root agent guides must index `docs/AGENT_MAP.md`, and custom docs must have zero dead relative links."""
+    """Root agent guides must index `docs/AGENT_MAP.md`, custom docs must have zero dead links, and AGENT_MAP backtick qlib paths must exist."""
     import re
 
     agent_map = QLIB_ROOT / "docs" / "AGENT_MAP.md"
@@ -360,6 +374,43 @@ def test_agent_docs_map_and_custom_doc_links_valid() -> None:
     map_text = agent_map.read_text(encoding="utf-8")
     for mod in CUSTOM_MODULE_DIRS:
         assert f"`{mod}/`" in map_text, f"docs/AGENT_MAP.md must document custom directory {mod}/"
+
+    # Verify every backtick-referenced qlib script/module/directory path in docs/AGENT_MAP.md exists on disk.
+    qlib_top_prefixes = tuple(f"{d}/" for d in (*CUSTOM_MODULE_DIRS, "scripts", "tests", "docs"))
+    missing_map_paths: list[str] = []
+    checked_count = 0
+    for m in re.finditer(r"`([^`\n]+)`", map_text):
+        span = m.group(1).strip()
+        tokens = span.split()
+        if not tokens:
+            continue
+        # Handle `python -m pkg.mod ...` and `python dir/script.py ...`
+        if tokens[0] == "python" and len(tokens) >= 2:
+            if tokens[1] == "-m" and len(tokens) >= 3:
+                mod_rel = tokens[2].replace(".", "/")
+                candidates = [QLIB_ROOT / f"{mod_rel}.py", QLIB_ROOT / mod_rel / "__init__.py", QLIB_ROOT / mod_rel / "__main__.py"]
+                checked_count += 1
+                if not any(c.exists() for c in candidates):
+                    missing_map_paths.append(f"`{span}` -> module {tokens[2]} not found")
+            elif tokens[1].startswith(qlib_top_prefixes):
+                checked_count += 1
+                if not (QLIB_ROOT / tokens[1]).exists():
+                    missing_map_paths.append(f"`{span}` -> {tokens[1]} not found")
+            continue
+
+        # Handle direct repo-relative paths (including `{a,b}` brace groups) under qlib custom/scripts/tests/docs prefixes.
+        first = tokens[0].rstrip(".,;:")
+        if first.startswith(qlib_top_prefixes) and "*" not in first and "<" not in first:
+            for expanded in _expand_braces(first):
+                # Runtime output artifact paths like `us_apex/latest_recommendation.json` may not exist in a fresh git checkout;
+                # enforce strict existence for all directories, `.py`, `.sh`, `.md` scripts/modules/docs.
+                if expanded.endswith(("/", ".py", ".sh", ".md")):
+                    checked_count += 1
+                    if not (QLIB_ROOT / expanded).exists():
+                        missing_map_paths.append(f"`{span}` -> {expanded} not found")
+
+    assert checked_count >= 45, f"Expected >=45 verified qlib paths in docs/AGENT_MAP.md, got {checked_count}"
+    assert not missing_map_paths, "Non-existent qlib paths in docs/AGENT_MAP.md:\n" + "\n".join(missing_map_paths)
 
     for root_doc_name in ("GEMINI.md", "CLAUDE.md", "AGENTS.md"):
         doc_p = QLIB_ROOT / root_doc_name
