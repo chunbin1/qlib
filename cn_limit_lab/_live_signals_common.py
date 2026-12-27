@@ -52,6 +52,8 @@ DEFAULT_M1_MODEL_DIR = DEFAULT_HUB_ROOT / "models" / "micro_m1_focal_live"
 DEFAULT_M1_OOF_PQ = Path("~/.qlib/cn_limit_lab_cache/micro_limit/pred_focal_full105_oof.parquet").expanduser()
 DEFAULT_STAR_MODELS_DIR = Path("~/.qlib/models/star_picker").expanduser()
 DEFAULT_STAR_OOF_DIR = Path("~/.qlib/models/rolling_star_v2").expanduser()
+DEFAULT_STAGE6_EXP_DIR = Path("~/.qlib/cn_opt_roadmap/stage6_experiments").expanduser()
+DEFAULT_STAGE6_AP_DIR = Path("~/.qlib/cn_opt_roadmap/stage6_alphapilot").expanduser()
 
 PICKS_CSV_COLUMNS: tuple[str, ...] = (
     "code",
@@ -192,6 +194,25 @@ STRATEGY_SPECS: dict[str, dict[str, Any]] = {
         "defensive_mode": "etf_gold_nasdaq_thermometer",
         "pool_label": "科创板高流动池(SH688*·ADV≥3000万·200+1股整手)",
         "description": "科创板SH688*(200+1股整手)双5d异构模型融合HubStore双时态PIT盈利/现金流催化(ΔROE+OCF/NP+利润加速)，周频缓冲选K=6(单行业≤2只·缓冲15)，叠加情绪温度计与黄金/纳指/国债ETF防守。",
+    },
+    "dual20_c4_k12_supercat_etf": {
+        "key": "dual20_c4_k12_supercat_etf",
+        "version": "hub_v2_stage6",
+        "name": "★ Stage6 冠军 · C4 双创 K12 整手 · CleanFlow+5m微观+炸板否决+温度计ETF",
+        "short_label": "C4双创Stage6·K12",
+        "tagline": "Stage6 盲测冠军",
+        "recommended": True,
+        "trainable": True,
+        "default_capital": 500_000.0,
+        "min_comm": 0.0,
+        "topk": 12,
+        "buffer_rank": 72,
+        "rebalance_period": 5,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:38",
+        "defensive_mode": "etf_gold_nasdaq_thermometer",
+        "pool_label": "双创上市≥3年池(SZ300*+SH688*·ADV≥2000万·炸板否决)",
+        "description": "Stage 6 盲测冠军 C4_Dual20_SuperCat：双创 SZ300*+SH688*(上市≥3年·ADV≥2000万)，CleanFlow+5m微观+外科手术炸板否决(is_blowoff_reversal_cn)+单行业≤2只(K=12·缓冲72)，叠加双创情绪温度计与黄金/纳指/10Y国债ETF防守。",
     },
 }
 

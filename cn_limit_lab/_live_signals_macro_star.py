@@ -1230,3 +1230,30 @@ def export_star_c3_k6_catalyst_etf(
         signal_mode="pure_ranked_signal",
         defensive_etfs_by_date=pure_star_def_etfs_by_date,
     )
+
+
+from cn_limit_lab._live_signals_stage6 import (  # noqa: E402
+    DEFAULT_C4_DUAL20_CFG,
+    build_c4_dual20_signal_matrices,
+    build_dual20_3y_context,
+    build_pure_ranked_daily_signals_dual20_c4,
+    compute_blowoff_reversal_cn_mask,
+    export_dual20_c4_k12_supercat_etf,
+)
+
+__all__ = [
+    "DEFAULT_C4_DUAL20_CFG",
+    "STAR_CUSTOM_FEATURES",
+    "_fill_star_oof_missing_dates",
+    "_persist_live_star_c3_preds",
+    "_score_live_star_boosters_3way_from_hub",
+    "_score_live_star_boosters_from_hub",
+    "build_c4_dual20_signal_matrices",
+    "build_dual20_3y_context",
+    "build_pure_ranked_daily_signals_dual20_c4",
+    "build_pure_ranked_daily_signals_star",
+    "compute_blowoff_reversal_cn_mask",
+    "export_dual20_c4_k12_supercat_etf",
+    "export_macro_core5_t0_etf",
+    "export_star_c3_k6_catalyst_etf",
+]

@@ -165,3 +165,194 @@ def test_star_c3_v4_loads_numpy2_core_pickles(tmp_path: Path) -> None:
     res = _load_star_c3_v4(spec, prices, score_dir=tmp_path / "live_scores")
     assert res["status"] in {"green", "yellow", "red"}
     assert res.get("latest_signal_date") == dates[-1].strftime("%Y-%m-%d")
+
+
+def test_default_registry_includes_supercore_and_cn_dual20_c4() -> None:
+    from signal_health.registry import DEFAULT_REGISTRY
+
+    by_id = {s.id: s for s in DEFAULT_REGISTRY}
+    ov = by_id["us_supercore_overnight"]
+    assert ov.market == "us"
+    assert ov.kind == "ml_cross_section"
+    assert ov.monitor_level == "core"
+    assert ov.page_link == "us-supercore"
+
+    sh = by_id["us_supercore_short"]
+    assert sh.market == "us"
+    assert sh.kind == "event_intraday"
+    assert sh.monitor_level == "watch"
+    assert sh.page_link == "us-supercore"
+
+    c4 = by_id["cn_dual20_c4"]
+    assert c4.market == "cn"
+    assert c4.kind == "rule_nav"
+    assert c4.monitor_level == "watch"
+    assert c4.page_link == "qlib-star"
+    assert c4.params["strategy_key"] == "dual20_c4_k12_supercat_etf"
+
+
+def test_us_supercore_and_c4_health_loaders_and_missing_cache_graceful(tmp_path: Path) -> None:
+    import json
+
+    rng = np.random.default_rng(123)
+    dates = pd.bdate_range("2025-06-02", periods=130)
+    syms = [f"US{i:03d}" for i in range(40)]
+
+    # Build synthetic US wide_open where signal at T predicts T+1 open -> T+6 open return
+    score_mat = rng.normal(0.0, 1.0, size=(len(dates), len(syms)))
+    daily_ret = 0.015 * np.vstack([np.zeros((2, len(syms))), score_mat[:-2]]) + rng.normal(
+        0.0, 0.006, size=(len(dates), len(syms))
+    )
+    open_mat = 100.0 * np.cumprod(1.0 + daily_ret, axis=0)
+    wide_open_path = tmp_path / "wide_open.parquet"
+    pd.DataFrame(open_mat, index=dates, columns=syms).to_parquet(wide_open_path)
+
+    # 1) SuperCore overnight (Stage 5 schema)
+    s5_rows = []
+    for di, d in enumerate(dates):
+        for si, s in enumerate(syms):
+            sc = float(score_mat[di, si])
+            s5_rows.append(
+                {
+                    "date": d.strftime("%Y-%m-%d"),
+                    "symbol": s,
+                    "score_stage5": sc,
+                    "z_s4_base": sc * 0.9,
+                    "z_s5_het_a": sc * 1.1,
+                    "z_s5_mg20": sc * 0.8,
+                }
+            )
+    s5_path = tmp_path / "supercore_stage5_signals.parquet"
+    pd.DataFrame(s5_rows).to_parquet(s5_path, index=False)
+
+    # 2) SuperCore intraday short (BE schema)
+    ev_dates = pd.bdate_range("2025-07-01", periods=90)
+    short_df = pd.DataFrame(
+        {
+            "d": [d.strftime("%Y%m%d") for d in ev_dates],
+            "symbol": ["AAPL"] * len(ev_dates),
+            "trigger": ["S1_BadNews", "S2_Overheat", "S3_ExtGap"] * 30,
+            "ret_exec": [0.006] * len(ev_dates),
+        }
+    )
+    short_path = tmp_path / "supercore_intraday_be_signals.parquet"
+    short_df.to_parquet(short_path, index=False)
+
+    # 3) CN Dual20 C4 backtest_summary.json
+    c4_dir = tmp_path / "dual20_c4_k12_supercat_etf"
+    c4_dir.mkdir(parents=True, exist_ok=True)
+    nav_dates = pd.bdate_range("2025-07-01", periods=100)
+    c4_series = [
+        {
+            "date": d.strftime("%Y-%m-%d"),
+            "nav": round(1.0 + 0.003 * i, 4),
+            "ew_nav": round(1.0 + 0.0005 * i, 4),
+            "csi300_nav": round(1.0 + 0.0003 * i, 4),
+        }
+        for i, d in enumerate(nav_dates)
+    ]
+    c4_summary = {
+        "windows": {
+            "2023-2026": {
+                "strategies": {
+                    "dual20_c4_k12_supercat_etf": {"series": c4_series}
+                }
+            }
+        }
+    }
+    (c4_dir / "backtest_summary.json").write_text(json.dumps(c4_summary), encoding="utf-8")
+    (c4_dir / "latest.json").write_text(
+        json.dumps({"latest_date": nav_dates[-1].strftime("%Y-%m-%d")}), encoding="utf-8"
+    )
+
+    specs = (
+        StrategyHealthSpec(
+            id="us_supercore_overnight",
+            name="美股 · 超核100 隔夜多头",
+            market="us",
+            kind="ml_cross_section",
+            monitor_level="core",
+            page_link="us-supercore",
+            loader="us_supercore_overnight",
+            params={
+                "signal_paths": [str(tmp_path / "missing_first.parquet"), str(s5_path)],
+                "horizon_days": 5,
+                "top_k": 10,
+                "min_cross_section": 20,
+            },
+        ),
+        StrategyHealthSpec(
+            id="us_supercore_short",
+            name="美股 · 超核100 日内做空腿",
+            market="us",
+            kind="event_intraday",
+            monitor_level="watch",
+            page_link="us-supercore",
+            loader="us_supercore_short",
+            params={"signal_paths": [str(short_path)], "slip_buffer": 0.0015},
+        ),
+        StrategyHealthSpec(
+            id="cn_dual20_c4",
+            name="A股 · 双创 Stage 6 冠军 (C4)",
+            market="cn",
+            kind="rule_nav",
+            monitor_level="watch",
+            page_link="qlib-star",
+            loader="hub_v2_nav",
+            params={
+                "summary_path": str(c4_dir / "backtest_summary.json"),
+                "strategy_key": "dual20_c4_k12_supercat_etf",
+                "bench_field": "ew_nav",
+                "freshness_picks_dir": str(c4_dir),
+            },
+        ),
+        # Missing cache strategy must degrade to stale/unavailable without crashing the report!
+        StrategyHealthSpec(
+            id="us_supercore_overnight_missing",
+            name="缺失缓存测试",
+            market="us",
+            kind="ml_cross_section",
+            monitor_level="watch",
+            page_link="us-supercore",
+            loader="us_supercore_overnight",
+            params={"signal_paths": [str(tmp_path / "does_not_exist.parquet")]},
+        ),
+        StrategyHealthSpec(
+            id="us_supercore_short_missing",
+            name="缺失日内缓存测试",
+            market="us",
+            kind="event_intraday",
+            monitor_level="watch",
+            page_link="us-supercore",
+            loader="us_supercore_short",
+            params={"signal_paths": [str(tmp_path / "missing_short.parquet")]},
+        ),
+    )
+
+    out_path = tmp_path / "signal_health.json"
+    report = build_signal_health_report(
+        registry=specs,
+        output_path=out_path,
+        score_dir=tmp_path / "live_scores",
+        cn_bars_dir=tmp_path / "missing_cn_bars",
+        us_wide_open=wide_open_path,
+    )
+    assert out_path.is_file()
+    by_id = {s["id"]: s for s in report["strategies"]}
+
+    assert by_id["us_supercore_overnight"]["status"] == "green"
+    assert by_id["us_supercore_overnight"]["headline"]["primary_value"] > 0.1
+    assert len(by_id["us_supercore_overnight"]["sub_branches"]) == 3
+
+    assert by_id["us_supercore_short"]["status"] == "green"
+    assert len(by_id["us_supercore_short"]["sub_branches"]) == 3
+
+    assert by_id["cn_dual20_c4"]["status"] == "green"
+    assert by_id["cn_dual20_c4"]["headline"]["primary_value"] > 0
+
+    for mid in ("us_supercore_overnight_missing", "us_supercore_short_missing"):
+        assert by_id[mid]["status"] == "unknown"
+        assert by_id[mid]["freshness"]["stale"] is True
+        assert by_id[mid]["freshness"]["unavailable"] is True
+        assert "unavailable" in by_id[mid]["status_reason"]
+

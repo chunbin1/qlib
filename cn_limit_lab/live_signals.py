@@ -73,6 +73,8 @@ from cn_limit_lab._live_signals_common import (
     DEFAULT_M1_MODEL_DIR,
     DEFAULT_M1_OOF_PQ,
     DEFAULT_OUT_ROOT,
+    DEFAULT_STAGE6_AP_DIR,
+    DEFAULT_STAGE6_EXP_DIR,
     DEFAULT_STAR_MODELS_DIR,
     DEFAULT_STAR_OOF_DIR,
     ETF_CN_NAMES,
@@ -100,11 +102,14 @@ from cn_limit_lab._live_signals_io import (
     build_trades_from_daily_targets,
 )
 from cn_limit_lab._live_signals_macro_star import (
+    DEFAULT_C4_DUAL20_CFG,
     STAR_CUSTOM_FEATURES,
     _fill_star_oof_missing_dates,
     _persist_live_star_c3_preds,
     _score_live_star_boosters_from_hub,
+    build_pure_ranked_daily_signals_dual20_c4,
     build_pure_ranked_daily_signals_star,
+    export_dual20_c4_k12_supercat_etf,
     export_macro_core5_t0_etf,
     export_star_c3_k6_catalyst_etf,
 )
@@ -125,8 +130,11 @@ __all__ = [
     "DEFAULT_M1_MODEL_DIR",
     "DEFAULT_M1_OOF_PQ",
     "DEFAULT_OUT_ROOT",
+    "DEFAULT_STAGE6_AP_DIR",
+    "DEFAULT_STAGE6_EXP_DIR",
     "DEFAULT_STAR_MODELS_DIR",
     "DEFAULT_STAR_OOF_DIR",
+    "DEFAULT_C4_DUAL20_CFG",
     "ETF_CN_NAMES",
     "MICRO_DIR",
     "PICKS_CSV_COLUMNS",
@@ -148,10 +156,12 @@ __all__ = [
     "_write_strategy_outputs",
     "blend_m2_microsoft_signal",
     "build_m2_zero_ml_5m_composite",
+    "build_pure_ranked_daily_signals_dual20_c4",
     "build_pure_ranked_daily_signals_micro",
     "build_pure_ranked_daily_signals_star",
     "build_trades_from_daily_targets",
     "classify_regime_code",
+    "export_dual20_c4_k12_supercat_etf",
     "export_macro_core5_t0_etf",
     "export_micro_m1_or_r1",
     "export_star_c3_k6_catalyst_etf",
@@ -219,6 +229,11 @@ def export_strategy_signals(
             )
         elif k == "star_c3_k6_catalyst_etf":
             res = export_star_c3_k6_catalyst_etf(
+                hub_root=h_root, out_root=o_root, target_date=target_date,
+                history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
+            )
+        elif k == "dual20_c4_k12_supercat_etf":
+            res = export_dual20_c4_k12_supercat_etf(
                 hub_root=h_root, out_root=o_root, target_date=target_date,
                 history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
             )
