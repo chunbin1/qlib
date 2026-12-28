@@ -326,3 +326,143 @@ def test_pure_micro_export_writes_display_metrics_to_csv(tmp_path: Path) -> None
     assert by_code["SH513100"]["amt_med20_wan"] == "25100.0"
 
 
+def test_pure_micro_export_and_stateful_sim_contiguous_ranks_with_smaller_cap_ineligible_stocks(
+    tmp_path: Path,
+) -> None:
+    """Regression for 2026-12-25 sparse-rank bug:
+    Even when dozens of smaller-cap `buy_eligible=False, hold_safe=True` stocks have HIGHER `-log(circ_mv)` scores
+    than `buy_eligible=True` stocks:
+      1) `build_pure_ranked_daily_signals_micro` assigns strict `1..N` contiguous ranks to `buy_eligible=True`
+         stocks and `rank=0` (preserving `score` & `hold_safe`) to `buy_eligible=False` stocks;
+      2) `_write_strategy_outputs` stably keeps all `buy_eligible=1` rows (`1..N`) at the top, followed by
+         `buy_eligible=0` rows sorted by `-score, code`, then defensive ETFs;
+      3) `simulate_stateful_daily_targets_micro` checks `hold_buffer=18` strictly against the `1..N`
+         `buy_eligible` ranks (not sparse global `hold_safe` ranks), keeping top-18 `buy_eligible` holdings.
+    """
+    cal = pd.DatetimeIndex(pd.bdate_range("2026-12-18", periods=6))
+    n_days = len(cal)
+    # 40 smaller-cap ineligible/mine-swept stocks (idx 0..39) + 10 buy_eligible clean stocks (idx 40..49)
+    inelig_codes = [f"SZ300{100 + i:03d}" for i in range(40)]
+    elig_codes = [f"SZ301{100 + i:03d}" for i in range(10)]
+    codes = inelig_codes + elig_codes
+    n_st = len(codes)
+
+    # Smaller circ_mv -> higher `-log(circ_mv)` score: ineligible 0..39 have scores -19.00..-19.39,
+    # while buy_eligible 40..49 have lower scores -20.20..-20.29 (would be global ranks 41..50 if merged!)
+    base_scores = np.array(
+        [-19.00 - 0.01 * i for i in range(40)] + [-20.20 - 0.01 * i for i in range(10)],
+        dtype=np.float32,
+    )
+    sc_np = np.tile(base_scores, (n_days, 1))
+    el_np = np.zeros((n_days, n_st), dtype=bool)
+    el_np[:, 40:] = True
+    hm_np = np.ones((n_days, n_st), dtype=bool)
+    hm_np[-1, 39] = False  # one ineligible stock also fails hold_safe on last day
+    sc_np[-1, 38] = np.nan  # one ineligible stock has NaN score on last day
+    pool_mask = np.zeros((n_days, n_st), dtype=bool)
+    pool_mask[:, 20:] = True  # idx 0..19 are outside Bot400 (`pmask=False`) but `hold_safe=True`
+    rc_np = np.full((n_days, n_st), 12.50, dtype=np.float32)
+
+    # Day 0..4: 100% stock exposure (tests rebalance on day 5 if stock_exp=1.0);
+    # Also test 0% stock / 100% ETF defensive day on export
+    exp_def = pd.Series([1.0] * (n_days - 1) + [0.0], index=cal)
+    etf_codes = ["SH511260", "SH518880"]
+    etf_w_np = np.tile(np.array([[1.0, 0.0]], dtype=np.float64), (n_days, 1))
+    etf_close_np = np.tile(np.array([[136.850, 7.420]], dtype=np.float64), (n_days, 1))
+    last_dt = cal[-1].strftime("%Y-%m-%d")
+
+    pure_rows_by_date, def_etfs_by_date = ls.build_pure_ranked_daily_signals_micro(
+        cal=cal,
+        codes=codes,
+        sc_np=sc_np,
+        el_np=el_np,
+        hm_np=hm_np,
+        pool_mask=pool_mask,
+        rc_np=rc_np,
+        exp_s=exp_def,
+        etf_codes=etf_codes,
+        etf_w_np=etf_w_np,
+        etf_close_np=etf_close_np,
+        export_dates=[last_dt],
+    )
+    rows = pure_rows_by_date[last_dt]
+    elig_rows = [r for r in rows if r["asset_type"] == "stock" and r["buy_eligible"]]
+    rej_rows = [r for r in rows if r["asset_type"] == "stock" and not r["buy_eligible"]]
+
+    assert [r["code"] for r in elig_rows] == elig_codes
+    assert [int(r["rank"]) for r in elig_rows] == list(range(1, 11))
+    assert len(rej_rows) == 40
+    assert all(int(r["rank"]) == 0 for r in rej_rows)
+    # Finite scores & hold_safe flags preserved on buy_eligible=False rows
+    rej_by_code = {r["code"]: r for r in rej_rows}
+    assert rej_by_code[inelig_codes[0]]["score"] == -19.0
+    assert rej_by_code[inelig_codes[0]]["hold_safe"] is True
+    assert rej_by_code[inelig_codes[39]]["hold_safe"] is False
+    assert rej_by_code[inelig_codes[38]]["score"] is None
+
+    # Verify _write_strategy_outputs CSV ordering: 1..10 buy_eligible -> 39 finite-score rej_rows desc -> 1 NaN rej_row -> ETFs
+    out_dir = tmp_path / "micro_m2_microsoft_k6_etf"
+    names = {**{c: f"测试{c}" for c in codes}, **ls.ETF_CN_NAMES}
+    ls._write_strategy_outputs(
+        "micro_m2_microsoft_k6_etf",
+        ls.STRATEGY_SPECS["micro_m2_microsoft_k6_etf"],
+        [last_dt],
+        pure_rows_by_date,
+        {last_dt: 0.0},
+        {last_dt: 1.0},
+        names,
+        out_dir,
+        pool_count_by_date={last_dt: 30},
+        eligible_count_by_date={last_dt: 10},
+        is_macro_etf=False,
+        signal_mode="pure_ranked_signal",
+        defensive_etfs_by_date=def_etfs_by_date,
+    )
+    with (out_dir / f"picks_{last_dt}.csv").open("r", encoding="utf-8") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert [r["code"] for r in csv_rows[:10]] == elig_codes
+    assert [int(r["rank"]) for r in csv_rows[:10]] == list(range(1, 11))
+    assert all(r["buy_eligible"] == "1" for r in csv_rows[:10])
+    csv_rej = [r for r in csv_rows if r["asset_type"] == "stock" and r["buy_eligible"] == "0"]
+    assert len(csv_rej) == 40
+    assert all(r["rank"] == "0" for r in csv_rej)
+    # Finite-score rejected rows preserve descending score order; empty-score row comes last among stocks
+    assert csv_rej[0]["code"] == inelig_codes[0]
+    assert csv_rej[0]["score"] == "-19.000000"
+    assert csv_rej[-1]["code"] == inelig_codes[38]
+    assert csv_rej[-1]["score"] == ""
+    assert csv_rows[-1]["asset_type"] == "etf"
+
+    # Verify stateful simulator (`trades.json` source): on Day 5 rebalance (step 5 % 5 == 0),
+    # initial Top-6 holdings drift to buy_eligible ranks 3..8 (<= hold_buffer=18), NOT sparse global ranks 43..48 (> 18),
+    # so zero holdings are falsely rotated out!
+    sc_rebal = sc_np.copy()
+    # On Day 5 (index 5), make elig_codes[6], elig_codes[7] jump to #1, #2 among buy_eligible, pushing
+    # initial holdings elig_codes[0..5] to buy_eligible ranks #3..#8 (all <= hold_buffer=18)
+    sc_rebal[5, 46] = -20.10
+    sc_rebal[5, 47] = -20.11
+    stateful = ls.simulate_stateful_daily_targets_micro(
+        cal,
+        codes,
+        sc_rebal,
+        el_np,
+        hm_np,
+        rc_np,
+        pd.Series([1.0] * n_days, index=cal),
+        etf_codes,
+        etf_w_np,
+        etf_close_np,
+        mode="buffer",
+        top_k=6,
+        hold_buffer=18,
+        rebal_freq=5,
+        start_date=cal[0].strftime("%Y-%m-%d"),
+    )
+    day5_held = [
+        r for r in stateful[last_dt] if r["asset_type"] == "stock" and float(r["target_weight"]) > 0
+    ]
+    assert {r["code"] for r in day5_held} == set(elig_codes[:6])
+    assert [int(r["rank"]) for r in day5_held] == [3, 4, 5, 6, 7, 8]
+
+
+

@@ -573,16 +573,26 @@ def _write_strategy_outputs(
         reg_code, reg_label = classify_regime_code(sc_e, df_e, is_macro_etf=is_macro_etf)
 
         if is_pure_signal:
-            # Pure ranked signal: buy_eligible stocks by rank asc -> rejected stocks -> defensive ETFs
-            rows_sorted = sorted(
-                rows_raw,
-                key=lambda r: (
+            # Pure ranked signal: buy_eligible stocks by rank asc -> rejected stocks (by rank if >0, else -score, code) -> defensive ETFs
+            def _pure_row_sort_key(r: dict[str, Any]) -> tuple[int, int, int, int, float, str]:
+                raw_sc = r.get("score")
+                has_sc = (
+                    raw_sc is not None
+                    and not isinstance(raw_sc, bool)
+                    and isinstance(raw_sc, (int, float))
+                    and math.isfinite(float(raw_sc))
+                )
+                rk = int(r["rank"]) if int(r.get("rank") or 0) > 0 else 10**9
+                return (
                     0 if r["asset_type"] == "stock" else 1,
                     0 if r.get("buy_eligible", True) else 1,
-                    int(r["rank"]) if int(r.get("rank") or 0) > 0 else 10**9,
+                    rk,
+                    0 if has_sc else 1,
+                    -float(raw_sc) if has_sc else 0.0,
                     to_qlib_code(r["code"]),
-                ),
-            )
+                )
+
+            rows_sorted = sorted(rows_raw, key=_pure_row_sort_key)
         else:
             # Legacy target-weight mode (e.g. T2 CoreMacro5): active holdings first, then watchlist
             rows_sorted = sorted(

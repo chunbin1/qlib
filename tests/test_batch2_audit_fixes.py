@@ -234,7 +234,7 @@ def test_qp1_7_pit_asof_defaults_to_first_notice_ts_safe_and_blocks_delayed_earl
 
 
 def test_qp1_8_micro_hold_buffer_preserves_continuous_score_and_rank() -> None:
-    """HoldBuffer ranks over (elig | hold_safe) and exports in_open_pool=False rows with finite score & rank."""
+    """Micro M1/M2/R1 ranks buy_eligible 1..N (planner_cn rank_against_hold_eligible=False) while exporting non-open-pool hold_safe rows with rank=0 & finite score."""
     from cn_limit_lab._live_signals_micro import build_pure_ranked_daily_signals_micro
 
     cal = pd.DatetimeIndex(["2026-12-24"])
@@ -264,11 +264,14 @@ def test_qp1_8_micro_hold_buffer_preserves_continuous_score_and_rank() -> None:
     rows = {r["code"]: r for r in out["2026-12-24"]}
     assert "SH600002" in rows
     assert rows["SH600002"]["in_open_pool"] is False
+    assert rows["SH600002"]["buy_eligible"] is False
     assert rows["SH600002"]["hold_safe"] is True
     assert rows["SH600002"]["score"] == pytest.approx(2.0)
-    assert rows["SH600002"]["rank"] == 1  # top continuous HoldBuffer rank (never 0 or dropped!)
+    assert rows["SH600002"]["rank"] == 0  # non-open-pool row never steals 1..N buy_eligible rank
     assert rows["SH600003"]["in_open_pool"] is True
-    assert rows["SH600003"]["rank"] == 2
+    assert rows["SH600003"]["rank"] == 1
+    assert rows["SH600001"]["in_open_pool"] is True
+    assert rows["SH600001"]["rank"] == 2
 
 
 # ---------------------------------------------------------------------------
