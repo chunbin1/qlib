@@ -777,15 +777,28 @@ def fetch_micro_5m_chain(
         for k_pair, cnt in pair_counts.items():
             if 1 <= int(cnt) < 48 and k_pair not in covered_pairs and k_pair not in partial_candidates:
                 d_p, sym_p = k_pair
+                sub_p = ann.loc[(ann["_d"] == d_p) & (ann["symbol"] == sym_p), list(BRONZE_COLUMNS)].copy()
+                if sub_p.empty or not (float(sub_p["volume"].sum()) > 0.0 or float(sub_p["amount"].sum()) > 0.0):
+                    continue
+                # On multi-day pulls (`s_iso < e_iso`), a ring-buffer provider's oldest date per symbol
+                # (`d_p == min_d_in_prov_by_sym[sym_p]`) is head-truncated (e.g. Sina 1023-bar ceiling cutting off
+                # 09:35 into 47 bars 09:40..15:00, or 11 bars 14:10..15:00). Always discard such truncated earliest
+                # days (even when `has_daily_active` is True!) unless it is a complete 36-bar 10:35..15:00 statutory
+                # morning-halt session!
+                if s_iso < e_iso and d_p == min_d_in_prov_by_sym.get(sym_p, d_p):
+                    mins_p = ((sub_p["ts"].to_numpy(dtype=np.int64) + UTC8_MS) // 60_000) % 1440
+                    is_complete_1030_resume = (
+                        int(cnt) == 36
+                        and len(mins_p) == 36
+                        and int(mins_p.min()) == 635
+                        and int(mins_p.max()) == 900
+                    )
+                    if not is_complete_1030_resume:
+                        continue
                 is_etf_sym = sym_p.startswith(("51", "56", "58", "15"))
                 has_daily_active = float(daily_amounts.get(k_pair, 0.0)) > 0.0
-                # Allow ETF morning-halt partial days (typically 36 bars 10:35..15:00) even before daily Silver runs,
-                # excluding truncated earliest-day window cutoffs on multi-day pulls when daily Silver is absent.
-                is_not_window_cutoff = (s_iso == e_iso) or (d_p > min_d_in_prov_by_sym.get(sym_p, d_p)) or (int(cnt) == 36)
-                if has_daily_active or (is_etf_sym and explicit_mode and is_not_window_cutoff):
-                    sub_p = ann.loc[(ann["_d"] == d_p) & (ann["symbol"] == sym_p), list(BRONZE_COLUMNS)].copy()
-                    if not sub_p.empty and (float(sub_p["volume"].sum()) > 0.0 or float(sub_p["amount"].sum()) > 0.0):
-                        partial_candidates[k_pair] = (prov, sub_p)
+                if has_daily_active or (is_etf_sym and explicit_mode):
+                    partial_candidates[k_pair] = (prov, sub_p)
         if not new_complete:
             provider_stock_days[prov] = 0
             continue

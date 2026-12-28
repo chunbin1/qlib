@@ -528,18 +528,20 @@ def compute_causal_etf_nav_series(
 
     # If sync-daily runs intraday/early post-close (15:05-18:30 CST) BEFORE target cutoff NAV is published,
     # prefer exchange post-close IOPV snapshot `iopv_close[T]` when available!
-    expected_min_ref = cutoff_dates.to_numpy(dtype="datetime64[ns]")
+    # For US QDII: Monday expects Friday (T - 3 calendar days); Tue..Fri expects yesterday (T - 1 calendar day).
+    dow_vals = bars["date"].dt.dayofweek.to_numpy(dtype=np.int64)
+    us_expected_lag_days = np.where(dow_vals == 0, 3, 1)
+    expected_us_ref = (bars["date"] - pd.to_timedelta(us_expected_lag_days, unit="D")).to_numpy(dtype="datetime64[ns]")
     nav_lagging_today = np.isnat(ref_dt_vals) | (
         (not is_us_qdii) & (ref_dt_vals < bar_dt_vals)
     ) | (
-        is_us_qdii & (ref_dt_vals < (bar_dt_vals - np.timedelta64(4, "D")))
+        is_us_qdii & (ref_dt_vals < expected_us_ref)
     )
     use_iopv = nav_lagging_today & np.isfinite(iopv_arr) & (iopv_arr > 0.0)
     causal_nav = np.where(use_iopv, iopv_arr, eff_nav)
     out_ref_dt = pd.Series(ref_nav_dt, index=bars.index, dtype="datetime64[ns]")
     if np.any(use_iopv):
         out_ref_dt.loc[use_iopv] = bars.loc[use_iopv, "date"]
-    _ = expected_min_ref
 
     valid_prem = np.isfinite(rc_np) & (rc_np > 0.0) & np.isfinite(causal_nav) & (causal_nav > 0.0)
     prem_pct = np.where(valid_prem, (rc_np / np.where(valid_prem, causal_nav, 1.0) - 1.0) * 100.0, np.nan)
@@ -705,6 +707,61 @@ def append_bronze_etf_5m_month(
     return written
 
 
+def prune_bronze_etf_head_truncated_days(bronze_etf_dir: Path | str) -> dict[str, Any]:
+    """Remove fixed-window ring-buffer earliest-day head-truncated fragments from ``bronze_etf_dir``.
+
+    Across all archived monthly shards, if a symbol's earliest date (or any ``<48``-bar fragment lacking ``09:35``)
+    is NOT a complete 36-bar ``10:35..15:00`` statutory morning-halt day, removes that truncated symbol-day.
+    """
+    b_dir = Path(bronze_etf_dir).expanduser()
+    if not b_dir.is_dir():
+        return {"ok": True, "removed_symbol_days": [], "removed_rows": 0}
+    files = sorted(fp for fp in b_dir.glob("*.parquet") if _YEARLY_OR_MONTHLY_PQ_RE.match(fp.name))
+    if not files:
+        return {"ok": True, "removed_symbol_days": [], "removed_rows": 0}
+
+    removed_pairs: list[tuple[str, str, int]] = []
+    removed_rows = 0
+    with hub_io.StoreLock(b_dir, name=".bronze_etf_5m.lock"):
+        dfs_by_fp: list[tuple[Path, pd.DataFrame]] = [(fp, pq.read_table(fp).to_pandas()) for fp in files]
+        non_empty = [df for _, df in dfs_by_fp if not df.empty]
+        if not non_empty:
+            return {"ok": True, "removed_symbol_days": [], "removed_rows": 0}
+        all_df = pd.concat(non_empty, ignore_index=True)
+        ts_bj_all = all_df["ts"].to_numpy(dtype=np.int64) + UTC8_MS
+        all_df["_d"] = pd.to_datetime(ts_bj_all, unit="ms").strftime("%Y-%m-%d")
+        min_d_by_sym = all_df.groupby("symbol", sort=False)["_d"].min().to_dict()
+
+        for fp, df in dfs_by_fp:
+            if df.empty:
+                continue
+            ts_bj = df["ts"].to_numpy(dtype=np.int64) + UTC8_MS
+            d_col = pd.to_datetime(ts_bj, unit="ms").strftime("%Y-%m-%d")
+            m_col = ((ts_bj % DAY_MS) // 60_000).astype(np.int16)
+            work = pd.DataFrame({"symbol": df["symbol"].to_numpy(), "_d": d_col, "_m": m_col})
+            bad_pairs: set[tuple[str, str]] = set()
+            for (sym_v, d_v), g in work.groupby(["symbol", "_d"], sort=False):
+                cnt = len(g)
+                if cnt < 48 and str(d_v) == str(min_d_by_sym.get(sym_v, d_v)):
+                    is_1030_halt = cnt == 36 and int(g["_m"].min()) == 635 and int(g["_m"].max()) == 900
+                    if not is_1030_halt:
+                        bad_pairs.add((str(sym_v), str(d_v)))
+                        removed_pairs.append((str(sym_v), str(d_v), int(cnt)))
+            if bad_pairs:
+                keep_mask = [
+                    (str(s_v), str(d_v)) not in bad_pairs
+                    for s_v, d_v in zip(df["symbol"].tolist(), d_col.tolist())
+                ]
+                cleaned = df.loc[keep_mask].reset_index(drop=True)
+                removed_rows += int(len(df) - len(cleaned))
+                write_parquet_zstd_atomic(cleaned, fp, schema=BRONZE_5M_SCHEMA)
+    return {
+        "ok": True,
+        "removed_symbol_days": removed_pairs,
+        "removed_rows": removed_rows,
+    }
+
+
 def load_bronze_etf_5m_bars(
     bronze_etf_dir: Path | str,
     *,
@@ -762,7 +819,7 @@ def aggregate_etf_5m_checkpoints(
       - Post-resumption quiet slots ``slot > first_traded_slot`` causally forward-fill prior close
         with ``amount = 0.0``.
     """
-    out_cols = ["date", "code", *ALL_ETF_M5_COLS, "_bar_morning_halted"]
+    out_cols = ["date", "code", *ALL_ETF_M5_COLS, "_bar_morning_halted", "_first_traded_slot"]
     canon = _canonicalize_etf_bronze_bars_df(bars_5m_df, shift_plus_5min=shift_plus_5min)
     if canon.empty:
         return pd.DataFrame(columns=out_cols)
@@ -840,8 +897,8 @@ def aggregate_etf_5m_checkpoints(
         amt_1430_1455 = float(np.sum(a_arr[41:47]))
         amt_up_to_1430 = float(np.sum(a_arr[0:42]))
 
-        # Morning halted on 5m bars iff no trade occurred at 09:35 (first_slot > 0)
-        bar_morning_halted = bool(first_slot > 0 or amt_0935 <= 0.0 or not math.isfinite(c_arr[0]))
+        # Statutory ETF morning halts resume at 10:30 -> first 5m bar is 10:35 (slot 12) or later
+        bar_morning_halted = bool(first_slot >= 12)
 
         rows_out.append(
             {
@@ -870,6 +927,7 @@ def aggregate_etf_5m_checkpoints(
                 "m5_c_1035": np.float32(c_arr[12]),
                 "m5_amt_1035": np.float32(amt_1035),
                 "_bar_morning_halted": bar_morning_halted,
+                "_first_traded_slot": int(first_slot),
             }
         )
 
@@ -927,9 +985,16 @@ def assemble_etf_5m_daily_frame(
         for col in ALL_ETF_M5_COLS:
             merged[col] = np.float32(np.nan)
         merged["_bar_morning_halted"] = np.nan
+        merged["_first_traded_slot"] = np.nan
 
     has_5m_row = merged["m5_tot_amt"].notna() & (pd.to_numeric(merged["m5_tot_amt"], errors="coerce") > 0.0)
-    bar_halt_bool = (
+    has_5m_np = has_5m_row.to_numpy(dtype=bool)
+    first_slot_arr = (
+        pd.to_numeric(merged.get("_first_traded_slot"), errors="coerce")
+        .fillna(-1)
+        .to_numpy(dtype=np.int64)
+    )
+    bar_halt_raw = (
         pd.Series(merged["_bar_morning_halted"], index=merged.index, dtype="boolean")
         .where(has_5m_row, False)
         .fillna(False)
@@ -937,10 +1002,49 @@ def assemble_etf_5m_daily_frame(
     )
     ann_halt_bool = pd.Series(merged["_ann_halted"], index=merged.index, dtype="boolean").fillna(False).to_numpy(dtype=bool)
 
-    # When actual 5m bars exist, trust empirical 5m morning activity (verified 273/273 == 100% match with notices!);
-    # when historical 5m bars are absent, use statutory morning-halt announcements.
-    morning_halted = np.where(has_5m_row.to_numpy(dtype=bool), bar_halt_bool, ann_halt_bool)
+    # Guard against unannounced head-truncated 5m fragments (e.g. first_slot < 12 missing 09:35, or afternoon
+    # ring-buffer tail without a statutory halt announcement): a 5m day is ONLY morning-halted when backed by
+    # a statutory announcement OR an exact 10:30 resumption (`first_slot == 12`, first bar 10:35)!
+    valid_5m_halt = has_5m_np & (
+        (ann_halt_bool & ((first_slot_arr > 0) | bar_halt_raw))
+        | (first_slot_arr == 12)
+        | ((first_slot_arr < 0) & bar_halt_raw)
+    )
+    morning_halted = np.where(has_5m_np, valid_5m_halt, ann_halt_bool)
     merged["morning_halted"] = morning_halted.astype(bool)
+
+    # For unannounced partial/truncated head-bar days (`has_5m_np & (~morning_halted) & (first_slot_arr > 0)`),
+    # set missing pre-`first_slot` amount checkpoints to NaN (NOT 0.0!) so readers naturally fall back to `raw_open`
+    # instead of treating a dropped 09:35 bar as a 0-volume morning halt!
+    unann_head_gap = has_5m_np & (~merged["morning_halted"].to_numpy(dtype=bool)) & (first_slot_arr > 0)
+    if np.any(unann_head_gap):
+        for amt_col, slot_req in (
+            ("m5_amt_0935", 1),
+            ("m5_amt_0935_0945", 3),
+            ("m5_amt_0935_1000", 6),
+            ("m5_amt_up_to_1030", 12),
+            ("m5_amt_1035", 13),
+        ):
+            m_gap = unann_head_gap & (first_slot_arr >= slot_req)
+            if np.any(m_gap):
+                arr_g = pd.to_numeric(merged[amt_col], errors="coerce").to_numpy(dtype=np.float32).copy()
+                arr_g[m_gap] = np.float32(np.nan)
+                merged[amt_col] = arr_g
+        for px_col, slot_req in (
+            ("m5_open", 1),
+            ("m5_c_0935", 1),
+            ("m5_c_0945", 3),
+            ("m5_vwap_0935_0945", 3),
+            ("m5_c_1000", 6),
+            ("m5_vwap_0935_1000", 6),
+            ("m5_c_1030", 12),
+            ("m5_c_1035", 13),
+        ):
+            m_gap = unann_head_gap & (first_slot_arr >= slot_req)
+            if np.any(m_gap):
+                parr_g = pd.to_numeric(merged[px_col], errors="coerce").to_numpy(dtype=np.float32).copy()
+                parr_g[m_gap] = np.float32(np.nan)
+                merged[px_col] = parr_g
 
     # Enforce hard causal morning-halt invariants across BOTH 5m-backed and notice-backed morning-halt days:
     # 1) Morning halted amounts at 09:35..10:30 MUST be explicitly 0.0 (never NaN -> prevents fallback to daily raw_open!)
@@ -1142,6 +1246,7 @@ def sync_etf_nav_5m(
     providers_5m: Sequence[str] | str | None = ("sina", "tencent"),
     hot_year: int | None = None,
     update_manifest: bool = False,
+    overwrite_hot_m5: bool = False,
     nav_fetcher: Callable[..., pd.DataFrame] | None = None,
     halt_fetcher: Callable[..., set[str]] | None = None,
     bars_5m_fetcher: Callable[..., tuple[pd.DataFrame, dict[str, Any]]] | None = None,
@@ -1278,12 +1383,13 @@ def sync_etf_nav_5m(
                 old_df = pq.read_table(sp).to_pandas()
                 old_df["date"] = pd.to_datetime(old_df["date"]).dt.tz_localize(None)
                 old_df["causal_ref_nav_date"] = pd.to_datetime(old_df["causal_ref_nav_date"]).dt.tz_localize(None)
-                # Preserve existing non-NaN 5m checkpoints if online 21-day window rolled past an older YTD day
-                old_idx = old_df.set_index(["date", "code"])
                 new_idx = grp.set_index(["date", "code"])
-                for m_col in ALL_ETF_M5_COLS:
-                    if m_col in old_idx.columns and m_col in new_idx.columns:
-                        new_idx[m_col] = new_idx[m_col].combine_first(old_idx[m_col].reindex(new_idx.index))
+                if not overwrite_hot_m5:
+                    # Preserve existing non-NaN 5m checkpoints if online 21-day window rolled past an older YTD day
+                    old_idx = old_df.set_index(["date", "code"])
+                    for m_col in ALL_ETF_M5_COLS:
+                        if m_col in old_idx.columns and m_col in new_idx.columns:
+                            new_idx[m_col] = new_idx[m_col].combine_first(old_idx[m_col].reindex(new_idx.index))
                 merged = (
                     pd.concat([old_df, new_idx.reset_index()[list(SILVER_ETF_5M_DAILY_COLS)]], ignore_index=True)
                     .sort_values(["date", "code"], kind="mergesort")

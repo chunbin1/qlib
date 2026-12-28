@@ -184,9 +184,9 @@ def load_stage6_market_bundle(
         legacy_end_date=eff_end,
         etf_codes=STAGE6_ETFS,
     )
-    # Forward-fill ETF OHLC cleanly for any minor holiday alignment without introducing future data
+    # Forward-fill ONLY close prices for momentum warmup across rare ETF halts; NEVER ffill amount_yuan or open!
     if store.etfs is not None:
-        for attr in ("raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"):
+        for attr in ("raw_close", "adj_close"):
             arr_df = pd.DataFrame(getattr(store.etfs, attr), index=store.cal, columns=store.etfs.codes).ffill()
             setattr(store.etfs, attr, np.ascontiguousarray(arr_df.to_numpy(dtype=np.float64)))
         store.etfs.adj_close_df = pd.DataFrame(store.etfs.adj_close, index=store.cal, columns=store.etfs.codes)

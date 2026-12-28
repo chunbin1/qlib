@@ -1276,21 +1276,33 @@ def _append_etfs_unlocked(
             "warnings": etf_warnings,
         }
 
-    # Per-ETF last_date & anchor tracking so a single ETF advancing global max_date never locks out
-    # lagging ETFs whose finality flag arrived later!
-    per_code_last_ts_map = tail_df.groupby("code", sort=False)["date"].max().to_dict()
-    min_code_last_ts = min(
-        (pd.Timestamp(per_code_last_ts_map[c]) for c in target_etfs if c in per_code_last_ts_map),
-        default=etf_last_ts,
-    )
-    anchor_cutoff = min_code_last_ts - pd.Timedelta(days=45)
-    recent_df = tail_df.loc[tail_df["date"] >= anchor_cutoff]
+    eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(sdir.parent if sdir.name == "silver" else sdir)
+    hot_floor_str = f"{eff_hot_year:04d}-01-01"
+    hot_floor_ts = pd.Timestamp(hot_floor_str)
 
-    anchors: dict[str, dict[str, Any]] = {}
-    for code_val, grp in recent_df.groupby("code", sort=False):
-        last_row = grp.iloc[-1]
-        valid_px = grp.loc[
-            grp["raw_close"].notna() & (grp["raw_close"] > 0) & grp["adj_close"].notna() & (grp["adj_close"] > 0)
+    # Reference hot-year trading calendar from equities (plus any hot-year dates already in ETF store)
+    # to detect and heal internal hot-shard holes caused by partial finality updates!
+    eq_dir = sdir / SILVER_DOMAIN_RELPATHS["equities"]
+    eq_hot_shards = list_shards_for_range(eq_dir, start=hot_floor_str, end=end_dt)
+    ref_cal_set: set[str] = set(
+        tail_df.loc[(tail_df["date"] >= hot_floor_ts) & (tail_df["date"] <= pd.Timestamp(end_dt)), "date"]
+        .dt.strftime("%Y-%m-%d")
+        .tolist()
+    )
+    if eq_hot_shards:
+        eq_dt_tbl = read_year_shards_dedup_arrow(eq_hot_shards, columns=["date"])
+        eq_dts = pd.to_datetime(eq_dt_tbl.column("date").to_pandas()).dt.tz_localize(None).dropna()
+        eq_dts = eq_dts[(eq_dts >= hot_floor_ts) & (eq_dts <= pd.Timestamp(end_dt))]
+        ref_cal_set.update(eq_dts.dt.strftime("%Y-%m-%d").tolist())
+    ref_hot_cal_strs = sorted(ref_cal_set)
+
+    def _extract_anchor_dict(grp_sub: pd.DataFrame) -> dict[str, Any]:
+        last_row = grp_sub.iloc[-1]
+        valid_px = grp_sub.loc[
+            grp_sub["raw_close"].notna()
+            & (grp_sub["raw_close"] > 0)
+            & grp_sub["adj_close"].notna()
+            & (grp_sub["adj_close"] > 0)
         ]
         if not valid_px.empty:
             px_row = valid_px.iloc[-1]
@@ -1299,9 +1311,8 @@ def _append_etfs_unlocked(
             anc_ac = float(px_row["adj_close"])
         else:
             anc_dt, anc_rc, anc_ac = None, None, None
-
         c_last_ts = pd.Timestamp(last_row["date"])
-        anchors[str(code_val)] = {
+        return {
             "anchor_date": anc_dt,
             "anchor_raw_close": anc_rc,
             "anchor_adj_close": anc_ac,
@@ -1314,8 +1325,35 @@ def _append_etfs_unlocked(
             "true_list_date": str(last_row["true_list_date"] or ""),
         }
 
+    # Per-ETF last_date, internal hot-shard gap detection & pre-gap anchor tracking
+    anchors: dict[str, dict[str, Any]] = {}
+    internal_gaps_by_code: dict[str, list[str]] = {}
+    by_code_groups: dict[str, pd.DataFrame] = {}
+    for code_val, grp in tail_df.groupby("code", sort=False):
+        c_str = str(code_val)
+        by_code_groups[c_str] = grp
+        anc_tail = _extract_anchor_dict(grp)
+        anchors[c_str] = anc_tail
+        if ref_hot_cal_strs:
+            c_last_str = str(anc_tail["last_date_str"])
+            c_first_str = pd.Timestamp(grp.iloc[0]["date"]).strftime("%Y-%m-%d")
+            c_list_str = str(anc_tail["true_list_date"] or c_first_str)
+            c_hot_start = max(hot_floor_str, c_list_str, c_first_str)
+            c_hot_present = set(
+                grp.loc[grp["date"] >= hot_floor_ts, "date"].dt.strftime("%Y-%m-%d").tolist()
+            )
+            c_gaps = [
+                d for d in ref_hot_cal_strs if (c_hot_start <= d < c_last_str) and (d not in c_hot_present)
+            ]
+            if c_gaps:
+                internal_gaps_by_code[c_str] = c_gaps
+
     etfs_to_fetch = [
-        c for c in target_etfs if (c not in anchors) or (str(anchors[c]["last_date_str"]) < end_dt)
+        c
+        for c in target_etfs
+        if (c not in anchors)
+        or (str(anchors[c]["last_date_str"]) < end_dt)
+        or bool(internal_gaps_by_code.get(c))
     ]
     if not etfs_to_fetch:
         return {
@@ -1327,11 +1365,17 @@ def _append_etfs_unlocked(
             "warnings": etf_warnings,
         }
 
-    fetch_start_candidates = [
-        str(anchors[c]["anchor_date"] or anchors[c]["last_date_str"])
-        for c in etfs_to_fetch
-        if c in anchors
-    ]
+    fetch_start_candidates: list[str] = []
+    for c in etfs_to_fetch:
+        if c in internal_gaps_by_code and c in by_code_groups:
+            first_gap = internal_gaps_by_code[c][0]
+            pre_grp = by_code_groups[c].loc[by_code_groups[c]["date"] < pd.Timestamp(first_gap)]
+            if not pre_grp.empty:
+                fetch_start_candidates.append(pd.Timestamp(pre_grp.iloc[-1]["date"]).strftime("%Y-%m-%d"))
+            else:
+                fetch_start_candidates.append(first_gap)
+        elif c in anchors:
+            fetch_start_candidates.append(str(anchors[c]["anchor_date"] or anchors[c]["last_date_str"]))
     fetch_start_str = min(fetch_start_candidates) if fetch_start_candidates else etf_last_date_str
 
     eff_confirmed_dt = max(str(confirmed_session_dt or ""), min(str(end_dt), etf_last_date_str))
@@ -1347,11 +1391,21 @@ def _append_etfs_unlocked(
         etf_warnings.append(f"etf_provider_failed:{f_code}:{f_err}")
 
     new_etf_records: list[dict[str, Any]] = []
+    healed_floor_by_code: dict[str, pd.Timestamp] = {}
     for code in etfs_to_fetch:
         df_raw = etf_bars.get(code)
         anc = anchors.get(code)
         if df_raw is None or df_raw.empty:
             continue
+
+        raw_date_set = set(df_raw["date"].astype(str).tolist())
+        recov_gaps = [
+            d for d in internal_gaps_by_code.get(code, []) if (d in raw_date_set) and (hot_floor_str <= d <= end_dt)
+        ]
+        first_heal_str: str | None = recov_gaps[0] if recov_gaps else None
+        if first_heal_str is not None and code in by_code_groups:
+            pre_grp = by_code_groups[code].loc[by_code_groups[code]["date"] < pd.Timestamp(first_heal_str)]
+            anc = _extract_anchor_dict(pre_grp) if not pre_grp.empty else None
 
         anc_dt = anc["anchor_date"] if anc is not None else None
         anc_rc = anc["anchor_raw_close"] if anc is not None else None
@@ -1370,7 +1424,10 @@ def _append_etfs_unlocked(
                     )
                     continue
 
-        sub_new = df_raw[(df_raw["date"] > code_last_str) & (df_raw["date"] <= end_dt)].sort_values("date")
+        if first_heal_str is not None:
+            sub_new = df_raw[(df_raw["date"] >= first_heal_str) & (df_raw["date"] <= end_dt)].sort_values("date")
+        else:
+            sub_new = df_raw[(df_raw["date"] > code_last_str) & (df_raw["date"] <= end_dt)].sort_values("date")
         if sub_new.empty:
             continue
 
@@ -1379,6 +1436,8 @@ def _append_etfs_unlocked(
         if not vol_ok:
             etf_warnings.append(f"etf_volume_guard_rejected:{vol_err}")
             continue
+        if first_heal_str is not None:
+            healed_floor_by_code[code] = pd.Timestamp(first_heal_str)
 
         # I2 Smooth multiplicative chaining onto latest existing adj_close / raw_close ratio
         stitched = stitch_multiplicative_adj_close(
@@ -1482,8 +1541,8 @@ def _append_etfs_unlocked(
     add_etf_df = pd.DataFrame(new_etf_records).sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
     add_years = add_etf_df["date"].dt.year
     touched_etf_shards: list[str] = []
+    net_added_rows = 0
 
-    eff_hot_year = int(hot_year) if hot_year is not None else default_hot_year(sdir.parent if sdir.name == "silver" else sdir)
     for yr in sorted(add_years.unique().tolist()):
         if int(yr) < int(eff_hot_year):
             raise RuntimeError(
@@ -1497,7 +1556,14 @@ def _append_etfs_unlocked(
         if shard_path.is_file():
             existing_tbl = pq.read_table(shard_path)
             ex_df = existing_tbl.to_pandas()
+            prev_shard_rows = len(ex_df)
             ex_df["date"] = pd.to_datetime(ex_df["date"]).dt.tz_localize(None)
+            if healed_floor_by_code:
+                drop_heal_mask = np.zeros(len(ex_df), dtype=bool)
+                for h_code, h_floor_ts in healed_floor_by_code.items():
+                    drop_heal_mask |= (ex_df["code"] == h_code) & (ex_df["date"] >= h_floor_ts)
+                if np.any(drop_heal_mask):
+                    ex_df = ex_df.loc[~drop_heal_mask].reset_index(drop=True)
             ex_max_by_code = ex_df.groupby("code", sort=False)["date"].max().to_dict()
             for c_chk, grp_chk in sub_add.groupby("code", sort=False):
                 c_prev_max = ex_max_by_code.get(str(c_chk))
@@ -1512,8 +1578,10 @@ def _append_etfs_unlocked(
                 .sort_values(["date", "code"], kind="mergesort")
                 .reset_index(drop=True)
             )
+            net_added_rows += max(0, len(merged_df) - prev_shard_rows)
             merged_tbl = pa.Table.from_pandas(merged_df, schema=ETF_BAR_SCHEMA, preserve_index=False)
         else:
+            net_added_rows += len(sub_add)
             merged_tbl = add_tbl
 
         write_parquet_zstd_atomic(merged_tbl, shard_path, schema=ETF_BAR_SCHEMA)
@@ -1526,7 +1594,8 @@ def _append_etfs_unlocked(
         "previous_last_date": etf_last_date_str,
         "last_date": new_global_last,
         "appended_dates": etf_appended_dates,
-        "appended_rows": int(len(add_etf_df)),
+        "appended_rows": int(net_added_rows if net_added_rows > 0 else len(add_etf_df)),
+        "healed_gap_codes": sorted(healed_floor_by_code.keys()),
         "touched_shards": touched_etf_shards,
         "warnings": etf_warnings,
     }
