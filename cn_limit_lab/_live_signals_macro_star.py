@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import sys
 import tempfile
 from typing import Any, Callable
@@ -937,8 +938,26 @@ def export_star_c3_k6_catalyst_etf(
         & (~c_store.exact_pit_fin_risk)
     ).fillna(False)
 
+    class _NumpyCompatUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> Any:
+            if module == "numpy._core" or module.startswith("numpy._core."):
+                try:
+                    return super().find_class(module, name)
+                except ModuleNotFoundError:
+                    mapped = "numpy.core" + module[len("numpy._core") :]
+                    return super().find_class(mapped, name)
+            return super().find_class(module, name)
+
     def _load_oof_pkl(fname: str) -> pd.DataFrame:
-        s = pd.read_pickle(DEFAULT_STAR_OOF_DIR / fname).squeeze()
+        fp = DEFAULT_STAR_OOF_DIR / fname
+        try:
+            raw_obj = pd.read_pickle(fp)
+        except ModuleNotFoundError as exc:
+            if "numpy._core" not in str(exc):
+                raise
+            with fp.open("rb") as fh:
+                raw_obj = _NumpyCompatUnpickler(fh).load()
+        s = raw_obj.squeeze()
         df_s = s.reset_index()
         df_s.columns = ["date", "code", "val"]
         df_s["date"] = pd.to_datetime(df_s["date"]).dt.tz_localize(None)
