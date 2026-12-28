@@ -717,19 +717,31 @@ def _fill_star_oof_missing_dates(
     missing_pure = list(eval_cal[~oof_pure.loc[eval_cal, star_cols].notna().any(axis=1)])
     missing_d20 = list(eval_cal[~oof_d20.loc[eval_cal, star_cols].notna().any(axis=1)])
 
-    live_booster_dates = sorted(
-        set(missing_plus)
-        | set(missing_pure)
-        | (set(missing_d20) if (d20_model_available or not allow_d20_mom60_fallback) else set())
-    )
+    d20_pre_live_fallback: list[pd.Timestamp] = []
+    d20_live_targets = list(missing_d20)
     if first_valid_live_score_date is not None:
-        all_req_live = sorted(set(missing_plus) | set(missing_pure) | set(missing_d20))
-        viol = [d for d in all_req_live if d < first_valid_live_score_date]
+        core_req_live = sorted(set(missing_plus) | set(missing_pure))
+        if d20_model_available and allow_d20_mom60_fallback:
+            # 20d live model has a 22-td purge window: dates < first_valid_live_score_date must NEVER
+            # be back-scored by the 20d model (falling back in-memory to causal mom60_sh), while
+            # >= first_valid_live_score_date uses the authentic 20d live booster.
+            d20_pre_live_fallback = [d for d in missing_d20 if d < first_valid_live_score_date]
+            d20_live_targets = [d for d in missing_d20 if d >= first_valid_live_score_date]
+            viol = [d for d in core_req_live if d < first_valid_live_score_date]
+        else:
+            all_req_live = sorted(set(core_req_live) | set(missing_d20))
+            viol = [d for d in all_req_live if d < first_valid_live_score_date]
         if viol:
             raise ValueError(
                 f"Anti-backfill gate blocked STAR C3 live scoring for {[d.strftime('%Y-%m-%d') for d in viol[:5]]}: "
                 f"earlier than first_valid_live_score_date={first_valid_live_score_date.strftime('%Y-%m-%d')}"
             )
+
+    live_booster_dates = sorted(
+        set(missing_plus)
+        | set(missing_pure)
+        | (set(d20_live_targets) if (d20_model_available or not allow_d20_mom60_fallback) else set())
+    )
 
     live_d20: pd.DataFrame | None = None
     if live_booster_dates:
@@ -748,31 +760,40 @@ def _fill_star_oof_missing_dates(
                 oof_pure.loc[idx_pure, star_cols] = live_pure.loc[idx_pure, star_cols].astype("float32")
 
     if missing_d20:
-        if live_d20 is not None and not live_d20.empty:
-            idx_d20 = pd.DatetimeIndex(missing_d20).intersection(live_d20.index)
-            if len(idx_d20):
-                oof_d20.loc[idx_d20, star_cols] = live_d20.loc[idx_d20, star_cols].astype("float32")
-        else:
+        fallback_d20_dates: list[pd.Timestamp] = list(d20_pre_live_fallback)
+        if d20_live_targets:
+            if live_d20 is not None and not live_d20.empty:
+                idx_d20 = pd.DatetimeIndex(d20_live_targets).intersection(live_d20.index)
+                if len(idx_d20):
+                    oof_d20.loc[idx_d20, star_cols] = live_d20.loc[idx_d20, star_cols].astype("float32")
+                unfilled_live = [d for d in d20_live_targets if d not in set(idx_d20)]
+                fallback_d20_dates.extend(unfilled_live)
+            else:
+                fallback_d20_dates.extend(d20_live_targets)
+
+        if fallback_d20_dates:
             if not allow_d20_mom60_fallback:
                 raise FileNotFoundError(
                     "STAR C3 missing authentic lgb_dual20_plus_20d live predictions for "
-                    f"{len(missing_d20)} date(s) (first={missing_d20[0].strftime('%Y-%m-%d')}); "
+                    f"{len(fallback_d20_dates)} date(s) (first={fallback_d20_dates[0].strftime('%Y-%m-%d')}); "
                     "refusing silent mom60_sh substitution."
                 )
-            d20_strs = [d.strftime("%Y-%m-%d") for d in missing_d20]
+            fallback_d20_dates = sorted(set(fallback_d20_dates))
+            d20_strs = [d.strftime("%Y-%m-%d") for d in fallback_d20_dates]
             print(
-                f"[STAR C3][WARN][DEGRADED] lgb_dual20_plus_20d live model missing for {len(missing_d20)} date(s) "
+                f"[STAR C3][WARN][DEGRADED] lgb_dual20_plus_20d live model missing/pre-purge for {len(fallback_d20_dates)} date(s) "
                 f"({d20_strs[0]}..{d20_strs[-1]}); degrading 20d branch to causal mom60_sh.",
                 file=sys.stderr,
                 flush=True,
             )
             if diag_out is not None:
-                diag_out["degraded"] = True
-                reasons = list(diag_out.get("degraded_reasons") or [])
-                reasons.append("missing_lgb_dual20_plus_20d_model:fallback_to_mom60_sh")
-                diag_out["degraded_reasons"] = reasons
+                if eval_cal[-1] in set(fallback_d20_dates):
+                    diag_out["degraded"] = True
+                    reasons = list(diag_out.get("degraded_reasons") or [])
+                    reasons.append("missing_lgb_dual20_plus_20d_model:fallback_to_mom60_sh")
+                    diag_out["degraded_reasons"] = reasons
                 diag_out["d20_fallback_dates"] = d20_strs
-            idx_d20 = pd.DatetimeIndex(missing_d20).intersection(mom60_sh_all.index)
+            idx_d20 = pd.DatetimeIndex(fallback_d20_dates).intersection(mom60_sh_all.index)
             if len(idx_d20):
                 oof_d20.loc[idx_d20, star_cols] = mom60_sh_all.loc[idx_d20, star_cols].astype("float32")
 
