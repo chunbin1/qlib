@@ -28,6 +28,7 @@ HUB_V2_VERSION = "2.0.0"
 # ---------------------------------------------------------------------------
 DEFAULT_HUB_ROOT = Path("~/.qlib/hub_v2").expanduser()
 DEFAULT_BRONZE_5M_DIR = Path("~/.qlib/bronze/bars_5m").expanduser()
+DEFAULT_BRONZE_ETF_5M_DIR = Path("~/.qlib/bronze/etf_5m").expanduser()
 DEFAULT_SILVER_DIR = DEFAULT_HUB_ROOT / "silver"
 DEFAULT_FEATURES_DIR = DEFAULT_HUB_ROOT / "features"
 DEFAULT_MANIFESTS_DIR = DEFAULT_HUB_ROOT / "manifests"
@@ -121,6 +122,7 @@ SILVER_ASHARE_INTERVALS_RELPATH = "pit_intervals/ashare_universe_intervals.parqu
 SILVER_INDUSTRY_DICT_RELPATH = "pit_intervals/industry_dict.json"
 SILVER_STATIC_SNAPSHOTS_RELPATH = "pit_intervals/static_snapshots_meta.json"
 SILVER_MICRO_5M_DAILY_RELPATH = "micro_5m_daily"
+SILVER_ETF_5M_DAILY_RELPATH = "etf_5m_daily"
 
 FEATURE_GROUP_DIRS: tuple[str, ...] = (
     "fg_price_vol",
@@ -480,6 +482,64 @@ DOMAIN_SCHEMAS: dict[str, pa.Schema] = {
     "benchmarks": BENCHMARK_BAR_SCHEMA,
 }
 
+ETF_M5_CHECKPOINT_COLS_19: tuple[str, ...] = (
+    "m5_open",
+    "m5_close",
+    "m5_vwap",
+    "m5_tot_amt",
+    "m5_c_0935",
+    "m5_c_0945",
+    "m5_c_1000",
+    "m5_c_1030",
+    "m5_c_1130",
+    "m5_c_1430",
+    "m5_c_1455",
+    "m5_vwap_0935_0945",
+    "m5_vwap_0935_1000",
+    "m5_vwap_1430_1455",
+    "m5_amt_0935",
+    "m5_amt_0935_0945",
+    "m5_amt_0935_1000",
+    "m5_amt_1430_1455",
+    "m5_amt_up_to_1430",
+)
+
+ETF_M5_EXTRA_CHECKPOINT_COLS: tuple[str, ...] = (
+    "m5_amt_up_to_1030",
+    "m5_c_1035",
+    "m5_amt_1035",
+)
+
+SILVER_ETF_5M_DAILY_COLS: tuple[str, ...] = (
+    "date",
+    "code",
+    "official_unit_nav",
+    "causal_ref_nav_date",
+    "causal_unit_nav",
+    "iopv_close",
+    "causal_nav_prem_pct",
+    "morning_halted",
+    *ETF_M5_CHECKPOINT_COLS_19,
+    *ETF_M5_EXTRA_CHECKPOINT_COLS,
+)
+
+SILVER_ETF_5M_DAILY_SCHEMA = pa.schema(
+    [
+        pa.field("date", DATE_ARROW_TYPE),
+        pa.field("code", pa.string()),
+        pa.field("official_unit_nav", pa.float32()),
+        pa.field("causal_ref_nav_date", DATE_ARROW_TYPE),
+        pa.field("causal_unit_nav", pa.float32()),
+        pa.field("iopv_close", pa.float32()),
+        pa.field("causal_nav_prem_pct", pa.float32()),
+        pa.field("morning_halted", pa.bool_()),
+        *[
+            pa.field(c, pa.float32())
+            for c in ETF_M5_CHECKPOINT_COLS_19 + ETF_M5_EXTRA_CHECKPOINT_COLS
+        ],
+    ]
+)
+
 # ---------------------------------------------------------------------------
 # Cold/Hot Year Shard Naming & Pruning
 # ---------------------------------------------------------------------------
@@ -593,8 +653,32 @@ def _concat_arrow_tables_safe(tables: list[pa.Table]) -> pa.Table:
     if len(tables) == 1:
         return tables[0]
     ref_schema = tables[0].schema
-    aligned = [t.cast(ref_schema) if t.schema != ref_schema else t for t in tables]
-    return pa.concat_tables(aligned)
+    if all(t.schema == ref_schema for t in tables[1:]):
+        return pa.concat_tables(tables)
+    if all(t.schema.names == ref_schema.names for t in tables[1:]):
+        aligned = [t.cast(ref_schema) if t.schema != ref_schema else t for t in tables]
+        return pa.concat_tables(aligned)
+    return pa.concat_tables(tables, promote_options="default")
+
+
+def _read_single_shard_projected(
+    shard_path: Path,
+    *,
+    col_list: list[str] | None,
+    flt: ds.Expression | None,
+) -> pa.Table:
+    dset = ds.dataset([shard_path], format="parquet")
+    if col_list is None:
+        return dset.to_table(filter=flt)
+    avail = set(dset.schema.names)
+    present_cols = [c for c in col_list if c in avail]
+    tbl = dset.to_table(columns=present_cols, filter=flt)
+    if len(present_cols) != len(col_list):
+        for c in col_list:
+            if c not in avail:
+                tbl = tbl.append_column(c, pa.nulls(tbl.num_rows, type=pa.float32()))
+        tbl = tbl.select(col_list)
+    return tbl
 
 
 def read_year_shards_dedup_arrow(
@@ -606,8 +690,11 @@ def read_year_shards_dedup_arrow(
 ) -> pa.Table:
     """Read Parquet year shards into an Arrow Table with cold-precedence dual-shard deduplication.
 
-    Fast path: when no year has both ``year=YYYY.parquet`` and ``year=YYYY_ytd.parquet``, delegates
-    directly to a single ``pyarrow.dataset.dataset(shard_paths).to_table(...)`` scan.
+    Fast path: when no year has both ``year=YYYY.parquet`` and ``year=YYYY_ytd.parquet`` and all
+    shards share identical schema columns, delegates directly to a single
+    ``pyarrow.dataset.dataset(shard_paths).to_table(...)`` scan.
+    Schema-evolution path: if newer hot shards append nullable columns (such as ``m5_amt_up_to_1030``)
+    absent from sealed cold shards, projects per shard and fills nulls seamlessly.
     Dual-shard path: whenever both files exist for the same year, cold ``year=YYYY.parquet`` wins
     on all overlapping dates and ``year=YYYY_ytd.parquet`` only contributes rows with
     ``date > max_cold_date``.
@@ -618,26 +705,32 @@ def read_year_shards_dedup_arrow(
     grouped, has_dual = group_shards_by_year(paths)
     col_list = list(columns) if columns is not None else None
     if not has_dual:
-        dset = ds.dataset(paths, format="parquet")
-        return dset.to_table(columns=col_list, filter=flt)
+        if len(paths) > 1:
+            first_names = pq.read_schema(paths[0]).names
+            uniform_schema = all(pq.read_schema(p).names == first_names for p in paths[1:])
+        else:
+            uniform_schema = True
+        if uniform_schema:
+            dset = ds.dataset(paths, format="parquet")
+            if col_list is None or set(col_list).issubset(set(dset.schema.names)):
+                return dset.to_table(columns=col_list, filter=flt)
+        parts_uniform = [_read_single_shard_projected(p, col_list=col_list, flt=flt) for p in paths]
+        return _concat_arrow_tables_safe(parts_uniform)
 
     parts: list[pa.Table] = []
     for _yr, cold_p, ytd_p in grouped:
         if cold_p is not None and ytd_p is None:
-            dset = ds.dataset([cold_p], format="parquet")
-            parts.append(dset.to_table(columns=col_list, filter=flt))
+            parts.append(_read_single_shard_projected(cold_p, col_list=col_list, flt=flt))
         elif ytd_p is not None and cold_p is None:
-            dset = ds.dataset([ytd_p], format="parquet")
-            parts.append(dset.to_table(columns=col_list, filter=flt))
+            parts.append(_read_single_shard_projected(ytd_p, col_list=col_list, flt=flt))
         elif cold_p is not None and ytd_p is not None:
-            cold_dset = ds.dataset([cold_p], format="parquet")
-            cold_tbl = cold_dset.to_table(columns=col_list, filter=flt)
+            cold_tbl = _read_single_shard_projected(cold_p, col_list=col_list, flt=flt)
             parts.append(cold_tbl)
 
             max_cold = _parquet_max_date_value(cold_p, col=date_col)
-            ytd_dset = ds.dataset([ytd_p], format="parquet")
-            if max_cold is not None and date_col in ytd_dset.schema.names:
-                dt_type = ytd_dset.schema.field(date_col).type
+            ytd_schema = pq.read_schema(ytd_p)
+            if max_cold is not None and date_col in ytd_schema.names:
+                dt_type = ytd_schema.field(date_col).type
                 is_str = pa.types.is_string(dt_type) or pa.types.is_large_string(dt_type)
                 cutoff_ts = pd.Timestamp(max_cold).tz_localize(None)
                 cutoff_val: Any = (
@@ -649,7 +742,7 @@ def read_year_shards_dedup_arrow(
                 ytd_flt = gt_expr if flt is None else (flt & gt_expr)
             else:
                 ytd_flt = flt
-            ytd_tbl = ytd_dset.to_table(columns=col_list, filter=ytd_flt)
+            ytd_tbl = _read_single_shard_projected(ytd_p, col_list=col_list, flt=ytd_flt)
             if ytd_tbl.num_rows > 0:
                 parts.append(ytd_tbl)
 
@@ -698,6 +791,7 @@ def seal_year_shards(
         root / "silver" / SILVER_DOMAIN_RELPATHS["etfs"],
         root / "silver" / SILVER_DOMAIN_RELPATHS["cbonds"],
         root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH,
+        root / "silver" / SILVER_ETF_5M_DAILY_RELPATH,
         *[root / "features" / g for g in ALL_FEATURE_GROUP_DIRS],
         root / "features" / "universe_masks",
         *[root / "features_u8" / g for g in FEATURE_GROUP_DIRS],

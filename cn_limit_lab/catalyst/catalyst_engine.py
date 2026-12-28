@@ -64,6 +64,7 @@ class CatalystStore:
     pit_audit: dict[str, Any]
     _last_valid_idx: np.ndarray | None = field(default=None, repr=False)
     m5_c_0935: pd.DataFrame | None = field(default=None, repr=False)
+    m5_amt_0935: pd.DataFrame | None = field(default=None, repr=False)
 
     def get_last_valid_idx(self) -> np.ndarray:
         if self._last_valid_idx is None:
@@ -104,6 +105,8 @@ class AccountSimConfig:
     delist_tail_guard: int = 5
     exposure_deadband: float = 0.05
     extra_open_buy_slip_bps: float = 0.0  # e.g. +10bp when testing T+1 09:25 -> 09:35 post-auction entry
+    stock_exec_time: str | None = None
+    etf_exec_time: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1177,34 +1180,53 @@ def build_sentiment_thermometer_exposure(
     return pd.Series(out, index=idx, dtype="float64")
 
 
-def build_causal_defensive_etf_choice(store: CatalystStore) -> pd.Series:
+MAX_ETF_BUY_PREMIUM_PCT: float = 3.0
+
+
+def build_causal_defensive_etf_choice(
+    store: CatalystStore,
+    *,
+    max_buy_prem_pct: float = MAX_ETF_BUY_PREMIUM_PCT,
+    rebal_freq: int = 5,
+) -> pd.Series:
     """Strictly causal day-T close choice among Gold (`518880.SH`), Nasdaq (`513100.SH`), 5Y CGB (`511010.SH`), or `CASH`.
 
     Rule (zero fitted weights):
       - Compute 20d & 60d risk-adjusted momentum (`0.5*ret20 + 0.5*ret60`) / `vol20` for Gold (`518880.SH`) and Nasdaq (`513100.SH`).
-      - Pick whichever of Gold / Nasdaq has `adj_close > MA20` AND positive 60d return AND higher risk-adjusted score;
-        if neither is in uptrend, pick `511010.SH` (5Y Treasury ETF) if `adj_close > MA20`, else `CASH`.
+      - Veto any ETF whose causal NAV premium `causal_nav_prem_pct[t] > max_buy_prem_pct` (`+3.0%`).
+      - Pick whichever eligible Gold / Nasdaq has `adj_close > MA20` AND positive 60d return AND higher risk-adjusted score;
+        if neither qualifies, pick `511010.SH` (5Y Treasury ETF) if `adj_close > MA20`, else `CASH`.
+      - Sample on canonical 5-day grid anchored at `ANCHOR_DATE` (`2019-01-02`), with a daily causal post-sample
+        safety cap so mid-week premium spikes `> 3.0%` immediately fall back to `518880.SH` / `511010.SH` / `CASH`.
     """
     cal = store.cal
     scores: dict[str, pd.Series] = {}
+    prem_by_tc: dict[str, pd.Series] = {}
     for tc in ("518880.SH", "513100.SH"):
         if tc not in store.etfs:
             continue
-        ac = store.etfs[tc]["adj_close"].reindex(cal).ffill()
+        edf = store.etfs[tc]
+        ac = edf["adj_close"].reindex(cal).ffill()
         r1 = ac.pct_change()
         r20 = ac / ac.shift(20) - 1.0
         r60 = ac / ac.shift(60) - 1.0
         ma20 = ac.rolling(20, min_periods=15).mean()
         v20 = (r1.rolling(20, min_periods=10).std() * math.sqrt(252.0)).clip(lower=0.06)
-        sc = ((0.5 * r20 + 0.5 * r60) / v20).where((ac > ma20) & (r60 > 0.0) & (r20 > -0.01))
+        cond = (ac > ma20) & (r60 > 0.0) & (r20 > -0.01)
+        if "causal_nav_prem_pct" in edf.columns:
+            prem_s = pd.to_numeric(edf["causal_nav_prem_pct"], errors="coerce").reindex(cal)
+            prem_by_tc[tc] = prem_s
+            cond = cond & (prem_s.isna() | (prem_s <= max_buy_prem_pct))
+        sc = ((0.5 * r20 + 0.5 * r60) / v20).where(cond)
         scores[tc] = sc
 
-    choice = pd.Series("CASH", index=cal, dtype="object")
+    bond_fallback = pd.Series("CASH", index=cal, dtype="object")
     if "511010.SH" in store.etfs:
         b_ac = store.etfs["511010.SH"]["adj_close"].reindex(cal).ffill()
         b_ma20 = b_ac.rolling(20, min_periods=15).mean()
-        choice[b_ac > b_ma20] = "511010.SH"
+        bond_fallback[b_ac > b_ma20] = "511010.SH"
 
+    choice = bond_fallback.copy()
     if scores:
         sdf = pd.DataFrame(scores, index=cal)
         valid_rows = sdf.notna().any(axis=1)
@@ -1212,14 +1234,26 @@ def build_causal_defensive_etf_choice(store: CatalystStore) -> pd.Series:
             best_etf = sdf.loc[valid_rows].idxmax(axis=1)
             choice.loc[valid_rows] = best_etf
 
-    # Sample defensive ETF choice on anchored weekly grid (rebal_freq=5) so minor daily Gold vs Nasdaq score crossings
-    # never cause daily 100% account ETF ping-pong turnover!
+    if rebal_freq <= 1:
+        return choice.fillna("CASH")
+
+    # Sample defensive ETF choice on anchored weekly grid (rebal_freq=5, ANCHOR_DATE=2019-01-02)
     n = len(cal)
     anchor_pos = int(cal.searchsorted(ANCHOR_DATE))
-    wk_mask = ((np.arange(n) - anchor_pos) % 5) == 0
-    wk_choice = pd.Series(np.nan, index=cal, dtype="object")
-    wk_choice.loc[wk_mask] = choice.loc[wk_mask]
-    return wk_choice.ffill().fillna("CASH")
+    wk_mask = ((np.arange(n) - anchor_pos) % rebal_freq) == 0
+    out_arr = np.empty(n, dtype=object)
+    choice_arr = choice.to_numpy(dtype=object)
+    cur_ch = str(choice_arr[0]) if n > 0 else "CASH"
+    for t in range(n):
+        if wk_mask[t]:
+            cur_ch = str(choice_arr[t])
+        elif cur_ch in prem_by_tc:
+            pv = float(prem_by_tc[cur_ch].iloc[t])
+            if math.isfinite(pv) and pv > max_buy_prem_pct:
+                # Daily post-sample safety cap: latch fallback (eligible Gold or 5Y Bond or CASH) until next 5d sample
+                cur_ch = str(choice_arr[t])
+        out_arr[t] = cur_ch
+    return pd.Series(out_arr, index=cal, dtype="object").fillna("CASH")
 
 
 # ---------------------------------------------------------------------------
@@ -1511,12 +1545,92 @@ def run_catalyst_lot_backtest(
     lim_up_np = store.limit_up_open.to_numpy(dtype=bool, copy=False)
     lim_dn_np = store.limit_down_open.to_numpy(dtype=bool, copy=False)
 
-    # Prepare ETF price arrays for real 100-unit integer ETF lot execution
+    use_stock_exec_m5 = (not use_morning_auction) and bool(cfg.stock_exec_time) and (store.m5_c_0935 is not None)
+    stock_m5_c_np = (
+        store.m5_c_0935.reindex(index=cal, columns=codes).to_numpy(dtype=np.float64, copy=False)
+        if (use_stock_exec_m5 and store.m5_c_0935 is not None)
+        else None
+    )
+    stock_m5_a_np = (
+        store.m5_amt_0935.reindex(index=cal, columns=codes).to_numpy(dtype=np.float64, copy=False)
+        if (use_stock_exec_m5 and store.m5_amt_0935 is not None)
+        else None
+    )
+    if use_stock_exec_m5 and lim_pct_np is None:
+        lim_pct_np = build_board_lim_pct(cal, codes, store.is_st).to_numpy(dtype=np.float64, copy=False)
+
+    # Prepare ETF price & causal 5m/halt arrays for real 100-unit integer ETF lot execution
     etf_codes = sorted(store.etfs.keys())
     etf_ro = {ec: store.etfs[ec]["raw_open"].reindex(cal).to_numpy(dtype=np.float64) for ec in etf_codes}
+    etf_rc = {
+        ec: (
+            store.etfs[ec]["raw_close"].reindex(cal).to_numpy(dtype=np.float64)
+            if "raw_close" in store.etfs[ec].columns
+            else etf_ro[ec]
+        )
+        for ec in etf_codes
+    }
     etf_ao = {ec: store.etfs[ec]["adj_open"].reindex(cal).to_numpy(dtype=np.float64) for ec in etf_codes}
     etf_ac = {ec: store.etfs[ec]["adj_close"].reindex(cal).to_numpy(dtype=np.float64) for ec in etf_codes}
+    etf_amt = {
+        ec: (
+            pd.to_numeric(store.etfs[ec]["amount"], errors="coerce").reindex(cal).to_numpy(dtype=np.float64)
+            if "amount" in store.etfs[ec].columns
+            else np.ones(n_cal, dtype=np.float64)
+        )
+        for ec in etf_codes
+    }
+    etf_lu = {
+        ec: (
+            store.etfs[ec]["limit_up_open"].reindex(cal).where(lambda s: s.notna(), False).astype(bool).to_numpy(dtype=bool)
+            if "limit_up_open" in store.etfs[ec].columns
+            else np.zeros(n_cal, dtype=bool)
+        )
+        for ec in etf_codes
+    }
+    etf_ld = {
+        ec: (
+            store.etfs[ec]["limit_down_open"].reindex(cal).where(lambda s: s.notna(), False).astype(bool).to_numpy(dtype=bool)
+            if "limit_down_open" in store.etfs[ec].columns
+            else np.zeros(n_cal, dtype=bool)
+        )
+        for ec in etf_codes
+    }
+    etf_halt_am = {
+        ec: (
+            pd.Series(store.etfs[ec]["morning_halted"], index=store.etfs[ec].index, dtype="boolean")
+            .reindex(cal)
+            .fillna(False)
+            .to_numpy(dtype=bool)
+            if "morning_halted" in store.etfs[ec].columns
+            else np.zeros(n_cal, dtype=bool)
+        )
+        for ec in etf_codes
+    }
+    etf_m5_c = {
+        ec: (
+            pd.to_numeric(store.etfs[ec]["m5_c_0935"], errors="coerce").reindex(cal).to_numpy(dtype=np.float64)
+            if "m5_c_0935" in store.etfs[ec].columns
+            else None
+        )
+        for ec in etf_codes
+    }
+    etf_m5_a = {
+        ec: (
+            pd.to_numeric(store.etfs[ec]["m5_amt_0935"], errors="coerce").reindex(cal).to_numpy(dtype=np.float64)
+            if "m5_amt_0935" in store.etfs[ec].columns
+            else None
+        )
+        for ec in etf_codes
+    }
+    use_etf_exec_m5 = bool(cfg.etf_exec_time) or any(etf_m5_c[ec] is not None for ec in etf_codes)
     etf_adj_shares: dict[str, float] = {ec: 0.0 for ec in etf_codes}
+    last_etf_ac: dict[str, float] = {ec: float("nan") for ec in etf_codes}
+    for t_pre in range(start_i):
+        for ec in etf_codes:
+            v_ep = float(etf_ac[ec][t_pre])
+            if math.isfinite(v_ep) and v_ep > 0.0:
+                last_etf_ac[ec] = v_ep
 
     # Strictly causal consecutive-halt counter (replaces future-peeking `get_last_valid_idx()` so truncating
     # at ANY `max_date` produces 0.000000000000 bit-for-bit identical NAV across all days 1..N!)
@@ -1572,9 +1686,25 @@ def run_catalyst_lot_backtest(
         d_adj = adj_open_np[t]
         d_raw = raw_open_np[t]
         c_adj = adj_close_np[t]
+        c_raw = raw_close_np[t]
         amt_t = amt_np[t]
 
-        valid_deal = np.isfinite(d_adj) & (d_adj > 0.0) & np.isfinite(d_raw) & (d_raw > 0.0)
+        if use_stock_exec_m5 and stock_m5_c_np is not None:
+            sm5_c = stock_m5_c_np[t]
+            sm5_a = stock_m5_a_np[t] if stock_m5_a_np is not None else None
+            zero_sm5 = (np.isfinite(sm5_a) & (sm5_a <= 0.0)) if sm5_a is not None else np.zeros(n_stocks, dtype=bool)
+            has_sm5 = (~zero_sm5) & np.isfinite(sm5_c) & (sm5_c > 0.0)
+            af_st = np.where(
+                np.isfinite(c_raw) & (c_raw > 0.0) & np.isfinite(c_adj) & (c_adj > 0.0),
+                c_adj / np.where(c_raw > 0.0, c_raw, 1.0),
+                np.where(d_raw > 0.0, d_adj / np.where(d_raw > 0.0, d_raw, 1.0), np.nan),
+            )
+            sm5_ro = np.round(sm5_c, 2)
+            d_raw = np.where(has_sm5, sm5_ro, d_raw)
+            d_adj = np.where(has_sm5 & np.isfinite(af_st) & (af_st > 0.0), sm5_ro * af_st, d_adj)
+            valid_deal = (~zero_sm5) & np.isfinite(d_adj) & (d_adj > 0.0) & np.isfinite(d_raw) & (d_raw > 0.0)
+        else:
+            valid_deal = np.isfinite(d_adj) & (d_adj > 0.0) & np.isfinite(d_raw) & (d_raw > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_deal
         if use_morning_auction and m5_raw_np is not None and lim_pct_np is not None:
             m5_t = m5_raw_np[t]
@@ -1597,14 +1727,42 @@ def run_catalyst_lot_backtest(
             buy_raw_px = np.where(has_0935_t, m5_t, np.nan)
             buy_adj_px = np.where(has_0935_t, m5_t * cur_af, np.nan)
             can_buy = tradable & has_0935_t & (~lim_up_0935)
+            can_sell = tradable & (~lim_dn_np[t])
+        elif use_stock_exec_m5 and lim_pct_np is not None:
+            has_0935_t = np.ones(n_stocks, dtype=bool)
+            buy_raw_px = d_raw
+            buy_adj_px = d_adj
+            safe_d_raw = np.where(valid_deal, d_raw, 1.0)
+            cur_af = np.where(valid_deal, d_adj / safe_d_raw, np.nan)
+            prev_af = np.where(
+                np.isfinite(last_raw_close) & (last_raw_close > 0.0) & np.isfinite(last_adj_close) & (last_adj_close > 0.0),
+                last_adj_close / np.where(last_raw_close > 0.0, last_raw_close, 1.0),
+                np.nan,
+            )
+            is_corp_t = np.isfinite(prev_af) & (prev_af > 0.0) & np.isfinite(cur_af) & (np.abs(cur_af / prev_af - 1.0) >= 0.005)
+            ref_prev_rc = np.where(is_corp_t & (cur_af > 0.0), last_adj_close / np.where(cur_af > 0.0, cur_af, 1.0), last_raw_close)
+            lim_up_exec = (
+                valid_deal
+                & np.isfinite(ref_prev_rc)
+                & (ref_prev_rc > 0.0)
+                & (d_raw >= ref_prev_rc * (1.0 + lim_pct_np[t] - 0.002))
+            )
+            lim_dn_exec = (
+                valid_deal
+                & np.isfinite(ref_prev_rc)
+                & (ref_prev_rc > 0.0)
+                & (d_raw <= ref_prev_rc * (1.0 - lim_pct_np[t] + 0.002))
+            )
+            can_buy = tradable & (~lim_up_exec)
+            can_sell = tradable & (~lim_dn_exec)
         else:
             has_0935_t = np.ones(n_stocks, dtype=bool)
             buy_raw_px = d_raw
             buy_adj_px = d_adj
             can_buy = tradable & (~lim_up_np[t])
+            can_sell = tradable & (~lim_dn_np[t])
         if auc_allow_np is not None:
             can_buy = can_buy & auc_allow_np[t]
-        can_sell = tradable & (~lim_dn_np[t])
 
         exec_mark_px = np.where(valid_deal, d_adj, last_adj_close)
         exec_mark_px = np.where(np.isfinite(exec_mark_px) & (exec_mark_px > 0.0), exec_mark_px, 0.0)
@@ -1634,11 +1792,43 @@ def run_catalyst_lot_backtest(
                 delist_closes += 1
                 sell_trades += 1
 
+        def _resolve_etf_exec(ec: str) -> tuple[float, float, bool, bool]:
+            """Return `(exec_ro, exec_ao, can_buy_etf, can_sell_etf)` at day `t` execution slot."""
+            amt_e = float(etf_amt[ec][t])
+            ro_e = float(etf_ro[ec][t])
+            ao_e = float(etf_ao[ec][t])
+            rc_e = float(etf_rc[ec][t])
+            ac_e = float(etf_ac[ec][t])
+            if not (math.isfinite(amt_e) and amt_e > 0.0):
+                return float("nan"), float("nan"), False, False
+            if use_etf_exec_m5:
+                if bool(etf_halt_am[ec][t]):
+                    return float("nan"), float("nan"), False, False
+                m5_a_arr = etf_m5_a[ec]
+                if m5_a_arr is not None and math.isfinite(float(m5_a_arr[t])) and float(m5_a_arr[t]) <= 0.0:
+                    return float("nan"), float("nan"), False, False
+                m5_c_arr = etf_m5_c[ec]
+                if m5_c_arr is not None and math.isfinite(float(m5_c_arr[t])) and float(m5_c_arr[t]) > 0.0:
+                    ro_m5 = round(float(m5_c_arr[t]), 3)
+                    af_e = (ac_e / rc_e) if (math.isfinite(rc_e) and rc_e > 0 and math.isfinite(ac_e) and ac_e > 0) else (
+                        (ao_e / ro_e) if (math.isfinite(ro_e) and ro_e > 0 and math.isfinite(ao_e) and ao_e > 0) else float("nan")
+                    )
+                    if math.isfinite(af_e) and af_e > 0:
+                        ro_e = ro_m5
+                        ao_e = ro_m5 * af_e
+            if not (math.isfinite(ro_e) and ro_e > 0.0 and math.isfinite(ao_e) and ao_e > 0.0):
+                return float("nan"), float("nan"), False, False
+            return ro_e, ao_e, (not bool(etf_lu[ec][t])), (not bool(etf_ld[ec][t]))
+
         def _etf_open_val() -> float:
             tot = 0.0
             for ec, sh in etf_adj_shares.items():
-                if sh > 1e-12 and np.isfinite(etf_ao[ec][t]) and etf_ao[ec][t] > 0:
-                    tot += sh * float(etf_ao[ec][t])
+                if sh > 1e-12:
+                    _, ao_e, _, _ = _resolve_etf_exec(ec)
+                    mark_e = ao_e if (math.isfinite(ao_e) and ao_e > 0.0) else (
+                        last_etf_ac[ec] if (math.isfinite(last_etf_ac[ec]) and last_etf_ac[ec] > 0.0) else 0.0
+                    )
+                    tot += sh * mark_e
             return tot
 
         def _sell_etf(ec: str, frac: float = 1.0) -> None:
@@ -1646,9 +1836,8 @@ def run_catalyst_lot_backtest(
             sh = etf_adj_shares[ec]
             if sh <= 1e-12:
                 return
-            ao_e = float(etf_ao[ec][t])
-            ro_e = float(etf_ro[ec][t])
-            if not (np.isfinite(ao_e) and ao_e > 0 and np.isfinite(ro_e) and ro_e > 0):
+            ro_e, ao_e, _, ok_sell_e = _resolve_etf_exec(ec)
+            if not ok_sell_e:
                 return
             eff = ao_e / ro_e
             cur_raw = sh * eff
@@ -1669,17 +1858,16 @@ def run_catalyst_lot_backtest(
             total_slip_rmb += gross_mid * etf_slip
             etf_trades += 1
 
-        def _buy_etf(ec: str, budget: float) -> None:
+        def _buy_etf(ec: str, budget: float) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, etf_trades
             if ec not in etf_adj_shares:
-                return
+                return False
             bud = min(budget, cash)
             if bud <= 100.0:
-                return
-            ao_e = float(etf_ao[ec][t])
-            ro_e = float(etf_ro[ec][t])
-            if not (np.isfinite(ao_e) and ao_e > 0 and np.isfinite(ro_e) and ro_e > 0):
-                return
+                return False
+            ro_e, ao_e, ok_buy_e, _ = _resolve_etf_exec(ec)
+            if not ok_buy_e:
+                return False
             unit_fill = ro_e * (1.0 + etf_slip)
             n_raw, notl, comm = calc_buy_lot_order(
                 code=ec,
@@ -1690,7 +1878,7 @@ def run_catalyst_lot_backtest(
                 is_etf=True,
             )
             if n_raw <= 0:
-                return
+                return False
             eff = ao_e / ro_e
             etf_adj_shares[ec] += float(n_raw) / eff
             cash -= notl + comm
@@ -1698,6 +1886,7 @@ def run_catalyst_lot_backtest(
             total_comm_rmb += comm
             total_slip_rmb += float(n_raw) * ro_e * etf_slip
             etf_trades += 1
+            return True
 
         held_mask = adj_shares > 1e-12
         pre_eq_val = float(np.sum(adj_shares[held_mask] * exec_mark_px[held_mask])) if np.any(held_mask) else 0.0
@@ -1965,10 +2154,13 @@ def run_catalyst_lot_backtest(
                                 _exec_buy(j, min(need_v, cash))
 
             # 2) Deploy remaining defensive budget into real 100-unit ETF lots if target_etf != CASH
+            #    (reroute to 511010.SH 5Y Bond fallback if target_etf is morning-halted/unbuyable at execution!)
             if target_etf in etf_adj_shares and target_def_budget > 100.0 and cash > 100.0:
                 cur_etf_v = _etf_open_val()
                 if target_def_budget - cur_etf_v > max(2000.0, pre_nav * cfg.exposure_deadband):
-                    _buy_etf(target_etf, min(target_def_budget - cur_etf_v, cash))
+                    buy_bud = min(target_def_budget - cur_etf_v, cash)
+                    if not _buy_etf(target_etf, buy_bud) and target_etf != "511010.SH" and "511010.SH" in etf_adj_shares:
+                        _buy_etf("511010.SH", buy_bud)
 
         # End-of-day mark-to-market & idle cash MMF accrual
         if k > 0 and daily_cash_rate > 0.0 and cash > 0.0:
@@ -1986,8 +2178,12 @@ def run_catalyst_lot_backtest(
 
         def_close_val = 0.0
         for ec, sh in etf_adj_shares.items():
-            if sh > 1e-12 and np.isfinite(etf_ac[ec][t]) and etf_ac[ec][t] > 0:
-                def_close_val += sh * float(etf_ac[ec][t])
+            ec_t = float(etf_ac[ec][t])
+            if math.isfinite(ec_t) and ec_t > 0.0:
+                last_etf_ac[ec] = ec_t
+            if sh > 1e-12:
+                mark_ec = last_etf_ac[ec] if (math.isfinite(last_etf_ac[ec]) and last_etf_ac[ec] > 0.0) else 0.0
+                def_close_val += sh * mark_ec
 
         nav = cash + eq_val + def_close_val
         hold_days = np.where(pos_mask, np.where(bought_today, 1, hold_days + 1), 0)

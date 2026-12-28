@@ -25,6 +25,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from cn_data_hub.v2.contract import (
+    SILVER_ETF_5M_DAILY_RELPATH,
+    SILVER_MICRO_5M_DAILY_RELPATH,
+    read_year_shards_dedup_pandas,
+)
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.catalyst.catalyst_engine import (
     CatalystStore,
@@ -247,10 +252,10 @@ def load_catalyst_store_from_hub(
     bench_df["date"] = pd.to_datetime(bench_df["date"]).dt.tz_localize(None)
     benchmarks = bench_df.pivot(index="date", columns="code", values="close").reindex(cal).ffill()
 
-    # 4. Load Silver Defensive ETFs (`SH518880`, `SH513100`, `SH511010`, `SZ159915`)
+    # 4. Load Silver Defensive ETFs (`SH518880`, `SH513100`, `SH511010`, `SZ159915`) — ZERO amount.ffill()!
     etf_df = hs.load_bars(
         "etfs",
-        columns=["raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"],
+        columns=["raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan", "limit_up_open", "limit_down_open"],
         codes=list(HUB_ETF_TO_THSCODE.keys()),
         start="2019-01-02",
         end=eff_end,
@@ -258,14 +263,55 @@ def load_catalyst_store_from_hub(
     )
     assert isinstance(etf_df, pd.DataFrame)
     etf_df["date"] = pd.to_datetime(etf_df["date"]).dt.tz_localize(None)
+
+    etf_5m_by_hub: dict[str, pd.DataFrame] = {}
+    etf_5m_dir = root / "silver" / SILVER_ETF_5M_DAILY_RELPATH
+    if etf_5m_dir.is_dir():
+        e5_df = read_year_shards_dedup_pandas(
+            etf_5m_dir,
+            columns=["date", "code", "causal_nav_prem_pct", "morning_halted", "m5_c_0935", "m5_amt_0935"],
+            start="2019-01-02",
+            end=eff_end,
+        )
+        if not e5_df.empty:
+            for hc, egrp in e5_df[e5_df["code"].isin(set(HUB_ETF_TO_THSCODE.keys()))].groupby("code", sort=False):
+                etf_5m_by_hub[str(hc)] = egrp.drop_duplicates("date", keep="last").set_index("date").sort_index()
+
     etfs: dict[str, pd.DataFrame] = {}
     for hub_code, ths_code in HUB_ETF_TO_THSCODE.items():
         grp = etf_df[etf_df["code"] == hub_code].drop_duplicates("date").set_index("date").sort_index().reindex(cal)
         grp = grp.rename(columns={"amount_yuan": "amount"})
-        for col in ("raw_open", "raw_close", "adj_open", "adj_close", "amount"):
+        # Only forward-fill close prices for momentum / EoD reference; NEVER ffill amount, raw_open, or adj_open!
+        for col in ("raw_close", "adj_close"):
             if col in grp.columns:
                 grp[col] = grp[col].ffill()
+        for bcol in ("limit_up_open", "limit_down_open"):
+            if bcol in grp.columns:
+                grp[bcol] = grp[bcol].where(grp[bcol].notna(), False).astype(bool)
+        e5_sub = etf_5m_by_hub.get(hub_code)
+        if e5_sub is not None:
+            e5_re = e5_sub.reindex(cal)
+            grp["causal_nav_prem_pct"] = pd.to_numeric(e5_re["causal_nav_prem_pct"], errors="coerce")
+            grp["morning_halted"] = pd.Series(e5_re["morning_halted"], index=cal, dtype="boolean").fillna(False).astype(bool)
+            grp["m5_c_0935"] = pd.to_numeric(e5_re["m5_c_0935"], errors="coerce")
+            grp["m5_amt_0935"] = pd.to_numeric(e5_re["m5_amt_0935"], errors="coerce")
         etfs[ths_code] = grp
+
+    # 5. Optional A-share 09:35 5m checkpoint panels for 09:38 intraday execution (`m5_c_0935`, `m5_amt_0935`)
+    eq_m5_c0935_df: pd.DataFrame | None = None
+    eq_m5_a0935_df: pd.DataFrame | None = None
+    micro_5m_dir = root / "silver" / SILVER_MICRO_5M_DAILY_RELPATH
+    if micro_5m_dir.is_dir():
+        m5_eq = read_year_shards_dedup_pandas(
+            micro_5m_dir,
+            columns=["date", "code", "m5_c_0935", "m5_amt_0935"],
+            start="2019-01-02",
+            end=eff_end,
+        )
+        if not m5_eq.empty:
+            m5_panels = _scatter_df_to_panels(m5_eq, ["m5_c_0935", "m5_amt_0935"], cal, codes)
+            eq_m5_c0935_df = m5_panels["m5_c_0935"]
+            eq_m5_a0935_df = m5_panels["m5_amt_0935"]
 
     # 5. Industry Dictionary Metadata
     ind_id_to_name: dict[int, str] = {}
@@ -313,6 +359,8 @@ def load_catalyst_store_from_hub(
         industry_map=industry_map,
         ind_id_to_name=ind_id_to_name,
         pit_audit=pit_audit,
+        m5_c_0935=eq_m5_c0935_df,
+        m5_amt_0935=eq_m5_a0935_df,
     )
 
 

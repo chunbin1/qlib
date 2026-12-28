@@ -23,6 +23,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from cn_data_hub.v2.contract import (
+    SILVER_ETF_5M_DAILY_RELPATH,
+    SILVER_MICRO_5M_DAILY_RELPATH,
+    read_year_shards_dedup_pandas,
+)
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab.micro_limit.micro_limit_engine import ETFPanelStore, FastMarketStore
 
@@ -202,11 +207,11 @@ def load_fast_market_store_from_hub(
     reg_df = reg_df.set_index(pd.to_datetime(reg_df["date"]).dt.tz_localize(None)).drop(columns=["date"], errors="ignore")
     regime_ext = reg_df.sort_index().reindex(cal)
 
-    # 5. Load Silver ETFs (`SH518880` Gold, `SH513100` Nasdaq, `SH511260` 10Y Bond, etc.)
+    # 5. Load Silver ETFs (`SH518880` Gold, `SH513100` Nasdaq, `SH511260` 10Y Bond, etc.) — ZERO amount_yuan.ffill()!
     etf_list = sorted({str(c).strip().upper() for c in etf_codes})
     edf = hs.load_bars(
         "etfs",
-        columns=["raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"],
+        columns=["raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan", "limit_up_open", "limit_down_open"],
         codes=etf_list,
         start="2019-01-02",
         end=eff_end,
@@ -223,6 +228,47 @@ def load_fast_market_store_from_hub(
     eao = _epiv("adj_open")
     eac = _epiv("adj_close")
     eam = _epiv("amount_yuan")
+    elu = _epiv("limit_up_open").where(lambda d: d.notna(), False).astype(bool)
+    eld = _epiv("limit_down_open").where(lambda d: d.notna(), False).astype(bool)
+
+    e_prem_np: np.ndarray | None = None
+    e_halt_np: np.ndarray | None = None
+    e_m5_c0935_np: np.ndarray | None = None
+    e_m5_a0935_np: np.ndarray | None = None
+    etf_5m_dir = Path(hub_root).expanduser() / "silver" / SILVER_ETF_5M_DAILY_RELPATH
+    if etf_5m_dir.is_dir():
+        e5_df = read_year_shards_dedup_pandas(
+            etf_5m_dir,
+            columns=["date", "code", "causal_nav_prem_pct", "morning_halted", "m5_c_0935", "m5_amt_0935"],
+            start="2019-01-02",
+            end=eff_end,
+        )
+        if not e5_df.empty:
+            e5_df = e5_df[e5_df["code"].isin(set(etf_list))]
+            if not e5_df.empty:
+                e_prem_np = np.ascontiguousarray(
+                    e5_df.pivot(index="date", columns="code", values="causal_nav_prem_pct")
+                    .reindex(index=cal, columns=etf_list)
+                    .to_numpy(dtype=np.float64)
+                )
+                e_halt_np = np.ascontiguousarray(
+                    e5_df.pivot(index="date", columns="code", values="morning_halted")
+                    .reindex(index=cal, columns=etf_list)
+                    .where(lambda d: d.notna(), False)
+                    .astype(bool)
+                    .to_numpy(dtype=bool)
+                )
+                e_m5_c0935_np = np.ascontiguousarray(
+                    e5_df.pivot(index="date", columns="code", values="m5_c_0935")
+                    .reindex(index=cal, columns=etf_list)
+                    .to_numpy(dtype=np.float64)
+                )
+                e_m5_a0935_np = np.ascontiguousarray(
+                    e5_df.pivot(index="date", columns="code", values="m5_amt_0935")
+                    .reindex(index=cal, columns=etf_list)
+                    .to_numpy(dtype=np.float64)
+                )
+
     etf_store = ETFPanelStore(
         cal=cal,
         codes=etf_list,
@@ -231,8 +277,46 @@ def load_fast_market_store_from_hub(
         adj_open=np.ascontiguousarray(eao.to_numpy(dtype=np.float64)),
         adj_close=np.ascontiguousarray(eac.to_numpy(dtype=np.float64)),
         amount_yuan=np.ascontiguousarray(eam.to_numpy(dtype=np.float64)),
-        adj_close_df=eac,
+        adj_close_df=eac.ffill(),
+        causal_nav_prem_pct=e_prem_np,
+        morning_halted=e_halt_np,
+        m5_c_0935=e_m5_c0935_np,
+        m5_amt_0935=e_m5_a0935_np,
+        limit_up_open=np.ascontiguousarray(elu.to_numpy(dtype=bool)),
+        limit_down_open=np.ascontiguousarray(eld.to_numpy(dtype=bool)),
     )
+
+    # 6. Load optional A-share 09:35 5m execution checkpoints from `silver/micro_5m_daily`
+    eq_m5_c0935: np.ndarray | None = None
+    eq_m5_a0935: np.ndarray | None = None
+    micro_5m_dir = Path(hub_root).expanduser() / "silver" / SILVER_MICRO_5M_DAILY_RELPATH
+    if micro_5m_dir.is_dir():
+        m5_df = read_year_shards_dedup_pandas(
+            micro_5m_dir,
+            columns=["date", "code", "m5_c_0935", "m5_amt_0935"],
+            start="2019-01-02",
+            end=eff_end,
+        )
+        if not m5_df.empty:
+            m5_d_ns = pd.to_datetime(m5_df["date"]).dt.tz_localize(None).values.astype("datetime64[ns]").astype(np.int64)
+            m5_d_idx = np.searchsorted(cal_ns, m5_d_ns)
+            m5_c_raw = m5_df["code"].to_numpy(dtype=str)
+            m5_c_pos = np.searchsorted(codes_np, m5_c_raw)
+            v_m5 = (
+                (m5_d_idx >= 0)
+                & (m5_d_idx < n_cal)
+                & (cal_ns[np.clip(m5_d_idx, 0, max(n_cal - 1, 0))] == m5_d_ns)
+                & (m5_c_pos >= 0)
+                & (m5_c_pos < n_stocks)
+                & (codes_np[np.clip(m5_c_pos, 0, max(n_stocks - 1, 0))] == m5_c_raw)
+            )
+            if np.any(v_m5):
+                eq_m5_c0935 = np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
+                eq_m5_a0935 = np.full((n_cal, n_stocks), np.nan, dtype=np.float32)
+                md_i = m5_d_idx[v_m5]
+                mc_i = m5_c_pos[v_m5]
+                eq_m5_c0935[md_i, mc_i] = pd.to_numeric(m5_df["m5_c_0935"], errors="coerce").to_numpy(dtype=np.float32)[v_m5]
+                eq_m5_a0935[md_i, mc_i] = pd.to_numeric(m5_df["m5_amt_0935"], errors="coerce").to_numpy(dtype=np.float32)[v_m5]
 
     lvi = np.full(n_stocks, -1, dtype=np.int32)
 
@@ -270,4 +354,6 @@ def load_fast_market_store_from_hub(
         benchmarks=bench_piv,
         regime_ext=regime_ext,
         etfs=etf_store,
+        m5_c_0935=eq_m5_c0935,
+        m5_amt_0935=eq_m5_a0935,
     )

@@ -112,14 +112,21 @@ MICRO_5M_CHECKPOINT_COLS: tuple[str, ...] = (
     "m5_amt_up_to_1430",
 )
 
+MICRO_5M_EXTRA_CHECKPOINT_COLS: tuple[str, ...] = (
+    "m5_amt_up_to_1030",
+)
+
 SILVER_MICRO_5M_DAILY_COLS: tuple[str, ...] = (
     "date",
     "code",
-) + MICRO_5M_DAILY_RAW_FEATS + MICRO_5M_CHECKPOINT_COLS
+) + MICRO_5M_DAILY_RAW_FEATS + MICRO_5M_CHECKPOINT_COLS + MICRO_5M_EXTRA_CHECKPOINT_COLS
 
 SILVER_MICRO_5M_DAILY_SCHEMA = pa.schema(
     [pa.field("date", DATE_ARROW_TYPE), pa.field("code", pa.string())]
-    + [pa.field(c, pa.float32()) for c in MICRO_5M_DAILY_RAW_FEATS + MICRO_5M_CHECKPOINT_COLS]
+    + [
+        pa.field(c, pa.float32())
+        for c in MICRO_5M_DAILY_RAW_FEATS + MICRO_5M_CHECKPOINT_COLS + MICRO_5M_EXTRA_CHECKPOINT_COLS
+    ]
 )
 
 # Strictly IS-locked (2020-2022) 8 zero-ML M2 MicroSoft mine-sweeping factors (all sign = -1)
@@ -177,6 +184,16 @@ def is_ashare_hub_code(code: str) -> bool:
     """Return True strictly for Shanghai/Shenzhen A-shares (SH6 / SZ0 / SZ3), excluding B-shares & BSE."""
     return len(code) == 8 and (
         code.startswith("SH6") or code.startswith("SZ0") or code.startswith("SZ3")
+    )
+
+
+def is_etf_hub_code(code: str) -> bool:
+    """Return True for Shanghai/Shenzhen exchange-traded funds (SH51 / SH56 / SH58 / SZ15)."""
+    return len(code) == 8 and (
+        code.startswith("SH51")
+        or code.startswith("SH56")
+        or code.startswith("SH58")
+        or code.startswith("SZ15")
     )
 
 
@@ -246,9 +263,13 @@ def compute_daily_micro_5m_from_48(
     if o.shape != (n, 48):
         raise ValueError(f"Expected (N, 48) matrices, got {o.shape}")
 
+    a = np.where(np.isfinite(a) & (a > 0.0), a, 0.0)
+    v = np.where(np.isfinite(v) & (v > 0.0), v, 0.0)
     tot_amt = np.sum(a, axis=1)
     tot_vol = np.sum(v, axis=1)
-    valid_day = (o[:, 0] > 0.0) & (c[:, 47] > 0.0) & (tot_amt > 0.0) & (tot_vol > 0.0)
+    # Retain morning-halted days (e.g. 09:30-10:30 temporary halt where o[:, 0] == 0 or NaN)
+    # whenever the day has positive total volume/turnover and a valid afternoon close!
+    valid_day = np.isfinite(c[:, 47]) & (c[:, 47] > 0.0) & (tot_amt > 0.0) & (tot_vol > 0.0)
 
     if not np.all(valid_day):
         dates_pd = dates_pd[valid_day]
@@ -267,12 +288,37 @@ def compute_daily_micro_5m_from_48(
         if n == 0:
             return pd.DataFrame({col: pd.Series(dtype="object" if col == "code" else ("datetime64[ns]" if col == "date" else "float32")) for col in SILVER_MICRO_5M_DAILY_COLS})
 
-    # Within-day 5m log returns: bar 0 = log(c0/o0), bar i>0 = log(ci/c_{i-1})
+    # Sanitize non-positive prices and mask any leading halted slots (< first traded bar of the day)
+    # to NaN so future resumption prices NEVER leak backward into morning 09:35..10:30 checkpoints.
+    o = np.where(np.isfinite(o) & (o > 0.0), o, np.nan)
+    h = np.where(np.isfinite(h) & (h > 0.0), h, np.nan)
+    l = np.where(np.isfinite(l) & (l > 0.0), l, np.nan)
+    c = np.where(np.isfinite(c) & (c > 0.0), c, np.nan)
+
+    traded_mask = ((a > 0.0) | (v > 0.0)) & np.isfinite(c)
+    has_traded = np.any(traded_mask, axis=1)
+    first_slot_arr = np.where(has_traded, np.argmax(traded_mask, axis=1), 0)
+    if np.any(first_slot_arr > 0):
+        slot_grid = np.arange(48, dtype=np.int32)[None, :]
+        pre_resume = slot_grid < first_slot_arr[:, None]
+        o = np.where(pre_resume, np.nan, o)
+        h = np.where(pre_resume, np.nan, h)
+        l = np.where(pre_resume, np.nan, l)
+        c = np.where(pre_resume, np.nan, c)
+
+    row_idx = np.arange(n, dtype=np.int32)
+    first_o_cand = o[row_idx, first_slot_arr]
+    first_c_cand = c[row_idx, first_slot_arr]
+    first_open = np.where(np.isfinite(first_o_cand) & (first_o_cand > 0.0), first_o_cand, first_c_cand)
+
+    # Within-day 5m log returns: first active bar = log(c_first / o_first), bar i > first = log(c_i / c_{i-1})
     prev_c = np.empty_like(c)
     prev_c[:, 0] = o[:, 0]
     prev_c[:, 1:] = c[:, :-1]
+    if np.any(first_slot_arr > 0):
+        prev_c[row_idx, first_slot_arr] = first_open
     r = np.zeros_like(c)
-    vp = (prev_c > 0.0) & (c > 0.0)
+    vp = np.isfinite(prev_c) & (prev_c > 0.0) & np.isfinite(c) & (c > 0.0)
     np.divide(c, prev_c, out=r, where=vp)
     np.log(r, out=r, where=vp)
     r[~vp] = 0.0
@@ -289,17 +335,30 @@ def compute_daily_micro_5m_from_48(
     r_std = np.std(r, axis=1)
     skew = np.where(r_std > 1e-9, np.mean(r_cent ** 3, axis=1) / (r_std ** 3 + 1e-12), 0.0)
 
-    # Amount-weighted 5m close VWAP (unit-free across hands/shares)
-    vwap_5m = np.sum(c * a, axis=1) / tot_amt
-    day_hi = np.max(h, axis=1)
-    day_lo = np.min(l, axis=1)
+    # Amount-weighted 5m close VWAP (guard NaN * 0.0 on halted morning slots!)
+    c_zero_safe = np.where(np.isfinite(c), c, 0.0)
+    vwap_5m = np.sum(c_zero_safe * a, axis=1) / tot_amt
+    day_hi = np.nanmax(h, axis=1)
+    day_lo = np.nanmin(l, axis=1)
     close_vs_vwap = (c[:, 47] - vwap_5m) / (vwap_5m + 1e-9)
     close_vs_vwap_rng = (c[:, 47] - vwap_5m) / (day_hi - day_lo + 1e-9)
 
-    open30_ret = c[:, 5] / o[:, 0] - 1.0
-    tail30_ret = np.where(o[:, 42] > 0.0, c[:, 47] / o[:, 42] - 1.0, 0.0)
-    am_ret = c[:, 23] / o[:, 0] - 1.0
-    pm_ret = np.where(o[:, 24] > 0.0, c[:, 47] / o[:, 24] - 1.0, 0.0)
+    if np.all(first_slot_arr == 0):
+        open30_ret = c[:, 5] / o[:, 0] - 1.0
+        am_ret = c[:, 23] / o[:, 0] - 1.0
+    else:
+        open30_ret = np.where(
+            np.isfinite(c[:, 5]) & (c[:, 5] > 0.0) & np.isfinite(first_open) & (first_open > 0.0),
+            c[:, 5] / np.where(np.isfinite(first_open) & (first_open > 0.0), first_open, 1.0) - 1.0,
+            0.0,
+        )
+        am_ret = np.where(
+            np.isfinite(c[:, 23]) & (c[:, 23] > 0.0) & np.isfinite(first_open) & (first_open > 0.0),
+            c[:, 23] / np.where(np.isfinite(first_open) & (first_open > 0.0), first_open, 1.0) - 1.0,
+            0.0,
+        )
+    tail30_ret = np.where(np.isfinite(o[:, 42]) & (o[:, 42] > 0.0), c[:, 47] / np.where(np.isfinite(o[:, 42]) & (o[:, 42] > 0.0), o[:, 42], 1.0) - 1.0, 0.0)
+    pm_ret = np.where(np.isfinite(o[:, 24]) & (o[:, 24] > 0.0), c[:, 47] / np.where(np.isfinite(o[:, 24]) & (o[:, 24] > 0.0), o[:, 24], 1.0) - 1.0, 0.0)
     am_pm_diff = am_ret - pm_ret
 
     open30_amt_share = np.sum(a[:, 0:6], axis=1) / tot_amt
@@ -309,7 +368,7 @@ def compute_daily_micro_5m_from_48(
     s_metric = np.abs(r) / np.sqrt(np.maximum(a, 1.0))
     order = np.argsort(-s_metric, axis=1)
     a_sorted = np.take_along_axis(a, order, axis=1)
-    c_sorted = np.take_along_axis(c, order, axis=1)
+    c_sorted = np.take_along_axis(c_zero_safe, order, axis=1)
     cum_a = np.cumsum(a_sorted, axis=1)
     cum_prev = np.zeros_like(cum_a)
     cum_prev[:, 1:] = cum_a[:, :-1]
@@ -353,12 +412,14 @@ def compute_daily_micro_5m_from_48(
     amt_0935 = a[:, 0]
     amt_0935_0945 = np.sum(a[:, 0:3], axis=1)
     amt_0935_1000 = np.sum(a[:, 0:6], axis=1)
+    amt_up_to_1030 = np.sum(a[:, 0:12], axis=1)
     amt_1430_1455 = np.sum(a[:, 41:47], axis=1)
     amt_up_to_1430 = np.sum(a[:, 0:42], axis=1)
 
     def _window_vwap(c_slice: np.ndarray, a_slice: np.ndarray, fallback: np.ndarray) -> np.ndarray:
         s_a = np.sum(a_slice, axis=1)
-        return np.where(s_a > 0.0, np.sum(c_slice * a_slice, axis=1) / np.maximum(s_a, 1e-9), fallback)
+        c_safe = np.where(np.isfinite(c_slice), c_slice, 0.0)
+        return np.where(s_a > 0.0, np.sum(c_safe * a_slice, axis=1) / np.maximum(s_a, 1e-9), fallback)
 
     vwap_0935_0945 = _window_vwap(c[:, 0:3], a[:, 0:3], c[:, 0])
     vwap_0935_1000 = _window_vwap(c[:, 0:6], a[:, 0:6], c[:, 0])
@@ -405,6 +466,7 @@ def compute_daily_micro_5m_from_48(
             "m5_amt_0935_1000": amt_0935_1000.astype(np.float32),
             "m5_amt_1430_1455": amt_1430_1455.astype(np.float32),
             "m5_amt_up_to_1430": amt_up_to_1430.astype(np.float32),
+            "m5_amt_up_to_1030": amt_up_to_1030.astype(np.float32),
         }
     )
     return out.sort_values(["date", "code"], kind="mergesort").reset_index(drop=True)
@@ -622,12 +684,13 @@ def normalize_and_aggregate_bars_5m(
             g_sym = (group_key[starts] >> 16).astype(np.int32)
             g_day = (group_key[starts] & 0xFFFF).astype(np.int32) + day0
         else:
-            # Pad partial [1..47]-bar thinly-traded / intraday-halted stock-days onto the canonical 48-bar grid
-            # with zero volume/amount and forward-filled (or leading back-filled) close price.
-            o2 = np.empty((n_sd, 48), dtype=np.float64)
-            h2 = np.empty((n_sd, 48), dtype=np.float64)
-            l2 = np.empty((n_sd, 48), dtype=np.float64)
-            c2 = np.empty((n_sd, 48), dtype=np.float64)
+            # Pad partial [1..47]-bar thinly-traded / intraday-halted stock-days onto the canonical 48-bar grid:
+            # strictly causal forward-fill ONLY AFTER first_slot (`slot > first_slot`), keeping halted morning
+            # slots `slot < first_slot` as NaN price & 0.0 volume/amount (NEVER backfilling resumption prices!).
+            o2 = np.full((n_sd, 48), np.nan, dtype=np.float64)
+            h2 = np.full((n_sd, 48), np.nan, dtype=np.float64)
+            l2 = np.full((n_sd, 48), np.nan, dtype=np.float64)
+            c2 = np.full((n_sd, 48), np.nan, dtype=np.float64)
             v2 = np.zeros((n_sd, 48), dtype=np.float64)
             a2 = np.zeros((n_sd, 48), dtype=np.float64)
             keep_sd = np.zeros(n_sd, dtype=bool)
@@ -654,19 +717,26 @@ def normalize_and_aggregate_bars_5m(
                     present = np.zeros(48, dtype=bool)
                     for k in range(st_i, en_i):
                         slot = min_to_slot.get(int(min_of_day[k]))
-                        if slot is not None:
+                        if slot is not None and (
+                            (math.isfinite(c[k]) and c[k] > 0.0)
+                            or (math.isfinite(o[k]) and o[k] > 0.0)
+                        ):
                             o2[gi, slot] = o[k]
                             h2[gi, slot] = h[k]
                             l2[gi, slot] = l[k]
                             c2[gi, slot] = c[k]
-                            v2[gi, slot] = v[k]
-                            a2[gi, slot] = a[k]
+                            v2[gi, slot] = v[k] if math.isfinite(v[k]) and v[k] > 0.0 else 0.0
+                            a2[gi, slot] = a[k] if math.isfinite(a[k]) and a[k] > 0.0 else 0.0
                             present[slot] = True
                     if not present.any():
                         continue
                     first_slot = int(np.flatnonzero(present)[0])
-                    last_px = float(o2[gi, first_slot]) if math.isfinite(o2[gi, first_slot]) and o2[gi, first_slot] > 0 else float(c2[gi, first_slot])
-                    for slot in range(48):
+                    last_px = (
+                        float(c2[gi, first_slot])
+                        if math.isfinite(c2[gi, first_slot]) and c2[gi, first_slot] > 0
+                        else float(o2[gi, first_slot])
+                    )
+                    for slot in range(first_slot, 48):
                         if present[slot]:
                             if math.isfinite(c2[gi, slot]) and c2[gi, slot] > 0:
                                 last_px = float(c2[gi, slot])

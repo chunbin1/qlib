@@ -526,21 +526,18 @@ def _load_daily_context(
     hub_root: Path | None,
     start_date: str,
     end_date: str,
+    *,
+    include_etfs: bool = False,
 ) -> tuple[list[str], set[tuple[str, str]], dict[tuple[str, str], float]]:
-    """Load active SH/SZ equities, expected ``(date, bronze_sym)`` pairs, and daily ``amount_yuan``."""
+    """Load active SH/SZ equities (and optional ETFs), expected ``(date, bronze_sym)`` pairs, and daily ``amount_yuan``."""
     if hub_root is None:
         return [], set(), {}
-    eq_dir = Path(hub_root).expanduser() / "silver" / "bars_1d" / "equities"
-    if not eq_dir.is_dir():
-        return [], set(), {}
-
-    shards = list_shards_for_range(eq_dir, start=start_date, end=end_date)
-    if not shards:
-        # Fallback to latest shard to at least discover active SH/SZ symbols
-        all_shards = list_shards_for_range(eq_dir)
-        shards = all_shards[-1:] if all_shards else []
-    if not shards:
-        return [], set(), {}
+    root = Path(hub_root).expanduser()
+    domain_specs: list[tuple[Path, tuple[str, ...]]] = [
+        (root / "silver" / "bars_1d" / "equities", ("SH6", "SZ0", "SZ3")),
+    ]
+    if include_etfs:
+        domain_specs.append((root / "silver" / "bars_1d" / "etfs", ("SH51", "SH56", "SH58", "SZ15")))
 
     ts_s = pd.Timestamp(start_date).tz_localize(None)
     ts_e = pd.Timestamp(end_date).tz_localize(None)
@@ -548,48 +545,54 @@ def _load_daily_context(
     expected_pairs: set[tuple[str, str]] = set()
     daily_amounts: dict[tuple[str, str], float] = {}
 
-    for sp in shards:
-        pf = pq.ParquetFile(sp)
-        avail = set(pf.schema_arrow.names)
-        cols = [c for c in ("date", "code", "amount_yuan") if c in avail]
-        if "date" not in cols or "code" not in cols:
+    for dom_dir, prefixes in domain_specs:
+        if not dom_dir.is_dir():
             continue
-        df = pq.read_table(sp, columns=cols).to_pandas()
-        if df.empty:
-            continue
-        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
-        sub = df[(df["date"] >= ts_s) & (df["date"] <= ts_e)]
-        if sub.empty:
-            # If requested range isn't in daily Silver yet, pull active codes from latest day
-            last_dt = df["date"].max()
-            sub_latest = df[df["date"] == last_dt]
-            for c in sub_latest["code"].astype(str):
-                if c.startswith(("SH6", "SZ0", "SZ3")):
-                    active_codes.add(c)
-            continue
-
-        if "amount_yuan" in sub.columns:
-            sub = sub[pd.to_numeric(sub["amount_yuan"], errors="coerce").fillna(0.0) > 0.0]
-        sub = sub[sub["code"].astype(str).str.startswith(("SH6", "SZ0", "SZ3"))]
-        if sub.empty:
-            continue
-        d_strs = sub["date"].dt.strftime("%Y-%m-%d").tolist()
-        c_strs = sub["code"].astype(str).tolist()
-        amts = (
-            pd.to_numeric(sub["amount_yuan"], errors="coerce").fillna(0.0).tolist()
-            if "amount_yuan" in sub.columns
-            else [0.0] * len(c_strs)
-        )
-        for d_s, c_s, amt_v in zip(d_strs, c_strs, amts):
-            norm = normalize_sh_sz_code(c_s)
-            if norm is None:
+        shards = list_shards_for_range(dom_dir, start=start_date, end=end_date)
+        if not shards:
+            all_shards = list_shards_for_range(dom_dir)
+            shards = all_shards[-1:] if all_shards else []
+        for sp in shards:
+            pf = pq.ParquetFile(sp)
+            avail = set(pf.schema_arrow.names)
+            cols = [c for c in ("date", "code", "amount_yuan") if c in avail]
+            if "date" not in cols or "code" not in cols:
                 continue
-            qlib_code, bronze_sym, _ = norm
-            active_codes.add(qlib_code)
-            key = (d_s, bronze_sym)
-            expected_pairs.add(key)
-            if amt_v > 0.0:
-                daily_amounts[key] = float(amt_v)
+            df = pq.read_table(sp, columns=cols).to_pandas()
+            if df.empty:
+                continue
+            df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+            sub = df[(df["date"] >= ts_s) & (df["date"] <= ts_e)]
+            if sub.empty:
+                last_dt = df["date"].max()
+                sub_latest = df[df["date"] == last_dt]
+                for c in sub_latest["code"].astype(str):
+                    if c.startswith(prefixes):
+                        active_codes.add(c)
+                continue
+
+            if "amount_yuan" in sub.columns:
+                sub = sub[pd.to_numeric(sub["amount_yuan"], errors="coerce").fillna(0.0) > 0.0]
+            sub = sub[sub["code"].astype(str).str.startswith(prefixes)]
+            if sub.empty:
+                continue
+            d_strs = sub["date"].dt.strftime("%Y-%m-%d").tolist()
+            c_strs = sub["code"].astype(str).tolist()
+            amts = (
+                pd.to_numeric(sub["amount_yuan"], errors="coerce").fillna(0.0).tolist()
+                if "amount_yuan" in sub.columns
+                else [0.0] * len(c_strs)
+            )
+            for d_s, c_s, amt_v in zip(d_strs, c_strs, amts):
+                norm = normalize_sh_sz_code(c_s)
+                if norm is None:
+                    continue
+                qlib_code, bronze_sym, _ = norm
+                active_codes.add(qlib_code)
+                key = (d_s, bronze_sym)
+                expected_pairs.add(key)
+                if amt_v > 0.0:
+                    daily_amounts[key] = float(amt_v)
 
     return sorted(active_codes), expected_pairs, daily_amounts
 
@@ -638,10 +641,16 @@ def fetch_micro_5m_chain(
     """
     chain = resolve_micro_5m_providers(providers, env=env)
     h_root = Path(hub_root).expanduser() if hub_root is not None else None
-    daily_codes, expected_pairs, daily_amounts = _load_daily_context(h_root, start_date, end_date)
+    explicit_mode = bool(codes)
+    has_explicit_etf = explicit_mode and any(
+        (n := normalize_sh_sz_code(c)) is not None and n[0].startswith(("SH51", "SH56", "SH58", "SZ15"))
+        for c in codes
+    )
+    daily_codes, expected_pairs, daily_amounts = _load_daily_context(
+        h_root, start_date, end_date, include_etfs=has_explicit_etf
+    )
 
     # Determine target universe (explicit codes > daily Silver active SH/SZ equities)
-    explicit_mode = bool(codes)
     if explicit_mode:
         target_norms = [n for c in codes if (n := normalize_sh_sz_code(c)) is not None]
         sym_set = {n[1] for n in target_norms}
@@ -757,17 +766,26 @@ def fetch_micro_5m_chain(
             continue
 
         # Strictly require complete 48-bar canonical days BEFORE calibration and collection;
-        # retain [1..47]-bar partial days for traded stocks (daily_amounts > 0) as post-chain fallback.
+        # retain [1..47]-bar partial days for traded instruments (e.g. 36-bar 09:30-10:30 ETF morning halts
+        # or thinly-traded equities confirmed active in daily Silver) as post-chain fallback.
+        # Note: a provider's earliest day in its bar-count ceiling (e.g. Tencent 640-bar cutoff ending at 15:00
+        # with <48 bars when unhalted, or when downstream Sina has all 48 bars) stays out of covered_pairs
+        # so downstream providers can still upgrade it to a full 48-bar day!
         pair_counts = ann.groupby(["_d", "symbol"], sort=False).size()
         new_complete = {k for k, cnt in pair_counts.items() if int(cnt) == 48}
-        if daily_amounts:
-            for k_pair, cnt in pair_counts.items():
-                if 1 <= int(cnt) < 48 and k_pair not in covered_pairs and k_pair not in partial_candidates:
-                    if float(daily_amounts.get(k_pair, 0.0)) > 0.0:
-                        d_p, sym_p = k_pair
-                        sub_p = ann.loc[(ann["_d"] == d_p) & (ann["symbol"] == sym_p), list(BRONZE_COLUMNS)].copy()
-                        if not sub_p.empty:
-                            partial_candidates[k_pair] = (prov, sub_p)
+        min_d_in_prov_by_sym = ann.groupby("symbol", sort=False)["_d"].min().to_dict()
+        for k_pair, cnt in pair_counts.items():
+            if 1 <= int(cnt) < 48 and k_pair not in covered_pairs and k_pair not in partial_candidates:
+                d_p, sym_p = k_pair
+                is_etf_sym = sym_p.startswith(("51", "56", "58", "15"))
+                has_daily_active = float(daily_amounts.get(k_pair, 0.0)) > 0.0
+                # Allow ETF morning-halt partial days (typically 36 bars 10:35..15:00) even before daily Silver runs,
+                # excluding truncated earliest-day window cutoffs on multi-day pulls when daily Silver is absent.
+                is_not_window_cutoff = (s_iso == e_iso) or (d_p > min_d_in_prov_by_sym.get(sym_p, d_p)) or (int(cnt) == 36)
+                if has_daily_active or (is_etf_sym and explicit_mode and is_not_window_cutoff):
+                    sub_p = ann.loc[(ann["_d"] == d_p) & (ann["symbol"] == sym_p), list(BRONZE_COLUMNS)].copy()
+                    if not sub_p.empty and (float(sub_p["volume"].sum()) > 0.0 or float(sub_p["amount"].sum()) > 0.0):
+                        partial_candidates[k_pair] = (prov, sub_p)
         if not new_complete:
             provider_stock_days[prov] = 0
             continue
@@ -815,9 +833,12 @@ def fetch_micro_5m_chain(
                 continue
             first_m = min(ts_by_min.keys())
             first_bar = ts_by_min[first_m]
-            last_px = first_bar[0] if (math.isfinite(first_bar[0]) and first_bar[0] > 0) else first_bar[3]
+            last_px = first_bar[3] if (math.isfinite(first_bar[3]) and first_bar[3] > 0) else first_bar[0]
             grid_rows: list[dict[str, Any]] = []
             for m_val in canon_sorted_mins:
+                # NEVER fabricate pre-resumption bars (< first_m) with future resumption prices!
+                if m_val < first_m:
+                    continue
                 hh, mm = divmod(m_val, 60)
                 ts_ms = _cst_ymdhms_to_utc_ms(yr_i, mo_i, da_i, hh, mm)
                 if m_val in ts_by_min:

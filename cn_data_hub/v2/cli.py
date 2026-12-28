@@ -25,6 +25,8 @@ from typing import Any, Sequence
 
 from cn_data_hub.v2.contract import (
     DEFAULT_BRONZE_5M_DIR,
+    DEFAULT_BRONZE_ETF_5M_DIR,
+    SILVER_DOMAIN_RELPATHS,
     default_hot_year,
     seal_year_shards,
 )
@@ -198,6 +200,9 @@ def run_sync_daily(
     micro_5m_providers: Sequence[str] | str | None = None,
     micro_5m_sync_fn: Any = None,
     bronze_5m_dir: Path | str = DEFAULT_BRONZE_5M_DIR,
+    sync_etf_5m: bool | None = None,
+    etf_5m_sync_fn: Any = None,
+    bronze_etf_5m_dir: Path | str = DEFAULT_BRONZE_ETF_5M_DIR,
     quote_supplement: Any = None,
     pit_update_fn: Any = None,
     sync_pit_fundamentals: bool | None = None,
@@ -369,6 +374,41 @@ def run_sync_daily(
                 "error": str(exc),
             }
 
+    # Default lightweight ETF NAV/IOPV + 5m checkpoint sync (13 ETFs, <1.5s; non-blocking)
+    eff_sync_etf_5m = (
+        bool(sync_etf_5m)
+        if sync_etf_5m is not None
+        else (silver_update_fn is None and (silver_dir / SILVER_DOMAIN_RELPATHS["etfs"]).is_dir())
+    )
+    etf_5m_res: dict[str, Any] | None = None
+    if eff_sync_etf_5m:
+        try:
+            if etf_5m_sync_fn is not None:
+                raw_etf_5m = etf_5m_sync_fn(
+                    hub_root=root,
+                    bronze_etf_5m_dir=Path(bronze_etf_5m_dir).expanduser(),
+                    target_date=eff_date,
+                )
+            else:
+                raw_etf_5m = _call_optional_module_fn(
+                    "cn_data_hub.v2.etf_nav_5m",
+                    ("sync_etf_nav_5m",),
+                    {
+                        "hub_root": root,
+                        "bronze_etf_5m_dir": Path(bronze_etf_5m_dir).expanduser(),
+                        "target_date": eff_date,
+                        "providers_5m": micro_5m_providers,
+                        "update_manifest": False,
+                    },
+                )
+            etf_5m_res = raw_etf_5m if isinstance(raw_etf_5m, dict) else {"ok": True, "result": str(raw_etf_5m)}
+        except Exception as exc:
+            etf_5m_res = {
+                "ok": False,
+                "status": "non_blocking_error",
+                "error": str(exc),
+            }
+
     manifest = build_manifest(root, preserve_existing=True, write=True, gdrive_folder_name=folder_name)
     verify_res = verify_manifest(root)
 
@@ -378,6 +418,7 @@ def run_sync_daily(
         "features": feat_res if isinstance(feat_res, dict) else {"result": str(feat_res)},
         "features_u8": u8_res,
         "micro_5m": micro_5m_res,
+        "etf_5m": etf_5m_res,
         "manifest": {
             "manifest_sha256": manifest.get("manifest_sha256"),
             "summary": manifest.get("summary"),
@@ -657,6 +698,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_m5s.add_argument("--update-manifest", action="store_true", help="Refresh manifests/manifest.json after sync")
     p_m5s.add_argument("--json", action="store_true", dest="cmd_json")
 
+    # etf-5m (ETF Official Unit NAV / IOPV + 5m morning-halt & intraday checkpoints)
+    p_e5 = sub.add_parser("etf-5m", help="ETF Official Unit NAV/IOPV & 5m morning-halt sidecar commands")
+    e5_sub = p_e5.add_subparsers(dest="etf_5m_cmd", required=True)
+    p_e5b = e5_sub.add_parser("bootstrap", help="Bootstrap 2019..present silver/etf_5m_daily sidecar shards")
+    p_e5b.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_ETF_5M_DIR))
+    p_e5b.add_argument("--start-date", default="2019-01-02")
+    p_e5b.add_argument("--end-date", default=None)
+    p_e5b.add_argument("--providers", default="sina,tencent")
+    p_e5b.add_argument("--hot-year", type=int, default=None)
+    p_e5b.add_argument("--no-manifest", action="store_true")
+    p_e5b.add_argument("--json", action="store_true", dest="cmd_json")
+
+    p_e5s = e5_sub.add_parser("sync", help="Incremental daily sync of ETF NAV/IOPV & 5m checkpoints")
+    p_e5s.add_argument("--bronze-dir", default=str(DEFAULT_BRONZE_ETF_5M_DIR))
+    p_e5s.add_argument("--target-date", default=None)
+    p_e5s.add_argument("--lookback-days", type=int, default=35)
+    p_e5s.add_argument("--providers", default="sina,tencent")
+    p_e5s.add_argument("--hot-year", type=int, default=None)
+    p_e5s.add_argument("--update-manifest", action="store_true")
+    p_e5s.add_argument("--json", action="store_true", dest="cmd_json")
+
     # seal-year (atomic cold rollover from year=YYYY_ytd.parquet -> year=YYYY.parquet)
     p_seal = sub.add_parser(
         "seal-year",
@@ -890,6 +952,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             win_python=args.win_python,
             hot_year=eff_hot_year,
             min_daily_stocks=args.min_daily_stocks,
+            update_manifest=args.update_manifest,
+        )
+        _emit(res, as_json=as_json)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "etf-5m":
+        from cn_data_hub.v2.etf_nav_5m import bootstrap_etf_5m_daily, sync_etf_nav_5m
+
+        eff_hot_year = args.hot_year if args.hot_year is not None else default_hot_year(hub_root)
+        if args.etf_5m_cmd == "bootstrap":
+            res = bootstrap_etf_5m_daily(
+                hub_root=hub_root,
+                bronze_etf_5m_dir=args.bronze_dir,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                providers_5m=args.providers,
+                hot_year=eff_hot_year,
+                update_manifest=not args.no_manifest,
+            )
+            _emit(res, as_json=as_json)
+            return 0 if res.get("ok") else 1
+        res = sync_etf_nav_5m(
+            hub_root=hub_root,
+            bronze_etf_5m_dir=args.bronze_dir,
+            target_date=args.target_date,
+            lookback_days=args.lookback_days,
+            providers_5m=args.providers,
+            hot_year=eff_hot_year,
             update_manifest=args.update_manifest,
         )
         _emit(res, as_json=as_json)

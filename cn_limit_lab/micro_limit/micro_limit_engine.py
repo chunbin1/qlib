@@ -52,6 +52,12 @@ class ETFPanelStore:
     adj_close: np.ndarray   # float64 (n_cal, n_etfs)
     amount_yuan: np.ndarray # float64 (n_cal, n_etfs)
     adj_close_df: pd.DataFrame
+    causal_nav_prem_pct: np.ndarray | None = None
+    morning_halted: np.ndarray | None = None
+    m5_c_0935: np.ndarray | None = None
+    m5_amt_0935: np.ndarray | None = None
+    limit_up_open: np.ndarray | None = None
+    limit_down_open: np.ndarray | None = None
 
 
 @dataclass
@@ -86,6 +92,8 @@ class FastMarketStore:
     benchmarks: pd.DataFrame
     regime_ext: pd.DataFrame | None
     etfs: ETFPanelStore | None
+    m5_c_0935: np.ndarray | None = None
+    m5_amt_0935: np.ndarray | None = None
 
 
 def derive_adj_open_df(raw_open: pd.DataFrame, raw_close: pd.DataFrame, adj_close: pd.DataFrame) -> pd.DataFrame:
@@ -708,6 +716,8 @@ class AccountSimConfig:
     def_mode: Literal["none_cash", "csi300_v3v1_lot", "etf_lot", "hybrid_v3v1_etf_lot"] = "none_cash"
     def_stock_k_mode: int | Literal["dynamic_20k_slot"] = "dynamic_20k_slot"
     def_stock_hold_thresh: int = 5
+    stock_exec_time: str | None = None
+    etf_exec_time: str | None = None
 
 
 def calc_buy_lot_qty(
@@ -948,6 +958,11 @@ def run_account_lot_sim(
     raw_open_np = store.raw_open
     lim_up_np = store.limit_up_open
     lim_dn_np = store.limit_down_open
+    use_stock_m5_0935 = bool(cfg.stock_exec_time) and (store.m5_c_0935 is not None)
+    use_etf_m5_0935 = bool(cfg.etf_exec_time) and (etf_st is not None) and (
+        (etf_st.m5_c_0935 is not None) or (etf_st.morning_halted is not None)
+    )
+    etf_bond_fb_idx = etf_st.codes.index("SH511260") if (etf_st is not None and "SH511260" in etf_st.codes) else -1
 
     # Strictly causal consecutive-halt counter (replaces future-peeking `last_valid_idx` so truncating
     # at ANY `truncate_end_date` produces 0.000000000000 bit-for-bit identical NAV across all days 1..N!)
@@ -1027,7 +1042,23 @@ def run_account_lot_sim(
         rc = raw_close_np[t]
         amt_t = amt_np[t]
 
-        valid_open = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
+        if use_stock_m5_0935 and store.m5_c_0935 is not None:
+            m5_px = store.m5_c_0935[t]
+            m5_am = store.m5_amt_0935[t] if store.m5_amt_0935 is not None else None
+            has_m5 = np.isfinite(m5_px) & (m5_px > 0.0)
+            zero_m5 = (np.isfinite(m5_am) & (m5_am <= 0.0)) if m5_am is not None else np.zeros(n_stocks, dtype=bool)
+            af_t = np.where(
+                np.isfinite(rc) & (rc > 0.0) & np.isfinite(ac) & (ac > 0.0),
+                ac.astype(np.float64) / np.where(rc > 0.0, rc.astype(np.float64), 1.0),
+                np.where(ro > 0.0, ao.astype(np.float64) / np.where(ro > 0.0, ro.astype(np.float64), 1.0), np.nan),
+            )
+            ro_exec = np.where(has_m5, np.round(m5_px.astype(np.float64), 2), ro.astype(np.float64))
+            ao_exec = np.where(has_m5 & np.isfinite(af_t) & (af_t > 0.0), ro_exec * af_t, ao.astype(np.float64))
+            ro = ro_exec
+            ao = ao_exec
+            valid_open = (~zero_m5) & np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
+        else:
+            valid_open = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0)
         tradable = np.isfinite(amt_t) & (amt_t > 0.0) & valid_open
         can_buy = tradable & (~lim_up_np[t])
         can_sell = tradable & (~lim_dn_np[t])
@@ -1036,15 +1067,47 @@ def run_account_lot_sim(
         open_mark = np.where(np.isfinite(open_mark) & (open_mark > 0.0), open_mark, 0.0)
 
         if use_etf and etf_st is not None:
-            e_ao = etf_st.adj_open[t]
-            e_ro = etf_st.raw_open[t]
+            e_ao = etf_st.adj_open[t].copy()
+            e_ro = etf_st.raw_open[t].copy()
             e_ac = etf_st.adj_close[t]
-            e_valid_open = np.isfinite(e_ao) & (e_ao > 0.0) & np.isfinite(e_ro) & (e_ro > 0.0)
-            e_open_mark = np.where(e_valid_open, e_ao, last_etf_adj_close)
+            e_rc = etf_st.raw_close[t]
+            e_amt = etf_st.amount_yuan[t]
+            e_halted_am = np.zeros(n_etfs, dtype=bool)
+            if use_etf_m5_0935:
+                if etf_st.morning_halted is not None:
+                    e_halted_am |= etf_st.morning_halted[t].astype(bool)
+                if etf_st.m5_amt_0935 is not None:
+                    e_m5_a = etf_st.m5_amt_0935[t]
+                    e_halted_am |= np.isfinite(e_m5_a) & (e_m5_a <= 0.0)
+                if etf_st.m5_c_0935 is not None:
+                    e_m5_c = etf_st.m5_c_0935[t]
+                    has_e_m5 = (~e_halted_am) & np.isfinite(e_m5_c) & (e_m5_c > 0.0)
+                    e_af = np.where(
+                        np.isfinite(e_rc) & (e_rc > 0.0) & np.isfinite(e_ac) & (e_ac > 0.0),
+                        e_ac / np.where(e_rc > 0.0, e_rc, 1.0),
+                        np.where(e_ro > 0.0, e_ao / np.where(e_ro > 0.0, e_ro, 1.0), np.nan),
+                    )
+                    e_ro_m5 = np.round(e_m5_c.astype(np.float64), 3)
+                    e_ro = np.where(has_e_m5, e_ro_m5, e_ro)
+                    e_ao = np.where(has_e_m5 & np.isfinite(e_af) & (e_af > 0.0), e_ro_m5 * e_af, e_ao)
+            e_valid_open = (
+                (~e_halted_am)
+                & np.isfinite(e_amt)
+                & (e_amt > 0.0)
+                & np.isfinite(e_ao)
+                & (e_ao > 0.0)
+                & np.isfinite(e_ro)
+                & (e_ro > 0.0)
+            )
+            e_lu = etf_st.limit_up_open[t].astype(bool) if etf_st.limit_up_open is not None else np.zeros(n_etfs, dtype=bool)
+            e_ld = etf_st.limit_down_open[t].astype(bool) if etf_st.limit_down_open is not None else np.zeros(n_etfs, dtype=bool)
+            e_can_buy = e_valid_open & (~e_lu)
+            e_can_sell = e_valid_open & (~e_ld)
+            e_open_mark = np.where(e_valid_open, e_ao, last_etf_adj_close[:n_etfs])
             e_open_mark = np.where(np.isfinite(e_open_mark) & (e_open_mark > 0.0), e_open_mark, 0.0)
         else:
             e_ao = e_ro = e_ac = e_open_mark = np.empty(0, dtype=np.float64)
-            e_valid_open = np.empty(0, dtype=bool)
+            e_valid_open = e_can_buy = e_can_sell = np.empty(0, dtype=bool)
 
         day_buy_notl = 0.0
         day_sell_notl = 0.0
@@ -1158,7 +1221,7 @@ def run_account_lot_sim(
 
         def _sell_etf(e_idx: int, qty_adj: float) -> bool:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_slip_rmb, etf_sell_trades
-            if qty_adj <= 1e-12 or not bool(e_valid_open[e_idx]):
+            if qty_adj <= 1e-12 or not bool(e_can_sell[e_idx]):
                 return False
             gross_mid = qty_adj * float(e_ao[e_idx])
             fill_notl = gross_mid * (1.0 - etf_slip)
@@ -1178,7 +1241,7 @@ def run_account_lot_sim(
         def _buy_etf(e_idx: int, budget: float) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, etf_buy_trades
             bud = min(budget, cash)
-            if bud <= 1e-6 or not bool(e_valid_open[e_idx]):
+            if bud <= 1e-6 or not bool(e_can_buy[e_idx]):
                 return False
             raw_p = float(e_ro[e_idx])
             adj_p = float(e_ao[e_idx])
@@ -1430,7 +1493,7 @@ def run_account_lot_sim(
             etf_w_prev = etf_target_weights_np[t - 1] if (use_etf and etf_target_weights_np is not None) else np.zeros(0)
             if use_etf:
                 for e_i in range(n_etfs):
-                    if etf_shares[e_i] <= 1e-12 or etf_hold_days[e_i] < 1 or not bool(e_valid_open[e_i]):
+                    if etf_shares[e_i] <= 1e-12 or etf_hold_days[e_i] < 1 or not bool(e_can_sell[e_i]):
                         continue
                     tgt_e_val = target_etf_total_budget * float(max(0.0, etf_w_prev[e_i]))
                     cur_e_val = etf_shares[e_i] * e_open_mark[e_i]
@@ -1558,13 +1621,19 @@ def run_account_lot_sim(
                         if need_vd > 1e-6:
                             _buy_stock(def_shares, def_bought_today, j, min(need_vd, cash), def_slip, False)
 
-            # B3. Defensive ETF buys & top-ups
+            # B3. Defensive ETF buys & top-ups (reroute morning-halted/blocked risk ETF budget to SH511260 bond floor!)
             if use_etf and target_etf_total_budget > 1e-6 and cash > 1e-6:
+                eff_etf_w = np.maximum(0.0, etf_w_prev.astype(np.float64)).copy()
+                if etf_bond_fb_idx >= 0 and bool(e_can_buy[etf_bond_fb_idx]):
+                    for e_i in range(n_etfs):
+                        if e_i != etf_bond_fb_idx and eff_etf_w[e_i] > 1e-6 and not bool(e_can_buy[e_i]):
+                            eff_etf_w[etf_bond_fb_idx] += eff_etf_w[e_i]
+                            eff_etf_w[e_i] = 0.0
                 # Order ETF buys by largest shortfall first
                 shortfalls: list[tuple[float, int]] = []
                 for e_i in range(n_etfs):
-                    w_e = float(max(0.0, etf_w_prev[e_i]))
-                    if w_e <= 1e-6 or not bool(e_valid_open[e_i]):
+                    w_e = float(eff_etf_w[e_i])
+                    if w_e <= 1e-6 or not bool(e_can_buy[e_i]):
                         continue
                     tgt_ev = target_etf_total_budget * w_e
                     cur_ev = etf_shares[e_i] * e_open_mark[e_i]

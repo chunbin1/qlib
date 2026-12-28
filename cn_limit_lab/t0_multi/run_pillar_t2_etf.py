@@ -77,6 +77,10 @@ ETF_POOLS: dict[str, list[str]] = {
 }
 
 
+MAX_ETF_BUY_PREMIUM_PCT: float = 3.0
+MAX_ETF_HOLD_PREMIUM_PCT: float = 6.0
+
+
 @dataclass(frozen=True)
 class ThreeFactorParams:
     bias_n: int = 20
@@ -88,6 +92,8 @@ class ThreeFactorParams:
     abs_filter: bool = True
     bond_floor_code: str | None = "511260.SH"
     vol_target_pct: float = 0.0
+    max_buy_prem_pct: float = MAX_ETF_BUY_PREMIUM_PCT
+    max_hold_prem_pct: float = MAX_ETF_HOLD_PREMIUM_PCT
 
 
 @dataclass(frozen=True)
@@ -101,6 +107,7 @@ class EtfLotSimConfig:
     min_comm: float = 5.0
     cash_yield_annual: float = 0.015  # conservative 1.5% idle cash / overnight repo yield
     rebalance_band: float = 0.10
+    etf_exec_time: str | None = None
 
 
 def _ols_1d(y: np.ndarray) -> tuple[float, float]:
@@ -201,8 +208,17 @@ def build_three_factor_target_weights(
     pool_codes: list[str],
     p: ThreeFactorParams,
     use_cache: bool = True,
+    *,
+    causal_nav_prem_pct: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Compute strictly causal end-of-day target weights `W[T, code]` (to be executed at `T+1` open)."""
+    """Compute strictly causal end-of-day target weights `W[T, code]` (to be executed at `T+1` open).
+
+    When `causal_nav_prem_pct` (in percentage points, e.g. `+3.0` = `+3.0%`) is supplied:
+      - Blocks new entry / top-K selection into ETFs with `causal_nav_prem_pct[t] > p.max_buy_prem_pct` (`3.0`).
+      - Force-exits any held ETF with `causal_nav_prem_pct[t] > p.max_hold_prem_pct` (`6.0`), rotating to the
+        next eligible ETF passing `prem <= 3.0` and `abs_filter`.
+      - Preserves legacy behavior 100% bit-for-bit when `causal_nav_prem_pct is None`.
+    """
     sub_codes = [c for c in pool_codes if c in adj_close.columns]
     all_cols = list(dict.fromkeys(sub_codes + ([p.bond_floor_code] if p.bond_floor_code else [])))
     ckey = (tuple(all_cols), len(adj_close), p.bias_n, p.momentum_day, p.slope_n, p.eff_n)
@@ -216,10 +232,16 @@ def build_three_factor_target_weights(
             _FACTOR_CACHE[ckey] = (bias_df, slope_df, eff_df, vol_df)
 
     cal = adj_close.index
+    prem_aligned = (
+        causal_nav_prem_pct.reindex(index=cal, columns=all_cols)
+        if causal_nav_prem_pct is not None
+        else None
+    )
     w_out = pd.DataFrame(0.0, index=cal, columns=all_cols, dtype=np.float64)
     held: list[str] = []
 
     for t in range(len(cal)):
+        ts = cal[t]
         # Eligible cross-section at day t: strictly ETFs in `sub_codes` that have completed warmup by day t!
         elig = [
             c
@@ -242,26 +264,42 @@ def build_three_factor_target_weights(
                 return dict.fromkeys(vals, 0.0)
             return {k: (v - mu) / sd for k, v in vals.items()}
 
-        b_map = {c: float(bias_df.at[cal[t], c]) for c in elig}
-        s_map = {c: float(slope_df.at[cal[t], c]) for c in elig}
-        e_map = {c: float(eff_df.at[cal[t], c]) for c in elig}
+        b_map = {c: float(bias_df.at[ts, c]) for c in elig}
+        s_map = {c: float(slope_df.at[ts, c]) for c in elig}
+        e_map = {c: float(eff_df.at[ts, c]) for c in elig}
         bz, sz, ez = _cs_z(b_map), _cs_z(s_map), _cs_z(e_map)
         totals = {c: 0.3 * bz[c] + 0.3 * sz[c] + 0.4 * ez[c] for c in elig}
         ranked = sorted(elig, key=lambda c: (-totals[c], c))
 
-        k_pick = min(p.top_k, len(ranked))
+        def _prem_val(code_k: str) -> float:
+            if prem_aligned is None or code_k not in prem_aligned.columns:
+                return float("nan")
+            return float(prem_aligned.at[ts, code_k])
+
+        def _buy_allowed(code_k: str) -> bool:
+            pv = _prem_val(code_k)
+            return (not math.isfinite(pv)) or (pv <= p.max_buy_prem_pct)
+
+        def _hold_allowed(code_k: str) -> bool:
+            pv = _prem_val(code_k)
+            return (not math.isfinite(pv)) or (pv <= p.max_hold_prem_pct)
+
+        k_pick_full = min(p.top_k, len(ranked))
+        buy_ranked = [c for c in ranked if _buy_allowed(c)]
         if p.top_k == 1:
-            best = ranked[0]
-            cur = held[0] if (len(held) == 1 and held[0] in totals) else None
-            if cur is None or cur == best or p.switch_val <= 0.0:
+            cur = held[0] if (len(held) == 1 and held[0] in totals and _hold_allowed(held[0])) else None
+            best = buy_ranked[0] if buy_ranked else None
+            if best is None:
+                chosen = [cur] if cur is not None else []
+            elif cur is None or cur == best or p.switch_val <= 0.0:
                 chosen = [best]
             else:
                 chosen = [best] if (totals[best] - totals[cur]) >= p.switch_val else [cur]
         else:
-            # Generalized hysteresis for top_k > 1: keep held items unless an unheld candidate beats worst held by >= switch_val
-            kept = [c for c in held if c in totals]
-            unheld = [c for c in ranked if c not in kept]
-            while len(kept) < k_pick and unheld:
+            # Generalized hysteresis for top_k > 1 with <=3.0% entry gate & >6.0% extreme-premium forced exit
+            kept = [c for c in held if c in totals and _hold_allowed(c)]
+            unheld = [c for c in buy_ranked if c not in kept]
+            while len(kept) < k_pick_full and unheld:
                 kept.append(unheld.pop(0))
             kept.sort(key=lambda c: (totals[c], c))  # worst first
             while kept and unheld:
@@ -273,32 +311,32 @@ def build_three_factor_target_weights(
                     kept.sort(key=lambda c: (totals[c], c))
                 else:
                     break
-            chosen = sorted(kept[:k_pick], key=lambda c: (-totals[c], c))
+            chosen = sorted(kept[:k_pick_full], key=lambda c: (-totals[c], c))
 
         held = list(chosen)
 
         # Apply absolute momentum filter & optional vol_target per chosen slot
-        slot_w = 1.0 / max(len(chosen), 1)
-        rem_def_w = 0.0
+        slot_w = 1.0 / max(k_pick_full, 1)
+        rem_def_w = max(0.0, 1.0 - slot_w * len(chosen))
         for c in chosen:
             if p.abs_filter and s_map[c] <= 0.0 and e_map[c] <= 0.0:
                 rem_def_w += slot_w
                 continue
             v_scale = 1.0
             if p.vol_target_pct > 0.0:
-                v_ann = float(vol_df.at[cal[t], c])
+                v_ann = float(vol_df.at[ts, c])
                 if v_ann > 1e-12:
                     v_scale = min(1.0, (p.vol_target_pct / 100.0) / v_ann)
-            w_out.at[cal[t], c] += slot_w * v_scale
+            w_out.at[ts, c] += slot_w * v_scale
             rem_def_w += slot_w * (1.0 - v_scale)
 
         # Optional Treasury bond floor (`511260.SH`) when risk assets fail abs_filter and bond trend >= 0
         if rem_def_w > 1e-6 and p.bond_floor_code and p.bond_floor_code in all_cols:
             bf = p.bond_floor_code
-            b_sl = float(slope_df.at[cal[t], bf]) if np.isfinite(slope_df.at[cal[t], bf]) else -1.0
-            b_ef = float(eff_df.at[cal[t], bf]) if np.isfinite(eff_df.at[cal[t], bf]) else -1.0
+            b_sl = float(slope_df.at[ts, bf]) if np.isfinite(slope_df.at[ts, bf]) else -1.0
+            b_ef = float(eff_df.at[ts, bf]) if np.isfinite(eff_df.at[ts, bf]) else -1.0
             if b_sl > 0.0 or b_ef > 0.0:
-                w_out.at[cal[t], bf] += rem_def_w
+                w_out.at[ts, bf] += rem_def_w
 
     return w_out
 
@@ -320,11 +358,32 @@ def run_etf_lot_backtest(
     n_c = len(codes)
 
     ro_np = panel_dict["raw_open"][codes].to_numpy(dtype=np.float64)
+    rc_np = (
+        panel_dict["raw_close"][codes].to_numpy(dtype=np.float64)
+        if "raw_close" in panel_dict
+        else ro_np
+    )
     ao_np = panel_dict["adj_open"][codes].to_numpy(dtype=np.float64)
     ac_np = panel_dict["adj_close"][codes].to_numpy(dtype=np.float64)
     amt_np = panel_dict["amount_yuan"][codes].to_numpy(dtype=np.float64)
     lu_np = panel_dict["limit_up_open"][codes].to_numpy(dtype=bool)
     ld_np = panel_dict["limit_down_open"][codes].to_numpy(dtype=bool)
+    halt_np = (
+        panel_dict["morning_halted"][codes].fillna(False).to_numpy(dtype=bool)
+        if "morning_halted" in panel_dict
+        else None
+    )
+    m5_c_np = (
+        panel_dict["m5_c_0935"][codes].to_numpy(dtype=np.float64)
+        if "m5_c_0935" in panel_dict
+        else None
+    )
+    m5_a_np = (
+        panel_dict["m5_amt_0935"][codes].to_numpy(dtype=np.float64)
+        if "m5_amt_0935" in panel_dict
+        else None
+    )
+    use_m5_exec = bool(cfg.etf_exec_time) or (halt_np is not None) or (m5_c_np is not None)
     tw_np = target_w_df[codes].reindex(cal_all).fillna(0.0).to_numpy(dtype=np.float64)
     t0_flags = np.array([bool(is_t0_map.get(c, False)) for c in codes], dtype=bool)
 
@@ -350,12 +409,32 @@ def run_etf_lot_backtest(
     lim_dn_locks = 0
 
     for k, t in enumerate(range(start_i, end_i + 1)):
-        ao = ao_np[t]
-        ro = ro_np[t]
+        ao = ao_np[t].copy()
+        ro = ro_np[t].copy()
+        rc = rc_np[t]
         ac = ac_np[t]
         amt = amt_np[t]
 
-        valid_o = np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0) & np.isfinite(amt) & (amt > 0.0)
+        halted_am = np.zeros(n_c, dtype=bool)
+        if use_m5_exec:
+            if halt_np is not None:
+                halted_am |= halt_np[t]
+            if m5_a_np is not None:
+                ma_t = m5_a_np[t]
+                halted_am |= np.isfinite(ma_t) & (ma_t <= 0.0)
+            if m5_c_np is not None:
+                mc_t = m5_c_np[t]
+                has_mc = (~halted_am) & np.isfinite(mc_t) & (mc_t > 0.0)
+                af_t = np.where(
+                    np.isfinite(rc) & (rc > 0.0) & np.isfinite(ac) & (ac > 0.0),
+                    ac / np.where(rc > 0.0, rc, 1.0),
+                    np.where(ro > 0.0, ao / np.where(ro > 0.0, ro, 1.0), np.nan),
+                )
+                ro_m5 = np.round(mc_t, 3)
+                ro = np.where(has_mc, ro_m5, ro)
+                ao = np.where(has_mc & np.isfinite(af_t) & (af_t > 0.0), ro_m5 * af_t, ao)
+
+        valid_o = (~halted_am) & np.isfinite(ao) & (ao > 0.0) & np.isfinite(ro) & (ro > 0.0) & np.isfinite(amt) & (amt > 0.0)
         can_buy = valid_o & (~lu_np[t])
         can_sell = valid_o & (~ld_np[t]) & (t0_flags | (hold_days >= 1))
 

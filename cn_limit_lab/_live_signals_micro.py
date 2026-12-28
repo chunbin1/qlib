@@ -664,15 +664,14 @@ def export_micro_m1_or_r1(
     store = shared_store if (shared_store is not None and shared_store.cal[-1].strftime("%Y-%m-%d") == eff_end) else load_fast_market_store_from_hub(
         truncate_end_date=eff_end, hub_root=hub_root, legacy_end_date=eff_end
     )
-    # Forward-fill any trailing 1-day ETF close gap if ETFs haven't appended today's bar yet.
-    # Cache raw (un-ffilled) adj_close & amount_yuan once before mutating so shared_store stays unpolluted
-    # across M1/M2/R1 and missing-bar ETFs don't emit fake 0.00% daily returns.
+    # NEVER forward-fill ETF amount_yuan, raw_open, or adj_open (halted ETFs must retain 0/NaN turnover!).
+    # Only forward-fill close series for MA40 trend / close display if a trailing bar is absent.
     if store.etfs is not None:
         if not hasattr(store.etfs, "_raw_adj_close"):
             setattr(store.etfs, "_raw_adj_close", np.array(store.etfs.adj_close, dtype=np.float64, copy=True))
         if not hasattr(store.etfs, "_raw_amount_yuan"):
             setattr(store.etfs, "_raw_amount_yuan", np.array(store.etfs.amount_yuan, dtype=np.float64, copy=True))
-        for attr in ("raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"):
+        for attr in ("raw_close", "adj_close"):
             arr = pd.DataFrame(getattr(store.etfs, attr), index=store.cal, columns=store.etfs.codes).ffill()
             setattr(store.etfs, attr, np.ascontiguousarray(arr.to_numpy(dtype=np.float64)))
         store.etfs.adj_close_df = pd.DataFrame(store.etfs.adj_close, index=store.cal, columns=store.etfs.codes)
@@ -850,12 +849,23 @@ def export_micro_m1_or_r1(
             return None
         cj = sc_col_map.get(code)
         if cj is not None:
+            if store.m5_amt_0935 is not None and math.isfinite(float(store.m5_amt_0935[ri, cj])) and float(store.m5_amt_0935[ri, cj]) <= 0.0:
+                return None
+            if store.m5_c_0935 is not None and math.isfinite(float(store.m5_c_0935[ri, cj])) and float(store.m5_c_0935[ri, cj]) > 0.0:
+                return round(float(store.m5_c_0935[ri, cj]), 2)
             v = float(store.raw_open[ri, cj])
-            return v if math.isfinite(v) and v > 0.0 else None
+            return v if math.isfinite(v) and v > 0.0 and float(store.amount_yuan[ri, cj]) > 0.0 else None
         ej = etf_col_map.get(code)
         if ej is not None:
+            if store.etfs.morning_halted is not None and bool(store.etfs.morning_halted[ri, ej]):
+                return None
+            if store.etfs.m5_amt_0935 is not None and math.isfinite(float(store.etfs.m5_amt_0935[ri, ej])) and float(store.etfs.m5_amt_0935[ri, ej]) <= 0.0:
+                return None
+            if store.etfs.m5_c_0935 is not None and math.isfinite(float(store.etfs.m5_c_0935[ri, ej])) and float(store.etfs.m5_c_0935[ri, ej]) > 0.0:
+                return round(float(store.etfs.m5_c_0935[ri, ej]), 3)
+            amt_e = float(store.etfs.amount_yuan[ri, ej])
             v = float(store.etfs.raw_open[ri, ej])
-            return v if math.isfinite(v) and v > 0.0 else None
+            return v if math.isfinite(v) and v > 0.0 and math.isfinite(amt_e) and amt_e > 0.0 else None
         return None
 
     fresh_trades = build_trades_from_daily_targets(
@@ -872,6 +882,7 @@ def export_micro_m1_or_r1(
             cfg=AccountSimConfig(
                 capital=spec["default_capital"], end_date=eff_end, min_comm=spec["min_comm"],
                 sc_slip_rt_bps=30.0, def_stock_slip_rt_bps=10.0, etf_slip_rt_bps=10.0, def_mode="etf_lot",
+                stock_exec_time="09:35", etf_exec_time="09:35",
             ),
             exposure_s=exp_s, etf_target_weights_np=etf_w_np, def_stock_share_of_def=0.0, sc_pre_ord=ord_pre,
         )
@@ -880,6 +891,7 @@ def export_micro_m1_or_r1(
             cfg=AccountSimConfig(
                 capital=spec["default_capital"], end_date=eff_end, min_comm=spec["min_comm"],
                 sc_slip_rt_bps=60.0, def_stock_slip_rt_bps=20.0, etf_slip_rt_bps=20.0, def_mode="etf_lot",
+                stock_exec_time="09:35", etf_exec_time="09:35",
             ),
             exposure_s=exp_s, etf_target_weights_np=etf_w_np, def_stock_share_of_def=0.0, sc_pre_ord=ord_pre,
         )

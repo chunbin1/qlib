@@ -923,6 +923,108 @@ def _fetch_hithink_etf_dividends(hp: Any, ths_code: str) -> list[dict[str, float
     return actions
 
 
+SINA_KLINE_URL = "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_x=/CN_MarketDataService.getKLineData"
+
+
+def _fetch_sina_etf_daily_bars_fallback(
+    code: str,
+    start: str,
+    end: str,
+    now_dt: datetime,
+    *,
+    http_get: Any = None,
+    timeout: float = 10.0,
+) -> pd.DataFrame:
+    """Unadjusted ETF daily bar fallback using Sina ``getKLineData`` (``scale=240``, 3-decimal raw OHLCV).
+
+    Unlike Hithink ``/api/fund/market/historical`` (which returns forward-adjusted ``qfq`` prices that
+    mismatch ``raw_close`` anchors on any ETF with historical splits or dividends), Sina ``scale=240``
+    returns strictly unadjusted exchange OHLCV bars.
+    """
+    import json
+    import requests
+
+    tx_sym = hub_codes.to_tencent(code)
+    fetch_start = (_date.fromisoformat(start) - timedelta(days=25)).isoformat()
+    try:
+        cal_days = max(20, (_date.fromisoformat(end) - _date.fromisoformat(fetch_start)).days + 10)
+    except ValueError:
+        cal_days = 60
+    datalen = min(1023, max(30, cal_days))
+
+    if http_get is not None:
+        text = http_get(
+            SINA_KLINE_URL,
+            {"symbol": tx_sym, "scale": "240", "ma": "no", "datalen": str(datalen)},
+            timeout,
+        )
+    else:
+        resp = requests.get(
+            SINA_KLINE_URL,
+            params={"symbol": tx_sym, "scale": "240", "ma": "no", "datalen": str(datalen)},
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        text = resp.text
+
+    lbr = text.find("[")
+    rbr = text.rfind("]")
+    if lbr < 0 or rbr <= lbr:
+        return pd.DataFrame()
+    items = json.loads(text[lbr : rbr + 1])
+    if not isinstance(items, list) or not items:
+        return pd.DataFrame()
+
+    rows: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, Mapping):
+            continue
+        d_str = str(it.get("day") or "").strip()[:10]
+        if not d_str or d_str < fetch_start or d_str > end:
+            continue
+        if not hub_calendar.is_bar_final(d_str, now_dt, True):
+            continue
+        try:
+            op = float(it["open"])
+            hi = float(it["high"])
+            lo = float(it["low"])
+            cl = float(it["close"])
+            vol = float(it["volume"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(cl) and cl > 0 and math.isfinite(vol) and vol > 0):
+            continue
+        raw_amt = it.get("amount")
+        try:
+            amt = float(raw_amt) if raw_amt is not None else float("nan")
+        except (TypeError, ValueError):
+            amt = float("nan")
+        if not (math.isfinite(amt) and amt > 0):
+            amt = ((op + hi + lo + cl) * 0.25) * vol
+        rows.append(
+            {
+                "date": d_str,
+                "open": op if (math.isfinite(op) and op > 0) else cl,
+                "high": hi if (math.isfinite(hi) and hi > 0) else cl,
+                "low": lo if (math.isfinite(lo) and lo > 0) else cl,
+                "close": cl,
+                "preclose": np.nan,
+                "volume": vol,
+                "amount": amt,
+                "source": "sina_etf_1d",
+                "preclose_source": "",
+                "is_final": True,
+            }
+        )
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows).sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
+    df = hub_adjust.derive_preclose(df, [])
+    df = df[df["date"] >= start].reset_index(drop=True)
+    return validate_raw_bars(df) if not df.empty else pd.DataFrame()
+
+
 def _fetch_hithink_etf_bars_fallback(
     hp: Any,
     code: str,
@@ -966,25 +1068,95 @@ def _fetch_hithink_etf_bars_fallback(
     return validate_raw_bars(df) if not df.empty else pd.DataFrame()
 
 
+def _enrich_etf_dividends_from_hithink(hp: Any | None, code: str, df_b: pd.DataFrame, start: str) -> pd.DataFrame:
+    if hp is None or df_b is None or df_b.empty:
+        return df_b
+    new_mask = (df_b["date"] > start) & (df_b["preclose_source"] == "prev_close")
+    if not new_mask.any():
+        return df_b
+    actions = _fetch_hithink_etf_dividends(hp, hub_codes.to_ths(code))
+    if not actions:
+        return df_b
+    by_ex = {str(a["ex_date"]): float(a["div_ps"]) for a in actions if float(a.get("div_ps", 0.0)) > 0}
+    if not by_ex:
+        return df_b
+    df_sorted = df_b.sort_values("date").reset_index(drop=True)
+    for idx_i in range(len(df_sorted)):
+        d_s = str(df_sorted.at[idx_i, "date"])
+        if d_s <= start or str(df_sorted.at[idx_i, "preclose_source"]) != "prev_close":
+            continue
+        div_ps = by_ex.get(d_s, 0.0)
+        if div_ps > 0 and idx_i > 0:
+            prev_c = float(df_sorted.at[idx_i - 1, "close"])
+            ex_pre = hub_adjust.ex_rights_preclose(prev_c, div_ps=div_ps)
+            if ex_pre is not None and ex_pre > 0:
+                df_sorted.at[idx_i, "preclose"] = ex_pre
+                df_sorted.at[idx_i, "preclose_source"] = "corp_action"
+    return df_sorted
+
+
 def _fetch_etf_bars_with_hithink_enrichment(
     hub_chain: ProviderChain,
     etf_codes: Sequence[str],
     start: str,
     end: str,
+    *,
+    sina_daily_fetcher: Any = None,
+    confirmed_session_dt: str = "",
 ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
-    """Fetch ETF raw daily bars via ``hub_chain.daily_bars`` with Hithink Fund API dividend enrichment & fallback."""
+    """Fetch ETF raw daily bars via ``hub_chain.daily_bars`` with unadjusted Sina fallback & Hithink dividend enrichment.
+
+    When ``TencentProvider`` lags on finalizing ``row[9]`` at ``16:50 CST`` for a subset of ETFs,
+    backfills missing trailing trading days from unadjusted Sina ``scale=240`` daily bars first
+    so split/dividend ETFs never trip ``etf_anchor_mismatch`` on forward-adjusted Hithink bars.
+    """
     res = hub_chain.daily_bars(list(etf_codes), start, end)
     bars_out: dict[str, pd.DataFrame] = {k: v.copy() for k, v in res.bars.items() if v is not None and not v.empty}
     failed_out: dict[str, str] = dict(res.failed)
 
     hp = _find_hithink_provider(hub_chain)
-    if hp is None:
-        return bars_out, failed_out
-
     now_dt = hub_chain._now()
+    has_live_tencent = any(getattr(p, "name", "") == "tencent" for p in getattr(hub_chain, "providers", ()))
+    use_sina_fb = (sina_daily_fetcher is not None) or has_live_tencent
+    sina_fn = sina_daily_fetcher or _fetch_sina_etf_daily_bars_fallback
+
+    # Confirmed latest session observed across store / equity append / any ETF returned by primary chain
+    confirmed_max_dt = max(
+        [confirmed_session_dt, *(str(df_v["date"].max()) for df_v in bars_out.values() if not df_v.empty)],
+        default="",
+    )
+
     for code in etf_codes:
         df_b = bars_out.get(code)
-        if df_b is None or df_b.empty:
+        needs_tail = (
+            df_b is not None
+            and not df_b.empty
+            and bool(confirmed_max_dt)
+            and str(df_b["date"].max()) < confirmed_max_dt
+        )
+        if (df_b is None or df_b.empty or needs_tail) and use_sina_fb:
+            try:
+                sn_df = sina_fn(code, start, end, now_dt)
+            except Exception as exc:
+                sn_df = pd.DataFrame()
+                if (df_b is None or df_b.empty) and code not in failed_out:
+                    failed_out[code] = f"sina_etf_1d:{type(exc).__name__}"
+            if sn_df is not None and not sn_df.empty:
+                if df_b is None or df_b.empty:
+                    df_b = sn_df
+                else:
+                    cur_max = str(df_b["date"].max())
+                    tail_sn = sn_df[sn_df["date"] > cur_max].copy()
+                    if not tail_sn.empty:
+                        prev_c = float(df_b.sort_values("date").iloc[-1]["close"])
+                        tail_sn = tail_sn.sort_values("date").reset_index(drop=True)
+                        tail_sn.at[0, "preclose"] = prev_c
+                        tail_sn.at[0, "preclose_source"] = "prev_close"
+                        df_b = validate_raw_bars(pd.concat([df_b, tail_sn], ignore_index=True))
+                bars_out[code] = df_b
+                failed_out.pop(code, None)
+
+        if (df_b is None or df_b.empty) and hp is not None and (not has_live_tencent):
             try:
                 fb_df = _fetch_hithink_etf_bars_fallback(hp, code, start, end, now_dt)
             except Exception as exc:
@@ -996,25 +1168,8 @@ def _fetch_etf_bars_with_hithink_enrichment(
                 failed_out.pop(code, None)
             continue
 
-        # Enrich cash ex-dividend preclose on new rows (> start) if provider only filled prev_close
-        new_mask = (df_b["date"] > start) & (df_b["preclose_source"] == "prev_close")
-        if new_mask.any():
-            actions = _fetch_hithink_etf_dividends(hp, hub_codes.to_ths(code))
-            if actions:
-                by_ex = {str(a["ex_date"]): float(a["div_ps"]) for a in actions if float(a.get("div_ps", 0.0)) > 0}
-                df_sorted = df_b.sort_values("date").reset_index(drop=True)
-                for idx_i in range(len(df_sorted)):
-                    d_s = str(df_sorted.at[idx_i, "date"])
-                    if d_s <= start or str(df_sorted.at[idx_i, "preclose_source"]) != "prev_close":
-                        continue
-                    div_ps = by_ex.get(d_s, 0.0)
-                    if div_ps > 0 and idx_i > 0:
-                        prev_c = float(df_sorted.at[idx_i - 1, "close"])
-                        ex_pre = hub_adjust.ex_rights_preclose(prev_c, div_ps=div_ps)
-                        if ex_pre is not None and ex_pre > 0:
-                            df_sorted.at[idx_i, "preclose"] = ex_pre
-                            df_sorted.at[idx_i, "preclose_source"] = "corp_action"
-                bars_out[code] = df_sorted
+        if df_b is not None and not df_b.empty:
+            bars_out[code] = _enrich_etf_dividends_from_hithink(hp, code, df_b, start)
 
     return bars_out, failed_out
 
@@ -1081,8 +1236,10 @@ def _append_etfs_unlocked(
     *,
     etf_codes: Sequence[str] | None = None,
     hot_year: int | None = None,
+    sina_daily_fetcher: Any = None,
+    confirmed_session_dt: str = "",
 ) -> dict[str, Any]:
-    """Incrementally append ETF daily bars strictly ``> etf_last_date`` into ``silver/bars_1d/etfs/`` (caller holds StoreLock)."""
+    """Incrementally append ETF daily bars strictly ``> code_last_date`` per ETF into ``silver/bars_1d/etfs/`` (caller holds StoreLock)."""
     etf_dir = sdir / SILVER_DOMAIN_RELPATHS["etfs"]
     etf_warnings: list[str] = []
     shards = list_shards_for_range(etf_dir)
@@ -1103,18 +1260,6 @@ def _append_etfs_unlocked(
 
     etf_last_ts = pd.Timestamp(tail_df["date"].max())
     etf_last_date_str = etf_last_ts.strftime("%Y-%m-%d")
-    if end_dt <= etf_last_date_str:
-        return {
-            "status": "up_to_date",
-            "last_date": etf_last_date_str,
-            "appended_dates": [],
-            "appended_rows": 0,
-            "touched_shards": [],
-            "warnings": etf_warnings,
-        }
-
-    anchor_cutoff = etf_last_ts - pd.Timedelta(days=45)
-    recent_df = tail_df.loc[tail_df["date"] >= anchor_cutoff]
 
     if etf_codes is not None:
         target_etfs = sorted({hub_codes.normalize_code(c) for c in etf_codes})
@@ -1131,9 +1276,15 @@ def _append_etfs_unlocked(
             "warnings": etf_warnings,
         }
 
-    etf_bars, etf_failed = _fetch_etf_bars_with_hithink_enrichment(hub_chain, target_etfs, etf_last_date_str, end_dt)
-    for f_code, f_err in sorted(etf_failed.items()):
-        etf_warnings.append(f"etf_provider_failed:{f_code}:{f_err}")
+    # Per-ETF last_date & anchor tracking so a single ETF advancing global max_date never locks out
+    # lagging ETFs whose finality flag arrived later!
+    per_code_last_ts_map = tail_df.groupby("code", sort=False)["date"].max().to_dict()
+    min_code_last_ts = min(
+        (pd.Timestamp(per_code_last_ts_map[c]) for c in target_etfs if c in per_code_last_ts_map),
+        default=etf_last_ts,
+    )
+    anchor_cutoff = min_code_last_ts - pd.Timedelta(days=45)
+    recent_df = tail_df.loc[tail_df["date"] >= anchor_cutoff]
 
     anchors: dict[str, dict[str, Any]] = {}
     for code_val, grp in recent_df.groupby("code", sort=False):
@@ -1149,11 +1300,13 @@ def _append_etfs_unlocked(
         else:
             anc_dt, anc_rc, anc_ac = None, None, None
 
+        c_last_ts = pd.Timestamp(last_row["date"])
         anchors[str(code_val)] = {
             "anchor_date": anc_dt,
             "anchor_raw_close": anc_rc,
             "anchor_adj_close": anc_ac,
-            "last_date": pd.Timestamp(last_row["date"]),
+            "last_date": c_last_ts,
+            "last_date_str": c_last_ts.strftime("%Y-%m-%d"),
             "last_listed_days": int(last_row["listed_days"]),
             "name": str(last_row["name"] or ""),
             "category": str(last_row["category"] or ""),
@@ -1161,8 +1314,40 @@ def _append_etfs_unlocked(
             "true_list_date": str(last_row["true_list_date"] or ""),
         }
 
+    etfs_to_fetch = [
+        c for c in target_etfs if (c not in anchors) or (str(anchors[c]["last_date_str"]) < end_dt)
+    ]
+    if not etfs_to_fetch:
+        return {
+            "status": "up_to_date",
+            "last_date": etf_last_date_str,
+            "appended_dates": [],
+            "appended_rows": 0,
+            "touched_shards": [],
+            "warnings": etf_warnings,
+        }
+
+    fetch_start_candidates = [
+        str(anchors[c]["anchor_date"] or anchors[c]["last_date_str"])
+        for c in etfs_to_fetch
+        if c in anchors
+    ]
+    fetch_start_str = min(fetch_start_candidates) if fetch_start_candidates else etf_last_date_str
+
+    eff_confirmed_dt = max(str(confirmed_session_dt or ""), min(str(end_dt), etf_last_date_str))
+    etf_bars, etf_failed = _fetch_etf_bars_with_hithink_enrichment(
+        hub_chain,
+        etfs_to_fetch,
+        fetch_start_str,
+        end_dt,
+        sina_daily_fetcher=sina_daily_fetcher,
+        confirmed_session_dt=eff_confirmed_dt,
+    )
+    for f_code, f_err in sorted(etf_failed.items()):
+        etf_warnings.append(f"etf_provider_failed:{f_code}:{f_err}")
+
     new_etf_records: list[dict[str, Any]] = []
-    for code in target_etfs:
+    for code in etfs_to_fetch:
         df_raw = etf_bars.get(code)
         anc = anchors.get(code)
         if df_raw is None or df_raw.empty:
@@ -1171,19 +1356,21 @@ def _append_etfs_unlocked(
         anc_dt = anc["anchor_date"] if anc is not None else None
         anc_rc = anc["anchor_raw_close"] if anc is not None else None
         anc_ac = anc["anchor_adj_close"] if anc is not None else None
+        code_last_str = str(anc["last_date_str"]) if anc is not None else "1900-01-01"
 
-        # I6 Anchor overlap sanity check
+        # I6 Anchor overlap sanity check (3-decimal ETF tick tolerance max(1.5e-3, ANCHOR_TOLERANCE * anc_rc))
         if anc_dt is not None and anc_rc is not None and anc_rc > 0:
             ov = df_raw[df_raw["date"] == anc_dt]
             if not ov.empty:
                 prov_rc = float(ov.iloc[-1]["close"])
-                if abs(prov_rc - anc_rc) / anc_rc > ANCHOR_TOLERANCE:
+                abs_tol = max(1.5e-3, ANCHOR_TOLERANCE * anc_rc)
+                if abs(prov_rc - anc_rc) > abs_tol:
                     etf_warnings.append(
                         f"etf_anchor_mismatch:{code}@{anc_dt}:prov={prov_rc:.4f}:store={anc_rc:.4f}"
                     )
                     continue
 
-        sub_new = df_raw[(df_raw["date"] > etf_last_date_str) & (df_raw["date"] <= end_dt)].sort_values("date")
+        sub_new = df_raw[(df_raw["date"] > code_last_str) & (df_raw["date"] <= end_dt)].sort_values("date")
         if sub_new.empty:
             continue
 
@@ -1309,13 +1496,23 @@ def _append_etfs_unlocked(
 
         if shard_path.is_file():
             existing_tbl = pq.read_table(shard_path)
-            ex_max = pd.Timestamp(existing_tbl["date"].to_pandas().max())
-            new_min = pd.Timestamp(sub_add["date"].min())
-            if new_min <= ex_max:
-                raise RuntimeError(
-                    f"Invariant I1 violation blocked on ETF shard {fn}: new_min={new_min} <= existing_max={ex_max}"
-                )
-            merged_tbl = pa.concat_tables([existing_tbl.cast(ETF_BAR_SCHEMA), add_tbl])
+            ex_df = existing_tbl.to_pandas()
+            ex_df["date"] = pd.to_datetime(ex_df["date"]).dt.tz_localize(None)
+            ex_max_by_code = ex_df.groupby("code", sort=False)["date"].max().to_dict()
+            for c_chk, grp_chk in sub_add.groupby("code", sort=False):
+                c_prev_max = ex_max_by_code.get(str(c_chk))
+                c_new_min = pd.Timestamp(grp_chk["date"].min())
+                if c_prev_max is not None and c_new_min <= pd.Timestamp(c_prev_max):
+                    raise RuntimeError(
+                        f"Invariant I1 violation blocked on ETF shard {fn} for {c_chk}: "
+                        f"new_min={c_new_min} <= existing_max={c_prev_max}"
+                    )
+            merged_df = (
+                pd.concat([ex_df, sub_add], ignore_index=True)
+                .sort_values(["date", "code"], kind="mergesort")
+                .reset_index(drop=True)
+            )
+            merged_tbl = pa.Table.from_pandas(merged_df, schema=ETF_BAR_SCHEMA, preserve_index=False)
         else:
             merged_tbl = add_tbl
 
@@ -1323,10 +1520,11 @@ def _append_etfs_unlocked(
         touched_etf_shards.append(fn)
 
     etf_appended_dates = sorted(add_etf_df["date"].dt.strftime("%Y-%m-%d").unique().tolist())
+    new_global_last = max(etf_last_date_str, etf_appended_dates[-1])
     return {
         "status": "appended",
         "previous_last_date": etf_last_date_str,
-        "last_date": etf_appended_dates[-1],
+        "last_date": new_global_last,
         "appended_dates": etf_appended_dates,
         "appended_rows": int(len(add_etf_df)),
         "touched_shards": touched_etf_shards,
@@ -1885,7 +2083,15 @@ def append_daily_equities(
             "warnings": [],
         }
         if append_etfs:
-            etf_res = _append_etfs_unlocked(hub_chain, sdir, end_dt, etf_codes=etf_codes, hot_year=eff_hot_year)
+            eq_confirmed_dt = min(end_dt, eq_appended_dates[-1] if eq_appended_dates else last_date_str)
+            etf_res = _append_etfs_unlocked(
+                hub_chain,
+                sdir,
+                end_dt,
+                etf_codes=etf_codes,
+                hot_year=eff_hot_year,
+                confirmed_session_dt=eq_confirmed_dt,
+            )
             warnings_out.extend(etf_res.get("warnings") or [])
 
         # Optional benchmark append (runs even when equities was already caught up to end_dt!)

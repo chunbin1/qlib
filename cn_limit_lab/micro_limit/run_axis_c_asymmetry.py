@@ -236,20 +236,21 @@ def overlay_twostage_panic_vbottom(
 # ---------------------------------------------------------------------------
 
 
+MAX_ETF_BUY_PREMIUM_PCT: float = 3.0
+
+
 def build_causal_etf_sleeve_weights(
     store: FastMarketStore,
     mode: str,
     rebal_freq: int = 5,
+    *,
+    max_buy_prem_pct: float = MAX_ETF_BUY_PREMIUM_PCT,
 ) -> np.ndarray:
     """Build strictly causal `(n_cal, n_etfs)` target ETF weights at day T close (executes T+1 Open).
 
-    Modes:
-      - `gold_nasdaq_trend_bond`: 50% Gold (`SH518880`) + 50% Nasdaq (`SH513100`) whenever each is
-        above its 40d MA; any inactive half parks in 10Y Treasury Bond (`SH511260`).
-      - `multi_etf_top2_bond`: Weekly rank `{SH518880, SH513100, SH510880, SH510300}` by causal
-        Sharpe momentum `0.5*(ret20/vol20) + 0.5*(ret60/vol60)`; allocate 50% each to Top-2 with
-        `close > MA40 & ret20 > 0`, parking remaining weight in `SH511260` (10Y Bond).
-      - `pure_gold_518880`: 100% Gold ETF (`SH518880`) when `> MA60` else `SH511260` (10Y Bond).
+    Enforces QDII/ETF causal NAV premium buy gate (`causal_nav_prem_pct <= max_buy_prem_pct = 3.0%`)
+    both at 5-day sampling AND as a daily causal post-sample safety cap (rerouting overpriced ETFs to
+    `SH511260` 10Y Treasury Bond). Preserves legacy behavior 100% when `causal_nav_prem_pct is None`.
     """
     assert store.etfs is not None, "ETFPanelStore missing!"
     etfs = store.etfs
@@ -279,17 +280,32 @@ def build_causal_etf_sleeve_weights(
     ma60_np = ma60.to_numpy()
     r20_np = ret20.to_numpy()
     ms_np = mom_score.to_numpy()
+    prem_np = getattr(etfs, "causal_nav_prem_pct", None)
+
+    def _prem_ok(t_i: int, col_i: int) -> bool:
+        if prem_np is None:
+            return True
+        pv = float(prem_np[t_i, col_i])
+        return (not np.isfinite(pv)) or (pv <= max_buy_prem_pct)
 
     for t in range(n_cal):
         if mode == "pure_gold_518880":
-            if np.isfinite(ac_np[t, gold_i]) and (not np.isfinite(ma60_np[t, gold_i]) or ac_np[t, gold_i] > ma60_np[t, gold_i]):
+            if (
+                np.isfinite(ac_np[t, gold_i])
+                and (not np.isfinite(ma60_np[t, gold_i]) or ac_np[t, gold_i] > ma60_np[t, gold_i])
+                and _prem_ok(t, gold_i)
+            ):
                 w_raw[t, gold_i] = 1.0
             else:
                 w_raw[t, bond_i] = 1.0
         elif mode == "gold_nasdaq_trend_bond":
             rem = 1.0
             for idx_e in (gold_i, nas_i):
-                ok = np.isfinite(ac_np[t, idx_e]) and (not np.isfinite(ma40_np[t, idx_e]) or ac_np[t, idx_e] > ma40_np[t, idx_e])
+                ok = (
+                    np.isfinite(ac_np[t, idx_e])
+                    and (not np.isfinite(ma40_np[t, idx_e]) or ac_np[t, idx_e] > ma40_np[t, idx_e])
+                    and _prem_ok(t, idx_e)
+                )
                 if ok:
                     w_raw[t, idx_e] = 0.50
                     rem -= 0.50
@@ -306,6 +322,7 @@ def build_causal_etf_sleeve_weights(
                     and np.isfinite(r20_np[t, ri])
                     and (r20_np[t, ri] > 0.0)
                     and np.isfinite(ms_np[t, ri])
+                    and _prem_ok(t, ri)
                 ):
                     cands.append((float(ms_np[t, ri]), ri))
             cands.sort(key=lambda x: (-x[0], x[1]))
@@ -326,6 +343,12 @@ def build_causal_etf_sleeve_weights(
         for t in range(n_cal):
             if sample_mask[t]:
                 cur = w_raw[t].copy()
+            elif prem_np is not None:
+                # Daily causal post-sample safety cap: mid-week premium spike > max_buy_prem_pct latches into SH511260 until next sample!
+                for e_i in range(n_etfs):
+                    if e_i != bond_i and cur[e_i] > 1e-9 and not _prem_ok(t, e_i):
+                        cur[bond_i] += cur[e_i]
+                        cur[e_i] = 0.0
             w_out[t] = cur
         return w_out
     return w_raw

@@ -17,6 +17,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.append(str(_REPO_ROOT))
 
+from cn_data_hub.v2.contract import SILVER_ETF_5M_DAILY_RELPATH, read_year_shards_dedup_pandas
 from cn_data_hub.v2.legacy_views import project_star_picker_view
 from cn_data_hub.v2.query import HubStore
 from cn_limit_lab._live_signals_common import (
@@ -213,17 +214,54 @@ def export_macro_core5_t0_etf(
         elif col == "amount_yuan":
             raw_macro_amt_df = piv[pool_qmt].astype(np.float64)
         if col in ("limit_up_open", "limit_down_open"):
-            panel_dict[col] = piv.fillna(False).astype(bool)
+            panel_dict[col] = piv.where(piv.notna(), False).astype(bool)
+        elif col in ("amount_yuan", "raw_open", "adj_open"):
+            # NEVER forward-fill ETF amount_yuan, raw_open, or adj_open (halted ETFs must retain NaN/0 turnover!)
+            panel_dict[col] = piv.astype(np.float64)
         else:
             panel_dict[col] = piv.ffill().astype(np.float64)
     is_t0_map = dict.fromkeys(all_qmt_codes, True)
+
+    etf_5m_dir = Path(hub_root).expanduser() / "silver" / SILVER_ETF_5M_DAILY_RELPATH
+    if etf_5m_dir.is_dir():
+        e5_df = read_year_shards_dedup_pandas(
+            etf_5m_dir,
+            columns=["date", "code", "causal_nav_prem_pct", "morning_halted", "m5_c_0935", "m5_amt_0935"],
+            start="2019-01-02",
+            end=eff_end,
+        )
+        if not e5_df.empty:
+            e5_df["qmt_code"] = e5_df["code"].map(to_qmt_code)
+            e5_df = e5_df[e5_df["qmt_code"].isin(set(all_qmt_codes))]
+            if not e5_df.empty:
+                panel_dict["causal_nav_prem_pct"] = (
+                    e5_df.pivot(index="date", columns="qmt_code", values="causal_nav_prem_pct")
+                    .reindex(index=eq_cal, columns=all_qmt_codes)
+                    .astype(np.float64)
+                )
+                panel_dict["morning_halted"] = (
+                    e5_df.pivot(index="date", columns="qmt_code", values="morning_halted")
+                    .reindex(index=eq_cal, columns=all_qmt_codes)
+                    .where(lambda d: d.notna(), False)
+                    .astype(bool)
+                )
+                panel_dict["m5_c_0935"] = (
+                    e5_df.pivot(index="date", columns="qmt_code", values="m5_c_0935")
+                    .reindex(index=eq_cal, columns=all_qmt_codes)
+                    .astype(np.float64)
+                )
+                panel_dict["m5_amt_0935"] = (
+                    e5_df.pivot(index="date", columns="qmt_code", values="m5_amt_0935")
+                    .reindex(index=eq_cal, columns=all_qmt_codes)
+                    .astype(np.float64)
+                )
 
     params = ThreeFactorParams(
         bias_n=20, momentum_day=25, slope_n=40, eff_n=20, switch_val=0.30, top_k=2, abs_filter=True, bond_floor_code=None
     )
     w_df = build_three_factor_target_weights(
         panel_dict["adj_open"], panel_dict["adj_high"], panel_dict["adj_low"], panel_dict["adj_close"],
-        pool_qmt, params, use_cache=False,
+        pool_qmt, params, use_cache=False, causal_nav_prem_pct=panel_dict.get("causal_nav_prem_pct"),
     )
     bias_df, slope_df, eff_df, _ = compute_etf_raw_factors(
         panel_dict["adj_open"][pool_qmt], panel_dict["adj_high"][pool_qmt],
@@ -302,6 +340,10 @@ def export_macro_core5_t0_etf(
     macro_dates_all = sorted(picks_by_date.keys())
     open_df_m = panel_dict["raw_open"]
     m_open_np = open_df_m.to_numpy(dtype=np.float64)
+    m_amt_np = panel_dict["amount_yuan"].to_numpy(dtype=np.float64)
+    m_halt_np = panel_dict["morning_halted"].to_numpy(dtype=bool) if "morning_halted" in panel_dict else None
+    m_m5_c_np = panel_dict["m5_c_0935"].to_numpy(dtype=np.float64) if "m5_c_0935" in panel_dict else None
+    m_m5_a_np = panel_dict["m5_amt_0935"].to_numpy(dtype=np.float64) if "m5_amt_0935" in panel_dict else None
     m_dt_row = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(open_df_m.index)}
     m_code_col = {to_qlib_code(c): j for j, c in enumerate(open_df_m.columns)}
 
@@ -310,6 +352,14 @@ def export_macro_core5_t0_etf(
         cj = m_code_col.get(code)
         if ri is None or cj is None:
             return None
+        if not (math.isfinite(float(m_amt_np[ri, cj])) and float(m_amt_np[ri, cj]) > 0.0):
+            return None
+        if m_halt_np is not None and bool(m_halt_np[ri, cj]):
+            return None
+        if m_m5_a_np is not None and math.isfinite(float(m_m5_a_np[ri, cj])) and float(m_m5_a_np[ri, cj]) <= 0.0:
+            return None
+        if m_m5_c_np is not None and math.isfinite(float(m_m5_c_np[ri, cj])) and float(m_m5_c_np[ri, cj]) > 0.0:
+            return round(float(m_m5_c_np[ri, cj]), 3)
         v = float(m_open_np[ri, cj])
         return v if math.isfinite(v) and v > 0.0 else None
 
@@ -323,11 +373,11 @@ def export_macro_core5_t0_etf(
     if not skip_backtest or not (out_dir / "backtest_summary.json").is_file():
         bt_1x = run_etf_lot_backtest(
             panel_dict, w_df, is_t0_map,
-            EtfLotSimConfig(capital=spec["default_capital"], end_date=eff_end, slip_rt_bps=10.0, min_comm=spec["min_comm"]),
+            EtfLotSimConfig(capital=spec["default_capital"], end_date=eff_end, slip_rt_bps=10.0, min_comm=spec["min_comm"], etf_exec_time="09:36"),
         )
         bt_2x = run_etf_lot_backtest(
             panel_dict, w_df, is_t0_map,
-            EtfLotSimConfig(capital=spec["default_capital"], end_date=eff_end, slip_rt_bps=20.0, min_comm=spec["min_comm"]),
+            EtfLotSimConfig(capital=spec["default_capital"], end_date=eff_end, slip_rt_bps=20.0, min_comm=spec["min_comm"], etf_exec_time="09:36"),
         )
         csi_s = panel_dict["adj_close"]["510300.SH"] if "510300.SH" in panel_dict["adj_close"].columns else pd.Series(1.0, index=eq_cal)
         ew_macro = (1.0 + panel_dict["adj_close"][pool_qmt].pct_change().mean(axis=1).fillna(0.0)).cumprod()
@@ -855,9 +905,15 @@ def export_star_c3_k6_catalyst_etf(
     c_store = load_catalyst_store_from_hub(
         truncate_end_date=eff_end, hub_root=hub_root, legacy_end_date=eff_end
     )
-    # Forward-fill any trailing 1-day ETF bar gap seamlessly
+    # Only forward-fill ETF close prices; NEVER ffill ETF amount, raw_open, adj_open, or morning_halted!
     for ec_k, edf_v in c_store.etfs.items():
-        c_store.etfs[ec_k] = edf_v.reindex(c_store.cal).ffill()
+        edf_re = edf_v.reindex(c_store.cal).copy()
+        for c_close in ("raw_close", "adj_close"):
+            if c_close in edf_re.columns:
+                edf_re[c_close] = edf_re[c_close].ffill()
+        if "morning_halted" in edf_re.columns:
+            edf_re["morning_halted"] = pd.Series(edf_re["morning_halted"], index=c_store.cal, dtype="boolean").fillna(False).astype(bool)
+        c_store.etfs[ec_k] = edf_re
 
     fw = build_feature_workspace_from_hub(c_store, hub_root=hub_root, use_hub_gold_micro=False)
     cal, codes = c_store.cal, c_store.codes
@@ -960,9 +1016,8 @@ def export_star_c3_k6_catalyst_etf(
     buy_elig = (star_liq30 & v4_cat_sig.notna()).fillna(False)
 
     exp_therm = build_sentiment_thermometer_exposure(fw["sentiment"], mode="thermometer_weekly_panic")
-    etf_raw = build_causal_defensive_etf_choice(c_store)
-    is_reb_etf = pd.Series((np.arange(len(c_store.cal)) % 5) == 0, index=c_store.cal)
-    etf_choice = etf_raw.where(is_reb_etf).ffill().fillna("CASH")
+    # Unified 5-day ETF anchor (2019-01-02) + <=3.0% causal NAV premium buy gate & daily safety cap
+    etf_choice = build_causal_defensive_etf_choice(c_store)
 
     # Stateful daily target portfolio tracking (`K=6, hold_buffer=15, fixed 5d anchor matching catalyst_engine.py:1550`)
     sim_start_i = int(cal.searchsorted(pd.Timestamp("2023-01-03")))
@@ -1094,12 +1149,28 @@ def export_star_c3_k6_catalyst_etf(
 
     out_dir = out_root / strategy_key
     c_open_np = c_store.raw_open.to_numpy(dtype=np.float64)
+    c_amt_np = c_store.amount_yuan.to_numpy(dtype=np.float64)
+    c_m5_c_np = c_store.m5_c_0935.to_numpy(dtype=np.float64) if c_store.m5_c_0935 is not None else None
+    c_m5_a_np = c_store.m5_amt_0935.to_numpy(dtype=np.float64) if c_store.m5_amt_0935 is not None else None
     c_dt_row = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(c_store.cal)}
     c_code_col = {to_qlib_code(c): j for j, c in enumerate(c_store.raw_open.columns)}
     c_etf_open_map: dict[str, np.ndarray] = {}
+    c_etf_amt_map: dict[str, np.ndarray] = {}
+    c_etf_halt_map: dict[str, np.ndarray] = {}
+    c_etf_m5_c_map: dict[str, np.ndarray] = {}
+    c_etf_m5_a_map: dict[str, np.ndarray] = {}
     for ec_k, edf_v in c_store.etfs.items():
+        q_ec = to_qlib_code(ec_k)
         if "raw_open" in edf_v.columns:
-            c_etf_open_map[to_qlib_code(ec_k)] = edf_v["raw_open"].to_numpy(dtype=np.float64)
+            c_etf_open_map[q_ec] = edf_v["raw_open"].to_numpy(dtype=np.float64)
+        if "amount" in edf_v.columns:
+            c_etf_amt_map[q_ec] = pd.to_numeric(edf_v["amount"], errors="coerce").to_numpy(dtype=np.float64)
+        if "morning_halted" in edf_v.columns:
+            c_etf_halt_map[q_ec] = pd.Series(edf_v["morning_halted"], dtype="boolean").fillna(False).to_numpy(dtype=bool)
+        if "m5_c_0935" in edf_v.columns:
+            c_etf_m5_c_map[q_ec] = pd.to_numeric(edf_v["m5_c_0935"], errors="coerce").to_numpy(dtype=np.float64)
+        if "m5_amt_0935" in edf_v.columns:
+            c_etf_m5_a_map[q_ec] = pd.to_numeric(edf_v["m5_amt_0935"], errors="coerce").to_numpy(dtype=np.float64)
 
     def _star_open_px(exec_dt: str, code: str) -> float | None:
         ri = c_dt_row.get(exec_dt)
@@ -1107,10 +1178,28 @@ def export_star_c3_k6_catalyst_etf(
             return None
         cj = c_code_col.get(code)
         if cj is not None:
+            if not (math.isfinite(float(c_amt_np[ri, cj])) and float(c_amt_np[ri, cj]) > 0.0):
+                return None
+            if c_m5_a_np is not None and math.isfinite(float(c_m5_a_np[ri, cj])) and float(c_m5_a_np[ri, cj]) <= 0.0:
+                return None
+            if c_m5_c_np is not None and math.isfinite(float(c_m5_c_np[ri, cj])) and float(c_m5_c_np[ri, cj]) > 0.0:
+                return round(float(c_m5_c_np[ri, cj]), 2)
             v = float(c_open_np[ri, cj])
             return v if math.isfinite(v) and v > 0.0 else None
         earr = c_etf_open_map.get(code)
         if earr is not None and ri < len(earr):
+            eamt = c_etf_amt_map.get(code)
+            if eamt is not None and not (math.isfinite(float(eamt[ri])) and float(eamt[ri]) > 0.0):
+                return None
+            ehalt = c_etf_halt_map.get(code)
+            if ehalt is not None and bool(ehalt[ri]):
+                return None
+            em5a = c_etf_m5_a_map.get(code)
+            if em5a is not None and math.isfinite(float(em5a[ri])) and float(em5a[ri]) <= 0.0:
+                return None
+            em5c = c_etf_m5_c_map.get(code)
+            if em5c is not None and math.isfinite(float(em5c[ri])) and float(em5c[ri]) > 0.0:
+                return round(float(em5c[ri]), 3)
             v = float(earr[ri])
             return v if math.isfinite(v) and v > 0.0 else None
         return None
@@ -1126,12 +1215,18 @@ def export_star_c3_k6_catalyst_etf(
         pcfg = CatPortfolioConfig(top_k=6, n_drop=2, hold_thresh=5, rebal_freq=5, max_per_ind=2, hold_buffer=15, ew_harvest_band=0.25)
         bt_1x = run_catalyst_lot_backtest(
             c_store, v4_cat_sig, buy_elig, hold_ok, pcfg,
-            CatAccountConfig(capital=spec["default_capital"], start_date="2023-01-03", end_date=eff_end, slip_rt_bps=30.0, min_comm=spec["min_comm"]),
+            CatAccountConfig(
+                capital=spec["default_capital"], start_date="2023-01-03", end_date=eff_end,
+                slip_rt_bps=30.0, min_comm=spec["min_comm"], stock_exec_time="09:38", etf_exec_time="09:38",
+            ),
             exp_therm, etf_choice,
         )
         bt_2x = run_catalyst_lot_backtest(
             c_store, v4_cat_sig, buy_elig, hold_ok, pcfg,
-            CatAccountConfig(capital=spec["default_capital"], start_date="2023-01-03", end_date=eff_end, slip_rt_bps=60.0, min_comm=spec["min_comm"]),
+            CatAccountConfig(
+                capital=spec["default_capital"], start_date="2023-01-03", end_date=eff_end,
+                slip_rt_bps=60.0, min_comm=spec["min_comm"], stock_exec_time="09:38", etf_exec_time="09:38",
+            ),
             exp_therm, etf_choice,
         )
         d1 = bt_1x["daily"]
