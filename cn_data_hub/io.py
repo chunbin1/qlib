@@ -9,6 +9,7 @@ import errno
 import fcntl
 import json
 import os
+import pickle
 import socket
 import sys
 import threading
@@ -123,6 +124,38 @@ def load_json(path: Path | str, default: Any = None) -> Any:
     except FileNotFoundError:
         return {} if default is None else default
     return json.loads(raw)
+
+
+class NumpyCompatUnpickler(pickle.Unpickler):
+    """Bidirectional pickle Unpickler bridging NumPy 2.x ``numpy._core.*`` and NumPy 1.x ``numpy.core.*``."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "numpy._core" or module.startswith("numpy._core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                mapped = "numpy.core" + module[len("numpy._core") :]
+                return super().find_class(mapped, name)
+        if module == "numpy.core" or module.startswith("numpy.core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                mapped = "numpy._core" + module[len("numpy.core") :]
+                return super().find_class(mapped, name)
+        return super().find_class(module, name)
+
+
+def read_pickle_compat(path: Path | str) -> Any:
+    """Read a pandas/Python ``.pkl`` file transparently across NumPy 1.x and NumPy 2.x runtimes."""
+    p = Path(path)
+    try:
+        return pd.read_pickle(p)
+    except ModuleNotFoundError as exc:
+        msg = str(exc)
+        if "numpy._core" not in msg and "numpy.core" not in msg:
+            raise
+        with p.open("rb") as fh:
+            return NumpyCompatUnpickler(fh).load()
 
 
 # --------------------------------------------------------------------------------------

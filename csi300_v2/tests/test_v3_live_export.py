@@ -208,3 +208,52 @@ def test_train_live_fold_cpu_guard_and_synthetic_roundtrip(tmp_path):
     assert not scored.empty
     assert {"lgb_open_1d", "master_v3_open", "gru_v3_open", "v3_zscore_open"}.issubset(scored.columns)
     assert scored["v3_zscore_open"].notna().all()
+
+
+def test_numpy2_core_pickle_compat_in_v3_live_export(tmp_path):
+    """Verify V3+V1 live export transparently unpickles NumPy 2.x `numpy._core.*` `.pkl` files on NumPy 1.x/2.x."""
+    import pickle
+
+    cache_dir = tmp_path / "cache"
+    rolling_dir = tmp_path / "rolling"
+    cache_dir.mkdir()
+    rolling_dir.mkdir()
+
+    idx = pd.MultiIndex.from_tuples(
+        [
+            (pd.Timestamp("2026-11-26"), "SH600000"),
+            (pd.Timestamp("2026-11-26"), "SH600519"),
+            (pd.Timestamp("2026-11-26"), "SZ000001"),
+            (pd.Timestamp("2026-12-28"), "SH600000"),
+            (pd.Timestamp("2026-12-28"), "SH600519"),
+            (pd.Timestamp("2026-12-28"), "SZ000001"),
+        ],
+        names=["datetime", "instrument"],
+    )
+    pd.DataFrame({"lgb_open_1d": [0.9, 0.2, -0.4, 0.7, -0.1, 0.3]}, index=idx).to_parquet(
+        cache_dir / "pred_gbdt_v3_oof.parquet"
+    )
+    pd.DataFrame(
+        {
+            "master_v3_open": [0.5, -0.3, 0.1, 0.6, -0.2, 0.4],
+            "gru_v3_open": [0.2, 0.8, -0.5, 0.3, 0.5, -0.4],
+        },
+        index=idx,
+    ).to_parquet(cache_dir / "pred_deep_v3_oof.parquet")
+
+    tr = pd.DataFrame({"score": [0.1, 0.6, 0.3, 0.8, 0.2, 0.5]}, index=idx)
+    lgb_s = pd.DataFrame({"score": [0.4, 0.2, 0.9, 0.3, 0.7, 0.1]}, index=idx)
+    for fname, frame in (("pred_transformer.pkl", tr), ("pred_lightgbm.pkl", lgb_s)):
+        raw_bytes = pickle.dumps(frame, protocol=0)
+        np2_bytes = raw_bytes.replace(b"numpy.core", b"numpy._core")
+        assert b"numpy._core" in np2_bytes
+        (rolling_dir / fname).write_bytes(np2_bytes)
+
+    oof = ev3.build_oof_v3_v1_open50(cache_dir, rolling_dir, oos_end_date="2026-11-26")
+    assert len(oof) == 3
+    assert np.isfinite(oof["v3_v1_open_50_50"]).all()
+
+    v1_live = ev3._load_v1_zscore70_from_rolling(rolling_dir, pd.DatetimeIndex(["2026-12-28"]))
+    assert len(v1_live) == 3
+    assert np.isfinite(v1_live.to_numpy()).all()
+

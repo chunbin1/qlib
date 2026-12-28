@@ -915,7 +915,9 @@ def run_continuous_bt_with_annual_breakdown(
 
 
 def load_pred_df(path: Path) -> pd.DataFrame:
-    obj = pd.read_pickle(path)
+    from cn_data_hub.io import read_pickle_compat
+
+    obj = read_pickle_compat(path)
     if isinstance(obj, pd.Series):
         df = obj.to_frame("score")
     else:
@@ -952,7 +954,9 @@ def run_comparison_backtest(rolling_dir: Path, summary_json: Path) -> dict[str, 
     stat_tr_df = load_pred_df(STATIC_TRANSFORMER_PRED).loc[OOS_START:oos_end]
     stat_lgb_df = load_pred_df(STATIC_LIGHTGBM_PRED).loc[OOS_START:oos_end]
     if STATIC_LABEL_PKL.is_file():
-        lbl_s = pd.read_pickle(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:oos_end].dropna()
+        from cn_data_hub.io import read_pickle_compat
+
+        lbl_s = read_pickle_compat(STATIC_LABEL_PKL).squeeze().sort_index().loc[OOS_START:oos_end].dropna()
     else:
         print(
             f"[backtest] STATIC_LABEL_PKL not found at {STATIC_LABEL_PKL}; "

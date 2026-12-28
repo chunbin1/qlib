@@ -49,10 +49,14 @@ import pandas as pd
 import torch
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPT_DIR.parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_REPO_ROOT))
 
 import build_dataset as bd  # noqa: E402
+from cn_data_hub import io as hub_io  # noqa: E402
 import train_deep_v3_colab as tdv3  # noqa: E402
 
 DEFAULT_QLIB_DATA_DIR = Path.home() / ".qlib" / "qlib_data" / "cn_data_csi300"
@@ -305,8 +309,8 @@ def build_oof_v3_v1_open50(
 
     g_df = _norm_multiindex(pd.read_parquet(g_pq))
     d_df = _norm_multiindex(pd.read_parquet(d_pq))
-    tr = pd.read_pickle(tr_pkl).squeeze().dropna().sort_index()
-    lgb_s = pd.read_pickle(lgb_pkl).squeeze().dropna().sort_index()
+    tr = hub_io.read_pickle_compat(tr_pkl).squeeze().dropna().sort_index()
+    lgb_s = hub_io.read_pickle_compat(lgb_pkl).squeeze().dropna().sort_index()
     tr.index = pd.MultiIndex.from_arrays(
         [pd.to_datetime(tr.index.get_level_values(0)), tr.index.get_level_values(1).astype(str).str.strip().str.upper()],
         names=["datetime", "instrument"],
@@ -812,8 +816,8 @@ def _load_v1_zscore70_from_rolling(rolling_dir: Path, live_dates: pd.DatetimeInd
     lgb_pkl = rolling_dir / "pred_lightgbm.pkl"
     if not (tr_pkl.is_file() and lgb_pkl.is_file()) or len(live_dates) == 0:
         return pd.Series(dtype=np.float64, name="v1_zscore70")
-    tr = pd.read_pickle(tr_pkl).squeeze().dropna()
-    lgb_s = pd.read_pickle(lgb_pkl).squeeze().dropna()
+    tr = hub_io.read_pickle_compat(tr_pkl).squeeze().dropna()
+    lgb_s = hub_io.read_pickle_compat(lgb_pkl).squeeze().dropna()
     for s in (tr, lgb_s):
         s.index = pd.MultiIndex.from_arrays(
             [

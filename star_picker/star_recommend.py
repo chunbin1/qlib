@@ -18,7 +18,6 @@ import argparse
 import csv
 import json
 import os
-import pickle
 import sys
 import urllib.request
 import warnings
@@ -62,6 +61,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cn_data_hub import io as hub_io  # noqa: E402
 from cn_data_hub.calendar import cn_now  # noqa: E402
 from cn_data_hub.universe import is_st_name  # noqa: E402
 from cn_data_hub.v2.silver import build_pit_st_panel_from_namechanges  # noqa: E402
@@ -138,7 +138,7 @@ def _load_torch_pickle_cpu(path: Path) -> Any:
     import io
     import torch
 
-    class _CpuUnpickler(pickle.Unpickler):
+    class _CpuUnpickler(hub_io.NumpyCompatUnpickler):
         def find_class(self, module: str, name: str) -> Any:
             if module == "torch.storage" and name == "_load_from_bytes":
                 return lambda b: torch.load(io.BytesIO(b), map_location="cpu", weights_only=False)
@@ -351,7 +351,7 @@ def extend_star_rolling_preds(
     for key, pkl_path in model_specs:
         if not pkl_path.is_file():
             continue
-        existing = _normalize_pred_df(pd.read_pickle(pkl_path))
+        existing = _normalize_pred_df(hub_io.read_pickle_compat(pkl_path))
         if existing.empty:
             continue
         last_ts = existing.index.get_level_values(0).max().normalize()

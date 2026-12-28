@@ -550,6 +550,18 @@ class _CPUUnpickler(pickle.Unpickler):
             import torch
 
             return lambda b: torch.load(io.BytesIO(b), map_location="cpu", weights_only=False)
+        if module == "numpy._core" or module.startswith("numpy._core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                mapped = "numpy.core" + module[len("numpy._core") :]
+                return super().find_class(mapped, name)
+        if module == "numpy.core" or module.startswith("numpy.core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                mapped = "numpy._core" + module[len("numpy.core") :]
+                return super().find_class(mapped, name)
         return super().find_class(module, name)
 
 
@@ -560,7 +572,7 @@ def verify_model_artifacts(tr_pkl: Path, lgb_pkl: Path) -> None:
         tr = _CPUUnpickler(f).load()
     assert getattr(tr, "fitted", False), "Loaded Transformer model is not fitted!"
     with lgb_pkl.open("rb") as f:
-        lgb = pickle.load(f)
+        lgb = _CPUUnpickler(f).load()
     assert getattr(lgb, "model", None) is not None, "Loaded LightGBM model is empty!"
 
 

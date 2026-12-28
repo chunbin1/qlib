@@ -24,7 +24,6 @@ import datetime as dt
 import io
 import json
 import os
-import pickle
 import sys
 import warnings
 from pathlib import Path
@@ -63,6 +62,7 @@ import pandas as pd
 import torch
 
 from cn_data_hub import codes as hub_codes
+from cn_data_hub import io as hub_io
 from cn_data_hub.chain import ProviderChain
 from cn_data_hub.pipelines.csi300_csv import (
     update_csi300_store,
@@ -115,7 +115,7 @@ def update_csi300_data(
     )
 
 
-class CPUUnpickler(pickle.Unpickler):
+class CPUUnpickler(hub_io.NumpyCompatUnpickler):
     def find_class(self, module: str, name: str):
         if module == "torch.storage" and name == "_load_from_bytes":
             return lambda b: torch.load(io.BytesIO(b), map_location="cpu", weights_only=False)
@@ -176,7 +176,7 @@ def load_transformer_model(path: Path):
 
 def load_lightgbm_model(path: Path):
     with path.open("rb") as f:
-        return pickle.load(f)
+        return hub_io.NumpyCompatUnpickler(f).load()
 
 
 def align_csv_raw_price_and_vwap(df: pd.DataFrame, *, is_index: bool = False) -> tuple[float, float, float]:
@@ -581,7 +581,7 @@ def extend_csi300_rolling_preds(
             pkl_path = rdir / f"pred_{model_name}.pkl"
             if not pkl_path.is_file():
                 continue
-            existing = _normalize_pred_df(pd.read_pickle(pkl_path))
+            existing = _normalize_pred_df(hub_io.read_pickle_compat(pkl_path))
             if existing.empty:
                 continue
             existing_dates = existing.index.get_level_values(0)

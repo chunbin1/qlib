@@ -494,10 +494,12 @@ def build_c3_star_baseline_signal(
     hold_ok = tradable & is_star[None, :] & (~store.is_st) & (~store.pit_fin_risk)
 
     def _load_star_pkl(fname: str) -> np.ndarray:
+        from cn_data_hub.io import read_pickle_compat
+
         fp = DEFAULT_STAR_OOF_DIR / fname
         if not fp.is_file():
             return np.full((len(cal), len(codes)), np.nan, dtype=np.float32)
-        s = pd.read_pickle(fp).squeeze()
+        s = read_pickle_compat(fp).squeeze()
         df_s = s.reset_index()
         df_s.columns = ["date", "code", "val"]
         df_s["date"] = pd.to_datetime(df_s["date"]).dt.tz_localize(None)

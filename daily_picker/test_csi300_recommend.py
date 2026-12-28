@@ -413,6 +413,57 @@ class TestCsi300HubMigration(unittest.TestCase):
                 places=6,
             )
 
+    def test_extend_csi300_rolling_preds_reads_numpy2_core_pickles(self) -> None:
+        """extend_csi300_rolling_preds must load NumPy 2.x `numpy._core.*` pickles cleanly even on NumPy 1.x."""
+        import pickle
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            qlib_dir = tmp_path / "qlib"
+            rdir = tmp_path / "rolling"
+            models_dir = tmp_path / "models"
+            (qlib_dir / "calendars").mkdir(parents=True)
+            rdir.mkdir(parents=True)
+            models_dir.mkdir(parents=True)
+
+            (qlib_dir / "calendars" / "day.txt").write_text("2026-12-25\n2026-12-28\n", encoding="utf-8")
+            (models_dir / "model_meta.json").write_text(
+                json.dumps({"version": "test-v1", "first_valid_live_score_date": "2026-12-01"}),
+                encoding="utf-8",
+            )
+
+            idx_old = pd.MultiIndex.from_tuples(
+                [(pd.Timestamp("2026-12-25"), "SH600000"), (pd.Timestamp("2026-12-25"), "SH600519")],
+                names=["datetime", "instrument"],
+            )
+            for mname, vals in (("lightgbm", [0.15, -0.25]), ("transformer", [0.35, -0.05])):
+                df_old = pd.DataFrame({"score": vals}, index=idx_old, dtype="float32")
+                np2_bytes = pickle.dumps(df_old, protocol=0).replace(b"numpy.core", b"numpy._core")
+                self.assertIn(b"numpy._core", np2_bytes)
+                (rdir / f"pred_{mname}.pkl").write_bytes(np2_bytes)
+
+            idx_new = pd.MultiIndex.from_tuples(
+                [(pd.Timestamp("2026-12-28"), "SH600000"), (pd.Timestamp("2026-12-28"), "SH600519")],
+                names=["datetime", "instrument"],
+            )
+            fake_preds = {
+                "lightgbm": pd.Series([0.42, -0.18], index=idx_new),
+                "transformer": pd.Series([0.61, 0.09], index=idx_new),
+            }
+            with patch.object(rec, "run_models_range", return_value=fake_preds):
+                updated = rec.extend_csi300_rolling_preds(
+                    qlib_dir=qlib_dir,
+                    models_root=models_dir,
+                    rolling_dirs=[rdir],
+                    end_date="2026-12-28",
+                )
+
+            self.assertEqual(updated, {str(rdir): ["2026-12-28"]})
+            merged_lgb = rec.hub_io.read_pickle_compat(rdir / "pred_lightgbm.pkl")
+            self.assertEqual(len(merged_lgb), 4)
+            self.assertAlmostEqual(float(merged_lgb.loc[(pd.Timestamp("2026-12-25"), "SH600000"), "score"]), 0.15, places=5)
+            self.assertAlmostEqual(float(merged_lgb.loc[(pd.Timestamp("2026-12-28"), "SH600000"), "score"]), 0.42, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()
