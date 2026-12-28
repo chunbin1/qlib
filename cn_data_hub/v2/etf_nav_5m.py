@@ -1312,12 +1312,13 @@ def sync_etf_nav_5m(
     halt_by_code: dict[str, set[str]] = {}
     for c in codes_sorted:
         nav_by_code[c] = nav_fn(c, start_date="2018-12-01", end_date=eff_end)
-        # In daily sync, only need top 1-2 announcement pages covering upd_start_str..eff_end
+        # fetch_etf_morning_halt_dates breaks early once notice_date < upd_start_str (1 page on daily 35d sync,
+        # up to 50 pages on full-year hot-shard rebuild without truncating older halt notices!)
         if halt_fetcher is not None:
             halt_by_code[c] = halt_fn(c, cal, start_date=upd_start_str)
         else:
             halt_by_code[c] = fetch_etf_morning_halt_dates(
-                c, cal, start_date=upd_start_str, max_pages=3, page_size=50
+                c, cal, start_date=upd_start_str, max_pages=50, page_size=100
             )
 
     if bars_5m_fetcher is not None:
@@ -1385,11 +1386,23 @@ def sync_etf_nav_5m(
                 old_df["causal_ref_nav_date"] = pd.to_datetime(old_df["causal_ref_nav_date"]).dt.tz_localize(None)
                 new_idx = grp.set_index(["date", "code"])
                 if not overwrite_hot_m5:
-                    # Preserve existing non-NaN 5m checkpoints if online 21-day window rolled past an older YTD day
+                    # Preserve existing non-NaN 5m checkpoints & morning_halted flags if online window rolled past an older YTD day
                     old_idx = old_df.set_index(["date", "code"])
                     for m_col in ALL_ETF_M5_COLS:
                         if m_col in old_idx.columns and m_col in new_idx.columns:
                             new_idx[m_col] = new_idx[m_col].combine_first(old_idx[m_col].reindex(new_idx.index))
+                    if "morning_halted" in old_idx.columns and "morning_halted" in new_idx.columns:
+                        old_h = (
+                            pd.Series(old_idx["morning_halted"].reindex(new_idx.index), index=new_idx.index, dtype="boolean")
+                            .fillna(False)
+                            .to_numpy(dtype=bool)
+                        )
+                        new_h = (
+                            pd.Series(new_idx["morning_halted"], index=new_idx.index, dtype="boolean")
+                            .fillna(False)
+                            .to_numpy(dtype=bool)
+                        )
+                        new_idx["morning_halted"] = old_h | new_h
                 merged = (
                     pd.concat([old_df, new_idx.reset_index()[list(SILVER_ETF_5M_DAILY_COLS)]], ignore_index=True)
                     .sort_values(["date", "code"], kind="mergesort")

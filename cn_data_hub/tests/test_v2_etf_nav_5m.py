@@ -1110,8 +1110,14 @@ def test_auditor_cn_internal_hot_gap_heal_ring_buffer_guard_and_us_qdii_weekday_
 
     # --- 4) Minor 4: stage6/engine.py narrows ETF ffill strictly to ("raw_close", "adj_close") ---
     import cn_limit_lab.stage6.engine as s6_mod
+    import cn_data_hub.v2.etf_nav_5m as etf_5m_mod
 
     s6_src = Path(s6_mod.__file__).read_text(encoding="utf-8")
     assert 'for attr in ("raw_close", "adj_close"):' in s6_src
     assert 'for attr in ("raw_open", "raw_close", "adj_open", "adj_close", "amount_yuan"):' not in s6_src
+
+    etf_5m_src = Path(etf_5m_mod.__file__).read_text(encoding="utf-8")
+    assert "max_pages=50, page_size=100" in etf_5m_src
+    assert "max_pages=3, page_size=50" not in etf_5m_src
+
 
