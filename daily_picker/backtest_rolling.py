@@ -1108,7 +1108,7 @@ def print_summary_tables(summary: dict[str, Any]) -> None:
             f"{'IR':>6} | {'最大回撤':>8} | {'日均换手':>7} | {'RankIC':>7}"
         )
         print("-" * 118)
-        for key, item in strategies.items():
+        for _key, item in strategies.items():
             for mode_key, mode_lbl in (("static", "静态"), ("rolling", "半年滚")):
                 m = item[mode_key][win_name]
                 print(

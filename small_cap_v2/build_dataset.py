@@ -983,31 +983,31 @@ def build_microstructure_features(
     feats["vwap_vs_open_5d"] = vo_1d.rolling(5, min_periods=2).mean().astype("float32")
     feats["vwap_vs_open_20d"] = vo_1d.rolling(20, min_periods=5).mean().astype("float32")
 
-    hl_abs = (rh - rl).clip(lower=0.0)
+    hl_abs = (rh - rl).clip(lower=np.float32(0.0))
     hl_1d = (hl_abs / rc).replace([np.inf, -np.inf], np.nan)
     feats["hl_range_1d"] = hl_1d.astype("float32")
     feats["hl_range_5d"] = hl_1d.rolling(5, min_periods=2).mean().astype("float32")
 
     max_oc = pd.DataFrame(np.maximum(ro.values, rc.values), index=rc.index, columns=rc.columns)
     min_oc = pd.DataFrame(np.minimum(ro.values, rc.values), index=rc.index, columns=rc.columns)
-    feats["upper_shadow_1d"] = ((rh - max_oc).clip(lower=0.0) / (hl_abs + 1e-6)).where(rc.notna() & ro.notna()).astype("float32")
-    feats["lower_shadow_1d"] = ((min_oc - rl).clip(lower=0.0) / (hl_abs + 1e-6)).where(rc.notna() & ro.notna()).astype("float32")
+    feats["upper_shadow_1d"] = ((rh - max_oc).clip(lower=np.float32(0.0)) / (hl_abs + np.float32(1e-6))).where(rc.notna() & ro.notna()).astype("float32")
+    feats["lower_shadow_1d"] = ((min_oc - rl).clip(lower=np.float32(0.0)) / (hl_abs + np.float32(1e-6))).where(rc.notna() & ro.notna()).astype("float32")
 
-    close_pos_1d = ((rc - rl) / (hl_abs + 1e-6)).clip(0.0, 1.0).where(rc.notna() & rh.notna() & rl.notna())
+    close_pos_1d = ((rc - rl) / (hl_abs + np.float32(1e-6))).clip(np.float32(0.0), np.float32(1.0)).where(rc.notna() & rh.notna() & rl.notna())
     feats["close_pos_in_range_5d"] = close_pos_1d.rolling(5, min_periods=2).mean().astype("float32")
     feats["close_pos_in_range_20d"] = close_pos_1d.rolling(20, min_periods=5).mean().astype("float32")
 
     # Parkinson & Garman-Klass range-based volatility estimators
-    log_hl = np.log((rh / rl).clip(lower=1.0))
-    log_co = np.log((rc / ro).clip(lower=1e-4))
+    log_hl = np.log((rh / rl).clip(lower=np.float32(1.0)))
+    log_co = np.log((rc / ro).clip(lower=np.float32(1e-4)))
     parkinson_var = (log_hl ** 2) / (4.0 * np.log(2.0))
     gk_var = (0.5 * (log_hl ** 2) - (2.0 * np.log(2.0) - 1.0) * (log_co ** 2)).clip(lower=0.0)
     feats["parkinson_vol_20d"] = np.sqrt(parkinson_var.rolling(20, min_periods=5).mean().clip(lower=0.0)).astype("float32")
     feats["garman_klass_vol_20d"] = np.sqrt(gk_var.rolling(20, min_periods=5).mean().clip(lower=0.0)).astype("float32")
 
     # Upside vs downside semivariance ratio
-    up_sq = ret1.clip(lower=0.0) ** 2
-    dn_sq = ret1.clip(upper=0.0) ** 2
+    up_sq = ret1.clip(lower=np.float32(0.0)) ** 2
+    dn_sq = ret1.clip(upper=np.float32(0.0)) ** 2
     feats["up_down_vol_ratio_20d"] = np.log(
         (up_sq.rolling(20, min_periods=5).sum() + 1e-8)
         / (dn_sq.rolling(20, min_periods=5).sum() + 1e-8)
@@ -1052,11 +1052,11 @@ def build_liquidity_size_features(
     turn_60 = turn_pos.rolling(60, min_periods=15).mean()
     turn_std_20 = turn_pos.rolling(20, min_periods=5).std()
 
-    illiq_1d = ret1.abs() / (amt_pos / 1e8).clip(lower=0.05)
+    illiq_1d = ret1.abs() / (amt_pos / np.float32(1e8)).clip(lower=np.float32(0.05))
 
     feats: dict[str, pd.DataFrame] = {
-        "log_mv": np.log(circ_mv.where(circ_mv > 0).clip(lower=1e7)).astype("float32"),
-        "log_price": np.log(raw_close.where(raw_close > 0).clip(lower=0.1)).astype("float32"),
+        "log_mv": np.log(circ_mv.where(circ_mv > 0).clip(lower=np.float32(1e7))).astype("float32"),
+        "log_price": np.log(raw_close.where(raw_close > 0).clip(lower=np.float32(0.1))).astype("float32"),
         "log_amt_5": np.log(amt_5.clip(lower=1e4)).astype("float32"),
         "log_amt_20": np.log(amt_20.clip(lower=1e4)).astype("float32"),
         "log_amt_60": np.log(amt_60.clip(lower=1e4)).astype("float32"),
@@ -1071,8 +1071,8 @@ def build_liquidity_size_features(
         "amt_ratio_5_20": (amt_5 / (amt_20 + 1e5)).replace([np.inf, -np.inf], np.nan).astype("float32"),
         "illiq_5": illiq_1d.rolling(5, min_periods=2).mean().replace([np.inf, -np.inf], np.nan).astype("float32"),
         "illiq_20": illiq_1d.rolling(20, min_periods=5).mean().replace([np.inf, -np.inf], np.nan).astype("float32"),
-        "vol_ret_corr_20": _rolling_corr_fast(ret1, np.log(vol_pos.clip(lower=1.0)), window=20, min_periods=10),
-        "amt_ret_corr_20": _rolling_corr_fast(ret1, np.log(amt_pos.clip(lower=1e4)), window=20, min_periods=10),
+        "vol_ret_corr_20": _rolling_corr_fast(ret1, np.log(vol_pos.clip(lower=np.float32(1.0))), window=20, min_periods=10),
+        "amt_ret_corr_20": _rolling_corr_fast(ret1, np.log(amt_pos.clip(lower=np.float32(1e4))), window=20, min_periods=10),
     }
 
     assert set(feats.keys()) == set(LIQUIDITY_SIZE_FEATURES)
@@ -1182,7 +1182,7 @@ def build_regime_table(
     cs_disp_1d = ret1.where(pool_bot400).std(axis=1)
     reg["bot400_cs_disp_20d"] = cs_disp_1d.rolling(20, min_periods=5).mean()
 
-    illiq_1d = ret1.abs() / (amount_yuan.where(amount_yuan > 0) / 1e8).clip(lower=0.05)
+    illiq_1d = ret1.abs() / (amount_yuan.where(amount_yuan > 0) / np.float32(1e8)).clip(lower=np.float32(0.05))
     b400_illiq_med = illiq_1d.where(pool_bot400).median(axis=1)
     reg["bot400_illiq_z60"] = _rolling_z(b400_illiq_med, window=60, min_periods=15)
 

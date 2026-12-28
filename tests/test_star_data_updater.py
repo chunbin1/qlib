@@ -17,7 +17,12 @@ STAR_PICKER_DIR = REPO_ROOT / "star_picker"
 # When invoked via `python -m pytest` inside an uncompiled git worktree, CWD/REPO_ROOT on sys.path
 # shadows the `.venv` editable finder's compiled `qlib` Cython extensions. Pre-import compiled `qlib`
 # while REPO_ROOT is off sys.path, then restore REPO_ROOT so worktree `cn_data_hub` resolves cleanly.
-if not list((REPO_ROOT / "qlib" / "data" / "_libs").glob("rolling*.so")):
+import importlib.machinery
+
+if not any(
+    (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
     _wt = str(REPO_ROOT.resolve())
     sys.path[:] = [
         p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt

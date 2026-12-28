@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import lightgbm as lgb
@@ -222,7 +222,7 @@ def main() -> None:
             "no5m_feats": no5m_feats,
             "fold_start": t_s.strftime("%Y-%m-%d"),
             "train_end_date": pd.Timestamp(train_cutoff).strftime("%Y-%m-%d"),
-            "trained_at": datetime.now().isoformat(timespec="seconds"),
+            "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
 
     oos_mask = df["date"] >= "2018-01-01"

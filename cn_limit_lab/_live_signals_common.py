@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Any
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
@@ -15,10 +16,31 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import numpy as np
 import pandas as pd
 
+CN_TZ = ZoneInfo("Asia/Shanghai")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MICRO_DIR = REPO_ROOT / "cn_limit_lab" / "micro_limit"
 CATALYST_DIR = REPO_ROOT / "cn_limit_lab" / "catalyst"
 T0_DIR = REPO_ROOT / "cn_limit_lab" / "t0_multi"
+# When running inside an uncompiled git worktree, pre-import compiled `qlib` Cython extensions
+# from `.venv`'s editable finder before `REPO_ROOT` on `sys.path` can shadow `qlib.data._libs.rolling`.
+import importlib.machinery
+
+if "qlib" not in sys.modules and not any(
+    (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
+    _wt_resolved = str(REPO_ROOT.resolve())
+    _saved_sys_path = list(sys.path)
+    try:
+        sys.path[:] = [
+            p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+        ]
+        import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = _saved_sys_path
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
@@ -30,6 +52,8 @@ DEFAULT_M1_MODEL_DIR = DEFAULT_HUB_ROOT / "models" / "micro_m1_focal_live"
 DEFAULT_M1_OOF_PQ = Path("~/.qlib/cn_limit_lab_cache/micro_limit/pred_focal_full105_oof.parquet").expanduser()
 DEFAULT_STAR_MODELS_DIR = Path("~/.qlib/models/star_picker").expanduser()
 DEFAULT_STAR_OOF_DIR = Path("~/.qlib/models/rolling_star_v2").expanduser()
+DEFAULT_STAGE6_EXP_DIR = Path("~/.qlib/cn_opt_roadmap/stage6_experiments").expanduser()
+DEFAULT_STAGE6_AP_DIR = Path("~/.qlib/cn_opt_roadmap/stage6_alphapilot").expanduser()
 
 PICKS_CSV_COLUMNS: tuple[str, ...] = (
     "code",
@@ -171,6 +195,25 @@ STRATEGY_SPECS: dict[str, dict[str, Any]] = {
         "pool_label": "科创板高流动池(SH688*·ADV≥3000万·200+1股整手)",
         "description": "科创板SH688*(200+1股整手)双5d异构模型融合HubStore双时态PIT盈利/现金流催化(ΔROE+OCF/NP+利润加速)，周频缓冲选K=6(单行业≤2只·缓冲15)，叠加情绪温度计与黄金/纳指/国债ETF防守。",
     },
+    "dual20_c4_k12_supercat_etf": {
+        "key": "dual20_c4_k12_supercat_etf",
+        "version": "hub_v2_stage6",
+        "name": "★ Stage6 冠军 · C4 双创 K12 整手 · CleanFlow+5m微观+炸板否决+温度计ETF",
+        "short_label": "C4双创Stage6·K12",
+        "tagline": "Stage6 盲测冠军",
+        "recommended": True,
+        "trainable": True,
+        "default_capital": 500_000.0,
+        "min_comm": 0.0,
+        "topk": 12,
+        "buffer_rank": 72,
+        "rebalance_period": 5,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:38",
+        "defensive_mode": "etf_gold_nasdaq_thermometer",
+        "pool_label": "双创上市≥3年池(SZ300*+SH688*·ADV≥2000万·炸板否决)",
+        "description": "Stage 6 盲测冠军 C4_Dual20_SuperCat：双创 SZ300*+SH688*(上市≥3年·ADV≥2000万)，CleanFlow+5m微观+外科手术炸板否决(is_blowoff_reversal_cn)+单行业≤2只(K=12·缓冲72)，叠加双创情绪温度计与黄金/纳指/10Y国债ETF防守。",
+    },
 }
 
 ALL_STRATEGY_KEYS: tuple[str, ...] = tuple(STRATEGY_SPECS.keys())
@@ -238,7 +281,7 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
                 print(f"[WARN] Failed loading security names from {jp.name}: {exc}", file=sys.stderr, flush=True)
     try:
         hs = HubStore(hub_root)
-        etf_start = f"{datetime.now().year - 1}-01-01"
+        etf_start = f"{datetime.now(CN_TZ).year - 1}-01-01"
         edf = hs.load_bars("etfs", columns=["name"], start=etf_start)
         if not isinstance(edf, pd.DataFrame) or edf.empty:
             edf = hs.load_bars("etfs", columns=["name"])
@@ -255,7 +298,9 @@ def load_security_names(hub_root: Path = DEFAULT_HUB_ROOT) -> dict[str, str]:
 
 def latest_hub_equity_date(hs: HubStore, *, lookback_days: int = 90) -> str:
     """Return latest trading date in Hub-v2 equities using a relative lookback window (no hardcoded year)."""
-    rel_start = (pd.Timestamp.now().normalize() - pd.Timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
+    rel_start = (
+        pd.Timestamp.now(tz=CN_TZ).tz_localize(None).normalize() - pd.Timedelta(days=int(lookback_days))
+    ).strftime("%Y-%m-%d")
     tbl = hs.load_bars("equities", columns=["raw_close"], start=rel_start, as_arrow=True)
     if tbl.num_rows == 0:
         tbl = hs.load_bars("equities", columns=["raw_close"], as_arrow=True)

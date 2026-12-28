@@ -7,13 +7,13 @@ replays updates via `cn_data_hub`, runs strict diffs + corp-action replays, and 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from cn_data_hub import io as hub_io
+from cn_data_hub.calendar import cn_now
 from cn_data_hub.chain import ProviderChain
 from cn_data_hub.pipelines.csi300_csv import update_csi300_store
 from cn_data_hub.pipelines.star_full import META_FILENAME, update_star_market
@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         env["CN_DATA_HUB_PROVIDERS"] = args.providers
 
     chain = ProviderChain.default(env=env)
-    run_id = args.run_id or dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_id = args.run_id or cn_now().strftime("%Y%m%d_%H%M%S")
     shadow_dir = args.shadow_root.expanduser() / run_id
     repo_root = Path(__file__).resolve().parents[2]
 

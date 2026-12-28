@@ -74,7 +74,7 @@ def cs_ols_neutralize(y: pd.Series, log_mv: pd.Series, industry: pd.Series) -> p
     """Per-date OLS neutralization of y on log_mv + industry dummies."""
     df = pd.DataFrame({"y": y, "lmv": log_mv, "ind": industry.fillna("OTHER")})
     out = pd.Series(np.nan, index=df.index, dtype=float)
-    for dt, grp in df.groupby(level=0):
+    for _dt, grp in df.groupby(level=0):
         valid = grp.dropna(subset=["y", "lmv"])
         if len(valid) < 20:
             continue
@@ -192,7 +192,7 @@ def main() -> None:
     ]:
         sub = df[mask].dropna(subset=["fwd_1d", "circ_mv"])
         by_dt = []
-        for dt, g in sub.groupby(level=0):
+        for _dt, g in sub.groupby(level=0):
             ew = g["fwd_1d"].mean()
             w = g["circ_mv"] / g["circ_mv"].sum()
             cw = (g["fwd_1d"] * w).sum()
@@ -249,8 +249,8 @@ def main() -> None:
             cw_size_pct = float(
                 sub.groupby(level=0).apply(lambda g: (g["log_mv_pct"] * g["circ_mv"] / g["circ_mv"].sum()).sum()).mean()
             )
-            ic_1d = float(sub.groupby(level=0).apply(lambda g: g[m].corr(g["fwd_1d"], method="spearman")).mean())
-            ic_5d = float(sub.groupby(level=0).apply(lambda g: g[m].corr(g["fwd_5d"], method="spearman")).mean())
+            ic_1d = float(sub.groupby(level=0).apply(lambda g, _m=m: g[_m].corr(g["fwd_1d"], method="spearman")).mean())
+            ic_5d = float(sub.groupby(level=0).apply(lambda g, _m=m: g[_m].corr(g["fwd_5d"], method="spearman")).mean())
 
             rec = {
                 "top50_cum": float((1 + d_top50).prod() - 1),
@@ -283,10 +283,10 @@ def main() -> None:
     quintile_2025 = {}
     for m in ["tr", "lgb", "z70", "r50"]:
         sub = df_2025.dropna(subset=[m, "fwd_1d", "fwd_1d_neut", "fwd_5d", "fwd_5d_neut"]).copy()
-        ic_1d_raw = float(sub.groupby(level=0).apply(lambda g: g[m].corr(g["fwd_1d"], method="spearman")).mean())
-        ic_1d_neut = float(sub.groupby(level=0).apply(lambda g: g[m].corr(g["fwd_1d_neut"], method="spearman")).mean())
-        ic_5d_raw = float(sub.groupby(level=0).apply(lambda g: g[m].corr(g["fwd_5d"], method="spearman")).mean())
-        ic_5d_neut = float(sub.groupby(level=0).apply(lambda g: g[m].corr(g["fwd_5d_neut"], method="spearman")).mean())
+        ic_1d_raw = float(sub.groupby(level=0).apply(lambda g, _m=m: g[_m].corr(g["fwd_1d"], method="spearman")).mean())
+        ic_1d_neut = float(sub.groupby(level=0).apply(lambda g, _m=m: g[_m].corr(g["fwd_1d_neut"], method="spearman")).mean())
+        ic_5d_raw = float(sub.groupby(level=0).apply(lambda g, _m=m: g[_m].corr(g["fwd_5d"], method="spearman")).mean())
+        ic_5d_neut = float(sub.groupby(level=0).apply(lambda g, _m=m: g[_m].corr(g["fwd_5d_neut"], method="spearman")).mean())
 
         sub["q"] = sub.groupby(level=0)[m].transform(
             lambda x: pd.qcut(x.rank(method="first"), 5, labels=["Q1_low", "Q2", "Q3", "Q4", "Q5_top"])

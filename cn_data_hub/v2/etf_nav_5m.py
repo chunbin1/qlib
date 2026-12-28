@@ -38,7 +38,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 
 from cn_data_hub import calendar as hub_calendar
@@ -232,7 +231,7 @@ def fetch_sina_etf_nav_history(
     norm = hub_codes.normalize_code(code)
     code6 = norm[2:]
     getter = http_get or _default_http_get_text
-    eff_end = end_date or pd.Timestamp.now().strftime("%Y-%m-%d")
+    eff_end = end_date or pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y-%m-%d")
     rows: list[dict[str, Any]] = []
     for page in range(1, max(1, int(max_pages)) + 1):
         text = getter(
@@ -328,11 +327,11 @@ def parse_tencent_etf_iopv_quotes(text: str) -> dict[str, dict[str, Any]]:
         if len(parts) < 38:
             continue
 
-        def _f(idx: int) -> float:
-            if idx >= len(parts) or not str(parts[idx]).strip():
+        def _f(idx: int, parts_v: list[str] = parts) -> float:
+            if idx >= len(parts_v) or not str(parts_v[idx]).strip():
                 return float("nan")
             try:
-                return float(parts[idx])
+                return float(parts_v[idx])
             except (TypeError, ValueError):
                 return float("nan")
 
@@ -883,11 +882,18 @@ def aggregate_etf_5m_checkpoints(
         c_safe = np.where(np.isfinite(c_arr), c_arr, 0.0)
         vwap_day = float(np.sum(c_safe * a_arr) / tot_amt)
 
-        def _win_vwap(lo_s: int, hi_s: int, fb_s: int) -> float:
-            sa = float(np.sum(a_arr[lo_s:hi_s]))
+        def _win_vwap(
+            lo_s: int,
+            hi_s: int,
+            fb_s: int,
+            a_v: np.ndarray = a_arr,
+            cs_v: np.ndarray = c_safe,
+            c_v: np.ndarray = c_arr,
+        ) -> float:
+            sa = float(np.sum(a_v[lo_s:hi_s]))
             if sa > 0.0:
-                return float(np.sum(c_safe[lo_s:hi_s] * a_arr[lo_s:hi_s]) / sa)
-            return float(c_arr[fb_s])
+                return float(np.sum(cs_v[lo_s:hi_s] * a_v[lo_s:hi_s]) / sa)
+            return float(c_v[fb_s])
 
         amt_0935 = float(a_arr[0])
         amt_0935_0945 = float(np.sum(a_arr[0:3]))

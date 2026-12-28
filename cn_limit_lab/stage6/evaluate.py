@@ -50,10 +50,6 @@ for _p in (
         sys.path.append(str(_p))
 
 from cn_limit_lab.micro_limit.micro_limit_engine import cs_rank_pct_np, cs_zscore_np, precompute_daily_orders
-from cn_limit_lab.micro_limit.run_axis_c_asymmetry import (
-    build_causal_etf_sleeve_weights,
-    overlay_twostage_panic_vbottom,
-)
 from cn_limit_lab.t0_multi.run_pillar_t2_etf import (
     ThreeFactorParams,
     build_three_factor_target_weights,
@@ -66,7 +62,6 @@ from cn_limit_lab.stage6.baselines import (
     build_t2_coremacro5_baseline,
 )
 from cn_limit_lab.stage6.engine import (
-    DEFAULT_HUB_ROOT,
     IS_END,
     IS_START,
     OOS_END,
@@ -76,7 +71,6 @@ from cn_limit_lab.stage6.engine import (
     Stage6MarketBundle,
     Stage6PortfolioSpec,
     Stage6SimConfig,
-    compute_nav_metrics,
     compute_yearly_breakdown,
     load_stage6_market_bundle,
     run_5phase_eval,
@@ -88,7 +82,6 @@ from cn_limit_lab.stage6.multi_pillar import (
     EquitySleeveInput,
     MultiPillarSimConfig,
     run_supercore_5phase,
-    run_supercore_multi_pillar_lot_sim,
 )
 
 FROZEN_CONFIG_PATH = STAGE6_EXP_DIR / "frozen_cn_stage6_is_config.json"
@@ -428,7 +421,7 @@ def build_c4_signal_from_cfg(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, pd.Series]:
     """Build C4 SuperCatalyst (score, buy_elig, hold_safe, veto_mask, exposure_s) for Dual20_3y or STAR."""
     store = bundle.store
-    cal, codes = store.cal, store.codes
+    cal = store.cal
     if universe == "star":
         is_u = store.is_star
         tradable = (store.amount_yuan > 0.0) & np.isfinite(store.circ_mv) & (store.circ_mv > 0.0) & np.isfinite(store.raw_close) & (store.raw_close > 0.0)

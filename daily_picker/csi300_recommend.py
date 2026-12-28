@@ -29,12 +29,32 @@ import sys
 import warnings
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore", category=FutureWarning)
 
+import importlib.machinery
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if "qlib" not in sys.modules and not any(
+    (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
+    _wt_resolved = str(REPO_ROOT.resolve())
+    _saved_sys_path = list(sys.path)
+    try:
+        sys.path[:] = [
+            p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+        ]
+        import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = _saved_sys_path
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
@@ -411,7 +431,8 @@ def run_models_range(
                     factor_s = fac_ser.swaplevel().sort_index()
                 else:
                     factor_s = fac_ser.sort_index()
-        except Exception:
+        except Exception as exc:
+            print(f"[CSI300][WARN] failed loading $factor for VWAP scale align: {exc}", file=sys.stderr)
             factor_s = None
         lgb_ds = init_instance_by_config(
             {
@@ -552,7 +573,8 @@ def extend_csi300_rolling_preds(
         if meta_path.is_file():
             try:
                 ext_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, ValueError) as exc:
+                print(f"[CSI300][WARN] failed reading {meta_path}: {exc}", file=sys.stderr)
                 ext_meta = {}
 
         for model_name in ("lightgbm", "transformer"):
@@ -1027,7 +1049,11 @@ def main() -> None:
     repo_root = picker_dir.parent
 
     parser = argparse.ArgumentParser(description="每日更新沪深300数据并运行 Qlib A股选股策略")
-    parser.add_argument("--date", default=dt.date.today().isoformat(), help="目标日期 YYYY-MM-DD（默认今天）")
+    parser.add_argument(
+        "--date",
+        default=dt.datetime.now(CN_TZ).date().isoformat(),
+        help="目标日期 YYYY-MM-DD（默认今天）",
+    )
     parser.add_argument("--skip-fetch", action="store_true", help="跳过拉取数据，直接用本地最新数据推理")
     parser.add_argument("--no-tencent-patch", action="store_true", help="禁用盘后快照当日补齐（仅用最终日线数据）")
     parser.add_argument("--model", choices=["both", "transformer", "lightgbm"], default="both", help="运行的模型（默认 both）")
@@ -1110,8 +1136,7 @@ def main() -> None:
         )
         print(f"[Rolling] CSI300 V1 增量续接完成: {ext_res}", file=sys.stderr)
         if (v3_models_dir / "v3_live_meta.json").is_file() and v3_script.is_file():
-            sys.path.insert(0, str(repo_root / "csi300_v2"))
-            import export_v3_live as ev3
+            from csi300_v2 import export_v3_live as ev3
 
             v3_res = ev3.run_export(
                 qlib_data_dir=qlib_dir,
@@ -1153,8 +1178,12 @@ def main() -> None:
     md_path = out_dir / f"picks_{eval_date}.md"
     csv_path = out_dir / f"picks_{eval_date}.csv"
     tmp_csv = csv_path.with_name(f".{csv_path.name}.tmp.{os.getpid()}")
-    df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
-    os.replace(tmp_csv, csv_path)
+    try:
+        df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
+        os.replace(tmp_csv, csv_path)
+    except BaseException:
+        tmp_csv.unlink(missing_ok=True)
+        raise
 
     # Refresh V3+V1 Open50/50 live signals & enrich picks CSV when V3 live-fold models are installed
     _out_str = str(out_dir.resolve())
@@ -1183,8 +1212,7 @@ def main() -> None:
                 f"meta={v3_models_dir / 'v3_live_meta.json'}, script={v3_script}"
             )
         try:
-            sys.path.insert(0, str(repo_root / "csi300_v2"))
-            import export_v3_live as ev3
+            from csi300_v2 import export_v3_live as ev3
 
             v3_res = ev3.run_export(
                 qlib_data_dir=qlib_dir,
@@ -1237,8 +1265,12 @@ def main() -> None:
         model_meta=model_meta,
     )
     tmp_md = md_path.with_name(f".{md_path.name}.tmp.{os.getpid()}")
-    tmp_md.write_text(report_md, encoding="utf-8")
-    os.replace(tmp_md, md_path)
+    try:
+        tmp_md.write_text(report_md, encoding="utf-8")
+        os.replace(tmp_md, md_path)
+    except BaseException:
+        tmp_md.unlink(missing_ok=True)
+        raise
 
     print(f"[3/3] 已生成报告：\n  - {md_path}\n  - {csv_path}\n", file=sys.stderr)
     print(report_md)

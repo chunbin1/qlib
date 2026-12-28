@@ -22,12 +22,10 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
-import numpy as np
 import pandas as pd
 import qlib
 import torch
 from qlib.constant import REG_CN
-from qlib.data import D
 from qlib.utils import init_instance_by_config
 
 QLIB_DATA_DIR = Path("~/.qlib/qlib_data/cn_data_full").expanduser()

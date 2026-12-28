@@ -2798,7 +2798,7 @@ def sync_pit_fundamentals_yjbb(
     is late, and never mutates prior ``revision_seq == 0`` first-notice timestamps.
     """
     sdir = Path(silver_dir).expanduser()
-    eff_dt = target_date or datetime.now().date().isoformat()
+    eff_dt = target_date or hub_calendar.cn_today()
     q_list = list(quarters) if quarters else _active_yjbb_quarters_for_date(eff_dt)
 
     if yjbb_fetcher is None:
@@ -2843,10 +2843,10 @@ def sync_pit_fundamentals_yjbb(
         ind_ser = raw["所处行业"].fillna("").astype(str).str.strip() if "所处行业" in raw.columns else pd.Series("", index=raw.index)
         ind_ids = [np.int16(ind_to_id.get(s, -1)) for s in ind_ser]
 
-        def _f32(col: str) -> np.ndarray:
-            if col not in raw.columns:
-                return np.full(len(raw), np.nan, dtype=np.float32)
-            return pd.to_numeric(raw[col], errors="coerce").to_numpy(dtype=np.float32)
+        def _f32(col: str, _raw: pd.DataFrame = raw) -> np.ndarray:
+            if col not in _raw.columns:
+                return np.full(len(_raw), np.nan, dtype=np.float32)
+            return pd.to_numeric(_raw[col], errors="coerce").to_numpy(dtype=np.float32)
 
         sub = pd.DataFrame(
             {

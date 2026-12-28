@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pyarrow as pa
@@ -34,8 +35,9 @@ DEFAULT_FEATURES_DIR = DEFAULT_HUB_ROOT / "features"
 DEFAULT_MANIFESTS_DIR = DEFAULT_HUB_ROOT / "manifests"
 DEFAULT_MANIFEST_PATH = DEFAULT_MANIFESTS_DIR / "manifest.json"
 
+CN_TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_GDRIVE_FOLDER_NAME = "qlib_hub_v2"
-DEFAULT_HOT_YEAR = datetime.now().year
+DEFAULT_HOT_YEAR = datetime.now(CN_TZ).year
 
 
 def default_hot_year(
@@ -52,7 +54,7 @@ def default_hot_year(
     - Falls back to ``manifest.json["hot_year"]`` or current calendar year when no cold
       shards exist yet.
     """
-    now_yr = int(fallback_year) if fallback_year is not None else datetime.now().year
+    now_yr = int(fallback_year) if fallback_year is not None else datetime.now(CN_TZ).year
     if hub_root is None:
         return now_yr
     root = Path(hub_root).expanduser()

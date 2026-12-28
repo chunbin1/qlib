@@ -1325,7 +1325,8 @@ def extend_rolling_oos_preds(
                             rng = m_info.get(rkey)
                             if isinstance(rng, (list, tuple)) and len(rng) > 0 and rng[-1]:
                                 candidate_end_dates.append(pd.Timestamp(str(rng[-1])).normalize())
-        except Exception:
+        except (OSError, ValueError) as exc:
+            print(f"[Micro Updater][WARN] failed reading {model_meta_path}: {exc}", file=sys.stderr)
             candidate_end_dates = []
     train_end_ts: pd.Timestamp | None = max(candidate_end_dates) if candidate_end_dates else None
 
@@ -1374,7 +1375,10 @@ def update_micro_data(
     if not (panels_dir / "raw_close.parquet").is_file():
         raise FileNotFoundError(f"Missing small_cap panels in {panels_dir}")
 
-    target_dt = target_date or dt.date.today().isoformat()
+    from zoneinfo import ZoneInfo
+
+    cn_today_str = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    target_dt = target_date or cn_today_str
 
     raw_close_df = pd.read_parquet(panels_dir / "raw_close.parquet")
     amt_df = pd.read_parquet(panels_dir / "amount_yuan.parquet")
@@ -1474,7 +1478,7 @@ def update_micro_data(
 
         # Apply incremental panel update (overwriting any patched or partial-failure dates cleanly)
         sync_dates = sorted(set(official_new_dates) | {d for d in patched_dates if prev_official_date < d <= official_latest_date})
-        today_str = dt.date.today().isoformat()
+        today_str = cn_today_str
         last_names_refresh = str(meta.get("last_names_refresh") or "") or None
         is_current_live = (target_date is None) or (target_dt >= today_str)
         panel_res = apply_incremental_panel_update(
@@ -1576,7 +1580,7 @@ def update_micro_data(
                         _merge_benchmarks(bench_path, bench_patch_rows)
 
                     patch_bars = {code: [q] for code, q in today_quotes.items()}
-                    today_str = dt.date.today().isoformat()
+                    today_str = cn_today_str
                     last_names_refresh = str(meta.get("last_names_refresh") or "") or None
                     is_current_live = (target_date is None) or (target_dt >= today_str)
                     patch_res = apply_incremental_panel_update(

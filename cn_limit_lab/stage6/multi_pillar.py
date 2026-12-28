@@ -203,11 +203,12 @@ def run_supercore_multi_pillar_lot_sim(
             slip_side: float,
             *,
             exec_adj_px: float | None = None,
+            _ao: np.ndarray = ao,
         ) -> bool:
             nonlocal cash, day_sell, total_comm, total_stamp, total_slip
             if qty_adj <= 1e-12:
                 return False
-            px = float(ao[j]) if exec_adj_px is None else float(exec_adj_px)
+            px = float(_ao[j]) if exec_adj_px is None else float(exec_adj_px)
             if not (math.isfinite(px) and px > 0.0):
                 return False
             gross = qty_adj * px
@@ -225,13 +226,20 @@ def run_supercore_multi_pillar_lot_sim(
             total_slip += gross * slip_side
             return True
 
-        def _buy_s(s_i: int, j: int, budget: float, slip_side: float) -> bool:
+        def _buy_s(
+            s_i: int,
+            j: int,
+            budget: float,
+            slip_side: float,
+            _ro: np.ndarray = ro,
+            _ao: np.ndarray = ao,
+        ) -> bool:
             nonlocal cash, day_buy, total_comm, total_slip
             bud = min(budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(ro[j])
-            adj_p = float(ao[j])
+            raw_p = float(_ro[j])
+            adj_p = float(_ao[j])
             n_raw, notl, comm = calc_buy_lot_qty(
                 is_star=bool(is_star[j]),
                 budget=bud,
@@ -249,11 +257,16 @@ def run_supercore_multi_pillar_lot_sim(
             total_slip += float(n_raw) * raw_p * slip_side
             return True
 
-        def _sell_e(e_i: int, qty_adj: float) -> bool:
+        def _sell_e(
+            e_i: int,
+            qty_adj: float,
+            _e_valid: np.ndarray = e_valid,
+            _e_ao: np.ndarray = e_ao,
+        ) -> bool:
             nonlocal cash, day_sell, total_comm, total_slip
-            if qty_adj <= 1e-12 or not bool(e_valid[e_i]):
+            if qty_adj <= 1e-12 or not bool(_e_valid[e_i]):
                 return False
-            gross = qty_adj * float(e_ao[e_i])
+            gross = qty_adj * float(_e_ao[e_i])
             fill = gross * (1.0 - etf_slip)
             comm = max(cfg.min_comm, fill * cfg.sell_comm_rate)
             cash += fill - comm
@@ -266,13 +279,19 @@ def run_supercore_multi_pillar_lot_sim(
             total_slip += gross * etf_slip
             return True
 
-        def _buy_e(e_i: int, budget: float) -> bool:
+        def _buy_e(
+            e_i: int,
+            budget: float,
+            _e_valid: np.ndarray = e_valid,
+            _e_ro: np.ndarray = e_ro,
+            _e_ao: np.ndarray = e_ao,
+        ) -> bool:
             nonlocal cash, day_buy, total_comm, total_slip
             bud = min(budget, cash)
-            if bud <= 1e-6 or not bool(e_valid[e_i]):
+            if bud <= 1e-6 or not bool(_e_valid[e_i]):
                 return False
-            raw_p = float(e_ro[e_i])
-            adj_p = float(e_ao[e_i])
+            raw_p = float(_e_ro[e_i])
+            adj_p = float(_e_ao[e_i])
             n_raw, notl, comm = calc_buy_lot_qty(
                 is_star=False,
                 budget=bud,

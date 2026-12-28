@@ -109,7 +109,6 @@ def generate_report(
     tb_hyb_step_cy0_key = "trackB_v2_hybrid_50_50_cvxpy_ind_neut_trend_breadth_step_cy0"
     tb_hyb_step_cy2_key = "trackB_v2_hybrid_50_50_cvxpy_ind_neut_trend_breadth_step_cy2"
     tb_t20_cy2_key = f"trackB_{best_blend}_top20_h5_{best_regime}_cy2"
-    tb_wk_cy2_key = f"trackB_{best_blend}_weekly_top20_{best_regime}_cy2"
 
     bench_20_26 = _m(v1_ref_key, "2020-2026").get("bench_ret")
     bench_23_26 = _m(v1_ref_key, "2023-2026").get("bench_ret")

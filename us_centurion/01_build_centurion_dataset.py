@@ -393,8 +393,8 @@ def main() -> None:
                 continue
             i_ent, ent_px, ent_status = ent_res
 
-            def _last_idx_le(cutoff_t: str) -> int:
-                hits_le = np.where(ts <= cutoff_t)[0]
+            def _last_idx_le(cutoff_t: str, _ts: np.ndarray = ts) -> int:
+                hits_le = np.where(_ts <= cutoff_t)[0]
                 return int(hits_le[-1]) if len(hits_le) > 0 else 0
 
             t_idx = {t_val: idx for idx, t_val in enumerate(ts)}

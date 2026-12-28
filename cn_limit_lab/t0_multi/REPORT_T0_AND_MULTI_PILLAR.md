@@ -1,7 +1,7 @@
 # Non-Stock `T+0` Weapons & Unified Multi-Pillar Strategy (`CN Spot-Centurion`) — `25w–50w` RMB QMT `STOCK` Cash Account Research Report
 
 - **Author**: `@t0-multi`
-- **Code Directory**: `/Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/cn_limit_lab/t0_multi/`
+- **Code Directory**: `cn_limit_lab/t0_multi/`
 - **Cache & Artifacts**: `/Users/lee/.qlib/cn_limit_lab_cache/t0_multi/` & `/Users/lee/.qlib/hub_v2/`
 - **Account Scope**: Standard Mainland QMT `STOCK` Cash Account (`250,000` & `500,000` RMB, **`0` options, `0` margin/financing, `0` securities lending/shorting**, exact integer lots: `10`-bond CB, `100`-unit ETF, `100`-share Main/ChiNext, `200+1`-share STAR)
 - **Strict Protocol**: In-Sample (`IS`) **`2020-01-02 .. 2022-12-30`** (`727` trading days) $\rightarrow$ Untouched Pure Out-of-Sample (`OOS`) **`2023-01-03 .. 2026-12-14`** (`956` trading days; Full `7y`: `1,683` trading days)
@@ -326,17 +326,17 @@ In bull regimes (`2025`), our unlevered `25w–50w` spot cash strategies **do** 
 ```bash
 # 1. Pillar T1 — 985-Bond Survivor-Bias-Free CB Backtests & Intraday T+0 Forensics (~19s)
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-  /Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/cn_limit_lab/t0_multi/run_pillar_t1_cb.py
+  cn_limit_lab/t0_multi/run_pillar_t1_cb.py
 
 # 2. Pillar T2 — 13-ETF Cross-Asset ThreeFactor & Single-Account 25w Joint Lot Crisis Sleeve (~115s)
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-  /Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/cn_limit_lab/t0_multi/run_pillar_t2_etf.py
+  cn_limit_lab/t0_multi/run_pillar_t2_etf.py
 
 # 3. Pillar T3 — Unified Multi-Pillar CN Spot-Centurion Synthesis (~18s)
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-  /Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/cn_limit_lab/t0_multi/run_pillar_t3_meta.py
+  cn_limit_lab/t0_multi/run_pillar_t3_meta.py
 
 # 4. Stage-2 cn_data_hub v2 (HubStore) Convergence & Truncation Parity Proof (~9s)
 KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 /Users/lee/code/qlib/.venv/bin/python \
-  /Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/cn_limit_lab/t0_multi/verify_hub_v2_parity.py
+  cn_limit_lab/t0_multi/verify_hub_v2_parity.py
 ```

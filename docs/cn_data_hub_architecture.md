@@ -1,7 +1,7 @@
-# A 股统一数据底座（`cn_data_hub`）架构文档
+# A 股统一数据底座（`cn_data_hub` v1）架构文档
 
-> **适用仓库**：`qlib`（分支 `feat/cn-data-hub`）及只读消费侧 `cb-quant`  
-> **配套文档**：英文详细契约见 [`docs/cn_data_hub_design.md`](./cn_data_hub_design.md)，日常运维与切流步骤见 [`docs/cn_data_hub_runbook.md`](./cn_data_hub_runbook.md)
+> [!NOTE]
+> 本文档记录 `cn_data_hub` v1（`ProviderChain` 同花顺主源 + 腾讯备源，支撑 `star_picker` 与 `daily_picker`）架构。A 股双时态列式数据湖（`cn_data_hub/v2/`，`~/.qlib/hub_v2`）及全仓自研模块契约总表请优先查阅 [`docs/AGENT_MAP.md`](./AGENT_MAP.md)，日常运维命令见 [`docs/cn_data_hub_runbook.md`](./cn_data_hub_runbook.md)。
 
 ---
 

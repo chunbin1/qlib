@@ -314,8 +314,8 @@ def analyze_holdings_xray(
         # Cross-sectional percentiles inside All-A active & inside Bot800
         bot800_codes = mv_rank_all[mv_rank_all <= 800].index
 
-        def get_cs_series(panel_df: pd.DataFrame) -> pd.Series:
-            return panel_df.loc[tdt]
+        def get_cs_series(panel_df: pd.DataFrame, _tdt: pd.Timestamp = tdt) -> pd.Series:
+            return panel_df.loc[_tdt]
 
         s_mv = get_cs_series(panels["circ_mv"])
         s_rc = get_cs_series(panels["raw_close"])
@@ -391,13 +391,19 @@ def analyze_holdings_xray(
             peer_codes = bot800_codes
 
         # Factor comparison: 320016 holdings vs cap-matched peers AND vs Bot800
-        def cmp_factor(col_name: str, cs_s: pd.Series) -> dict[str, float]:
-            h_vals = sub[col_name].dropna()
-            p_vals = cs_s.reindex(peer_codes).dropna()
-            b_vals = cs_s.reindex(bot800_codes).dropna()
+        def cmp_factor(
+            col_name: str,
+            cs_s: pd.Series,
+            _sub: pd.DataFrame = sub,
+            _peer_codes: pd.Index = peer_codes,
+            _bot800_codes: pd.Index = bot800_codes,
+        ) -> dict[str, float]:
+            h_vals = _sub[col_name].dropna()
+            p_vals = cs_s.reindex(_peer_codes).dropna()
+            b_vals = cs_s.reindex(_bot800_codes).dropna()
             # Also compute median percentile rank of held stocks within cap-matched peers!
-            peer_rk = cs_s.reindex(peer_codes).rank(pct=True)
-            h_rk_in_peers = sub["qlib_code"].map(peer_rk).dropna()
+            peer_rk = cs_s.reindex(_peer_codes).rank(pct=True)
+            h_rk_in_peers = _sub["qlib_code"].map(peer_rk).dropna()
             return {
                 "held_med": round(float(h_vals.median()), 4) if len(h_vals) else float("nan"),
                 "peer_med": round(float(p_vals.median()), 4) if len(p_vals) else float("nan"),

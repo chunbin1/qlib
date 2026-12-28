@@ -503,13 +503,19 @@ def run_stage6_lot_sim(
             sc_sell_trades += 1
             return True
 
-        def _buy_stock(j: int, budget: float) -> bool:
+        def _buy_stock(
+            j: int,
+            budget: float,
+            _ro: np.ndarray = ro,
+            _ao: np.ndarray = ao,
+            _sc_bought_today: np.ndarray = sc_bought_today,
+        ) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, sc_buy_trades, star_lot_skips
             bud = min(budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(ro[j])
-            adj_p = float(ao[j])
+            raw_p = float(_ro[j])
+            adj_p = float(_ao[j])
             n_raw, notl, comm = calc_buy_lot_qty(
                 is_star=bool(is_star[j]),
                 budget=bud,
@@ -525,7 +531,7 @@ def run_stage6_lot_sim(
             qty_adj = float(n_raw) / eff_factor
             cash -= notl + comm
             if sc_shares[j] <= 1e-12:
-                sc_bought_today[j] = True
+                _sc_bought_today[j] = True
             sc_shares[j] += qty_adj
             day_buy_notl += notl
             total_comm_rmb += comm
@@ -533,11 +539,16 @@ def run_stage6_lot_sim(
             sc_buy_trades += 1
             return True
 
-        def _sell_etf(e_idx: int, qty_adj: float) -> bool:
+        def _sell_etf(
+            e_idx: int,
+            qty_adj: float,
+            _e_valid_open: np.ndarray = e_valid_open,
+            _e_ao: np.ndarray = e_ao,
+        ) -> bool:
             nonlocal cash, day_sell_notl, total_comm_rmb, total_slip_rmb, etf_sell_trades
-            if qty_adj <= 1e-12 or not bool(e_valid_open[e_idx]):
+            if qty_adj <= 1e-12 or not bool(_e_valid_open[e_idx]):
                 return False
-            gross_mid = qty_adj * float(e_ao[e_idx])
+            gross_mid = qty_adj * float(_e_ao[e_idx])
             fill_notl = gross_mid * (1.0 - etf_slip)
             comm = max(cfg.min_comm, fill_notl * cfg.sell_comm_rate)
             cash += fill_notl - comm
@@ -551,13 +562,20 @@ def run_stage6_lot_sim(
             etf_sell_trades += 1
             return True
 
-        def _buy_etf(e_idx: int, budget: float) -> bool:
+        def _buy_etf(
+            e_idx: int,
+            budget: float,
+            _e_valid_open: np.ndarray = e_valid_open,
+            _e_ro: np.ndarray = e_ro,
+            _e_ao: np.ndarray = e_ao,
+            _etf_bought_today: np.ndarray = etf_bought_today,
+        ) -> bool:
             nonlocal cash, day_buy_notl, total_comm_rmb, total_slip_rmb, etf_buy_trades
             bud = min(budget, cash)
-            if bud <= 1e-6 or not bool(e_valid_open[e_idx]):
+            if bud <= 1e-6 or not bool(_e_valid_open[e_idx]):
                 return False
-            raw_p = float(e_ro[e_idx])
-            adj_p = float(e_ao[e_idx])
+            raw_p = float(_e_ro[e_idx])
+            adj_p = float(_e_ao[e_idx])
             n_raw, notl, comm = calc_buy_lot_qty(
                 is_star=False,
                 budget=bud,
@@ -571,7 +589,7 @@ def run_stage6_lot_sim(
             qty_adj = float(n_raw) / eff_factor
             cash -= notl + comm
             if etf_shares[e_idx] <= 1e-12:
-                etf_bought_today[e_idx] = True
+                _etf_bought_today[e_idx] = True
             etf_shares[e_idx] += qty_adj
             day_buy_notl += notl
             total_comm_rmb += comm

@@ -257,7 +257,7 @@ def _models_need_retrain(force: bool) -> bool:
             now_dt = datetime.now(timezone.utc)
             trained_at = trained_at.astimezone(timezone.utc)
         else:
-            now_dt = datetime.now()
+            now_dt = datetime.now(timezone.utc).astimezone().replace(tzinfo=None)
         return (now_dt - trained_at) > timedelta(days=RETRAIN_MAX_DAYS)
     except Exception as exc:
         print(f"[us_apex][WARN] failed to parse trained_at timestamp; treating model as stale: {exc}", file=sys.stderr)
@@ -273,6 +273,8 @@ def _incremental_infer(*, allow_overwrite: bool = False) -> None:
 
     meta = json.loads((MODELS_DIR / "trees_meta.json").read_text(encoding="utf-8"))
     fold_start = str(meta["fold_start"])
+    train_end_raw = meta.get("train_end_date") or meta.get("train_end")
+    train_end_ts = pd.Timestamp(str(train_end_raw)).normalize() if train_end_raw else None
 
     panel = pd.read_parquet(CACHE_DIR / "us_apex_panel.parquet")
     panel["date"] = pd.to_datetime(panel["date"])
@@ -284,6 +286,18 @@ def _incremental_infer(*, allow_overwrite: bool = False) -> None:
     else:
         # Append-Only: score ONLY truly new dates > max_existing_date (and >= fold_start)
         sub_panel = panel[(panel["date"] > old_trees_max_dt) & (panel["date"] >= pd.Timestamp(fold_start))].copy()
+    if not allow_overwrite and train_end_ts is not None and not sub_panel.empty:
+        insample_dates = sorted(
+            pd.to_datetime(sub_panel.loc[sub_panel["date"].dt.normalize() <= train_end_ts, "date"])
+            .dt.strftime("%Y-%m-%d")
+            .unique()
+            .tolist()
+        )
+        if insample_dates:
+            raise RuntimeError(
+                f"Anti-backfill guard: refusing to score in-sample dates <= train_end ({train_end_ts.strftime('%Y-%m-%d')}): "
+                f"{insample_dates[:5]} (pass allow_overwrite=True only for offline rebuild)"
+            )
 
     if not sub_panel.empty:
         if "raw_vol_20d" not in sub_panel.columns or "raw_log_dv_20d" not in sub_panel.columns:
@@ -353,7 +367,7 @@ def _acquire_lock_with_wait(lock_fh, *, timeout_sec: int = LOCK_WAIT_TIMEOUT_SEC
             if time.monotonic() >= deadline:
                 raise SystemExit(
                     f"[Refresh] Another daily_refresh process holds lock >{timeout_sec}s: {LOCK_FILE}"
-                )
+                ) from None
             if not waited:
                 print(
                     f"[Refresh] Lock busy ({LOCK_FILE}), waiting up to {timeout_sec}s for peer refresh...",
@@ -559,7 +573,7 @@ def main() -> None:
                     "ts": time.time(),
                 },
             )
-            raise SystemExit(2)
+            raise SystemExit(2) from exc
     finally:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)

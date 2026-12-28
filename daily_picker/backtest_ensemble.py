@@ -9,14 +9,12 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
-import numpy as np
 import pandas as pd
 import qlib
 from qlib.backtest import backtest, executor
 from qlib.constant import REG_CN
 from qlib.contrib.evaluate import risk_analysis
 from qlib.contrib.strategy import TopkDropoutStrategy
-from qlib.data import D
 
 
 def cs_zscore(s: pd.Series) -> pd.Series:

@@ -469,9 +469,18 @@ def test_micro_recommend_defaults_data_hub_env_compat_and_require_v2(
     assert mr._resolve_v2_cache_dir(None) == tmp_path / "pref_v2_cache"
 
     # Missing v2_live_meta.json emits stderr warning (require_v2=False) and raises FileNotFoundError (require_v2=True)
+    import importlib.util
+
     from small_cap.engine import load_panels
     from small_cap.train_rolling_lgb import build_feature_dict
-    from tests.test_micro_data_updater import _make_synthetic_cache, _train_tiny_models
+
+    _mdu_path = Path(__file__).resolve().parents[2] / "tests" / "test_micro_data_updater.py"
+    _mdu_spec = importlib.util.spec_from_file_location("_root_test_micro_data_updater", _mdu_path)
+    assert _mdu_spec is not None and _mdu_spec.loader is not None
+    _mdu_mod = importlib.util.module_from_spec(_mdu_spec)
+    _mdu_spec.loader.exec_module(_mdu_mod)
+    _make_synthetic_cache = _mdu_mod._make_synthetic_cache
+    _train_tiny_models = _mdu_mod._train_tiny_models
 
     dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-11-16", periods=10)]
     _, cache_dir = _make_synthetic_cache(tmp_path / "c1", dates=dates)

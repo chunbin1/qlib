@@ -518,7 +518,7 @@ def test_pull_from_gdrive_direct_concurrent_and_integrity(tmp_path: Path) -> Non
     assert res1["ok"] is True
     assert len(res1["downloaded"]) == 2
     assert res1["skipped"] == []
-    assert sleeps == [5.0]
+    assert sleeps == [v2_cloud.DEFAULT_RATE_LIMIT_BACKOFF_SEC[0]]
     assert (dest / "features" / "fg_price_vol" / "year=2025.parquet").is_file()
 
     # Second pull skips 100% with zero HTTP requests
@@ -1089,6 +1089,114 @@ def test_gdrive_auth_preflight_env_bridging_custom_bin_and_sync_daily_decoupling
     assert cli_out["status"] == "cloud_auth_required"
     assert cli_out["auth_error"] is True
     assert "gdrive auth login" in cli_out["remediation"]
+
+
+def test_gdrive_rate_limit_cross_minute_window_recovery_and_adaptive_pacing() -> None:
+    """Verify default backoff crosses the 60s Drive API per-minute quota window and adapts request pacing."""
+    assert v2_cloud.DEFAULT_RATE_LIMIT_BACKOFF_SEC == (8.0, 20.0, 45.0, 75.0, 125.0)
+    assert sum(v2_cloud.DEFAULT_RATE_LIMIT_BACKOFF_SEC) > 60.0
+
+    # Simulate 5 consecutive 403 rateLimitExceeded errors followed by success on attempt #6
+    runner = FakeGDriveRunner(fail_first_n_rate_limit=5)
+    sleeps: list[float] = []
+    client = GDriveClient(
+        jitter_max_sec=2.0,
+        min_interval_sec=0.0,
+        runner=runner,
+        sleep_fn=sleeps.append,
+        rand_fn=lambda a, b: 1.0,
+    )
+    hits = client.search_folder("qlib_hub_v2")
+    assert hits == []
+    assert client.retry_count == 5
+    assert sleeps == [9.0, 21.0, 46.0, 76.0, 126.0]
+
+    # Verify pacing between consecutive calls and adaptive slowdown after a 403 rate-limit event
+    paced_sleeps: list[float] = []
+    runner2 = FakeGDriveRunner(fail_first_n_rate_limit=1)
+    paced_client = GDriveClient(
+        jitter_max_sec=0.0,
+        min_interval_sec=0.8,
+        mutate_interval_sec=1.2,
+        adaptive_pacing=True,
+        runner=runner2,
+        sleep_fn=paced_sleeps.append,
+    )
+    # 1st call fails with 403 -> sleeps backoff[0]=8.0 and elevates adaptive interval >= 2.0s;
+    # retry call then triggers adaptive pacing sleep before running.
+    paced_client.mkdir("sub_dir")
+    assert paced_client.retry_count == 1
+    assert paced_client._adaptive_interval_sec >= 2.0
+    assert any(s >= 8.0 for s in paced_sleeps)
+    # Subsequent call immediately after also respects elevated adaptive pacing
+    before_n = len(paced_sleeps)
+    paced_client.search_folder("sub_dir")
+    assert len(paced_sleeps) > before_n
+    assert paced_sleeps[-1] >= 1.5
+
+
+def test_push_to_gdrive_persisted_cloud_cache_zero_rpc_after_manifest_rebuild(tmp_path: Path) -> None:
+    """Verify `.cloud_pushed_manifest.json` guarantees zero RPC for unchanged shards even if manifest.json is lost."""
+    hub = _make_sample_hub(tmp_path)
+    runner = FakeGDriveRunner()
+    client = GDriveClient(min_interval_sec=0.0, jitter_max_sec=0.0, runner=runner, sleep_fn=lambda _: None)
+
+    res1 = push_to_gdrive(hub, client=client, use_lock=False)
+    assert res1["ok"] is True
+    state_path = hub / "manifests" / ".cloud_pushed_manifest.json"
+    assert state_path.is_file()
+    assert res1["cloud_state_path"] == str(state_path)
+
+    # Delete manifest.json AND rewrite a fresh manifest without gdrive IDs:
+    # persistent .cloud_pushed_manifest.json must still yield 0 gdrive RPC calls!
+    mpath = hub / "manifests" / "manifest.json"
+    mpath.unlink()
+    calls_before = len(runner.calls)
+    res_zero_rpc = push_to_gdrive(hub, client=client, use_lock=False)
+    assert res_zero_rpc["uploaded"] == []
+    assert res_zero_rpc["updated"] == []
+    assert len(res_zero_rpc["skipped_cold"]) == 3
+    assert len(res_zero_rpc["skipped_unchanged"]) == 4
+    assert len(runner.calls) == calls_before
+
+    # Modify ONLY one hot shard while wiping folder cache in manifest.json:
+    # existing gdrive_file_id must bypass folder ls/search and execute strictly 2 update RPCs (shard + manifest.json)
+    hot_rel = "features/fg_price_vol/year=2026_ytd.parquet"
+    _write_parquet(
+        hub / hot_rel,
+        pd.DataFrame(
+            {
+                "date": ["2026-01-05", "2026-12-14", "2026-12-18"],
+                "code": ["000001.SZ", "000001.SZ", "000001.SZ"],
+                "roc_5": [0.02, 0.04, 0.06],
+                "vol_20": [0.18, 0.21, 0.19],
+                "ma_bias_20": [0.01, 0.02, 0.04],
+            }
+        ),
+    )
+    m_raw = json.loads(mpath.read_text(encoding="utf-8"))
+    m_raw["gdrive"]["folders"] = {}
+    mpath.write_text(json.dumps(m_raw), encoding="utf-8")
+
+    calls_before_hot = len(runner.calls)
+    res_hot = push_to_gdrive(hub, client=client, use_lock=False)
+    hot_cmds = runner.calls[calls_before_hot:]
+    assert res_hot["uploaded"] == []
+    assert res_hot["updated"] == [hot_rel]
+    assert len(hot_cmds) == 2
+    assert all(c[:3] == ["gdrive", "mutate", "update"] for c in hot_cmds)
+
+    # Full disaster recovery: delete BOTH manifest.json and .cloud_pushed_manifest.json ->
+    # remote bootstrap adopts remote manifest.json, recreates .cloud_pushed_manifest.json, and uploads/updates 0 shards!
+    mpath.unlink()
+    state_path.unlink()
+    res_boot = push_to_gdrive(hub, client=client, use_lock=False)
+    assert res_boot["uploaded"] == []
+    assert res_boot["updated"] == []
+    assert len(res_boot["skipped_cold"]) == 3
+    assert len(res_boot["skipped_unchanged"]) == 4
+    assert state_path.is_file()
+
 
 
 

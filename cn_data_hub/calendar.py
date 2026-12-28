@@ -60,7 +60,10 @@ def confirm_trading_days(chain: "ProviderChain", start: str, end: str, target: s
     if target <= end and target >= start and target not in days:
         try:
             snap: Any = chain.snapshots(["SH000300"]).get("SH000300")
-        except Exception:  # noqa: BLE001 - confirmation is best-effort
+        except Exception as exc:  # noqa: BLE001 - confirmation is best-effort
+            import sys
+
+            print(f"[cn_data_hub][WARN] SH000300 post-close snapshot probe failed: {exc}", file=sys.stderr)
             snap = None
         if (
             snap is not None

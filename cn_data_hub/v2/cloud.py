@@ -5,7 +5,8 @@ Design highlights:
 - Cold shards (``year=2019..2025.parquet``) upload ONCE (SHA256 match -> 0ms skip);
   daily runs only ``gdrive mutate update`` hot shards (``year=YYYY_ytd.parquet`` &
   mutable ledgers) plus ``manifests/manifest.json``.
-- Built-in rate-limit exponential backoff + jitter (``5s, 15s, 35s, 65s``) for bare
+- Built-in rate-limit exponential backoff + jitter (``8s, 20s, 45s, 75s, 125s``) plus
+  request pacing & persistent local push cache (``.cloud_pushed_manifest.json``) for bare
   ``gdrive`` CLI calls against shared GCP project quota (``403 rateLimitExceeded``).
 - Hard security guardrails: NEVER runs ``gdrive mutate share`` / ``trash`` /
   ``empty-trash``, NEVER logs ``COLAB_TOKEN`` or ``GDRIVE_ACCESS_TOKEN``, and NEVER
@@ -67,10 +68,14 @@ DEFAULT_HUB_ROOT = Path(
     os.environ.get("CN_DATA_HUB_V2_ROOT", str(_CONTRACT_HUB_ROOT))
 ).expanduser()
 DEFAULT_MANIFEST_REL = Path("manifests") / "manifest.json"
+DEFAULT_CLOUD_STATE_REL = Path("manifests") / ".cloud_pushed_manifest.json"
 DEFAULT_GDRIVE_FOLDER = DEFAULT_GDRIVE_FOLDER_NAME
 DEFAULT_COLAB_SCRATCH_DIR = "/mnt/local-scratch/hub_v2"
 FALLBACK_COLAB_DIR = "/content/hub_v2"
-DEFAULT_RATE_LIMIT_BACKOFF_SEC: tuple[float, ...] = (5.0, 15.0, 35.0, 65.0)
+DEFAULT_RATE_LIMIT_BACKOFF_SEC: tuple[float, ...] = (8.0, 20.0, 45.0, 75.0, 125.0)
+DEFAULT_GDRIVE_MIN_INTERVAL_SEC: float = 0.8
+DEFAULT_GDRIVE_MUTATE_INTERVAL_SEC: float = 1.2
+DEFAULT_GDRIVE_ADAPTIVE_MAX_INTERVAL_SEC: float = 5.0
 SCAN_LAYERS: tuple[str, ...] = ("silver", "features", "features_u8")
 DEFAULT_PULL_LAYERS: tuple[str, ...] = ("silver", "features")
 TRACKED_SUFFIXES: tuple[str, ...] = (".parquet", ".json")
@@ -309,6 +314,56 @@ def manifest_path_for(hub_root: Path | str, manifest_path: Path | str | None = N
     return Path(hub_root).expanduser() / DEFAULT_MANIFEST_REL
 
 
+def cloud_state_path_for(hub_root: Path | str, manifest_path: Path | str | None = None) -> Path:
+    """Return local persistent cloud push state cache path sibling to ``manifest.json``."""
+    mpath = manifest_path_for(hub_root, manifest_path)
+    return mpath.parent / DEFAULT_CLOUD_STATE_REL.name
+
+
+def load_cloud_pushed_state(state_path: Path | str) -> dict[str, Any]:
+    """Load persisted local Google Drive push state cache (returns empty dict if absent)."""
+    p = Path(state_path).expanduser()
+    if not p.is_file():
+        return {}
+    loaded = load_json(p, default={})
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def save_cloud_pushed_state(manifest: dict[str, Any], state_path: Path | str) -> Path:
+    """Atomically persist Drive file IDs, synced SHA-256 hashes, and folder cache."""
+    p = Path(state_path).expanduser()
+    gdrive_meta = manifest.get("gdrive") if isinstance(manifest.get("gdrive"), dict) else {}
+    pushed_shards: dict[str, dict[str, Any]] = {}
+    for entry in manifest.get("shards", []):
+        if not isinstance(entry, dict):
+            continue
+        rel_path = str(entry.get("rel_path") or "").strip()
+        fid = entry.get("gdrive_file_id")
+        gsha = entry.get("gdrive_sha256")
+        if rel_path and (fid or gsha):
+            pushed_shards[rel_path] = {
+                "gdrive_file_id": fid,
+                "gdrive_sha256": gsha,
+                "gdrive_updated_at": entry.get("gdrive_updated_at"),
+                "size_bytes": entry.get("size_bytes"),
+                "cold_or_hot": entry.get("cold_or_hot"),
+            }
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gdrive": {
+            "folder_name": gdrive_meta.get("folder_name") or manifest.get("gdrive_folder_name"),
+            "root_folder_id": gdrive_meta.get("root_folder_id") or manifest.get("gdrive_folder_id"),
+            "manifest_file_id": gdrive_meta.get("manifest_file_id"),
+            "manifest_sha256_synced": gdrive_meta.get("manifest_sha256_synced"),
+            "folders": dict(gdrive_meta.get("folders") or {}),
+        },
+        "shards": pushed_shards,
+    }
+    save_json_atomic(p, payload, indent=2)
+    return p
+
+
 def load_manifest(manifest_path: Path | str) -> dict[str, Any]:
     """Load an existing manifest JSON; raises FileNotFoundError if missing."""
     p = Path(manifest_path).expanduser()
@@ -346,13 +401,54 @@ def build_manifest(
 
     existing: dict[str, Any] = {}
     existing_by_path: dict[str, dict[str, Any]] = {}
-    if preserve_existing and mpath.is_file():
-        loaded = load_json(mpath, default={})
-        if isinstance(loaded, dict):
-            existing = loaded
-            for item in loaded.get("shards", []):
-                if isinstance(item, dict) and item.get("rel_path"):
-                    existing_by_path[str(item["rel_path"])] = item
+    if preserve_existing:
+        state_data = load_cloud_pushed_state(cloud_state_path_for(root, mpath))
+        if isinstance(state_data, dict) and state_data:
+            state_shards = state_data.get("shards")
+            if isinstance(state_shards, dict):
+                for rp, info in state_shards.items():
+                    if isinstance(info, dict) and rp:
+                        existing_by_path[str(rp)] = dict(info)
+            state_gdrive = state_data.get("gdrive")
+            if isinstance(state_gdrive, dict):
+                existing["gdrive"] = dict(state_gdrive)
+                if state_gdrive.get("folder_name"):
+                    existing["gdrive_folder_name"] = state_gdrive["folder_name"]
+                if state_gdrive.get("root_folder_id"):
+                    existing["gdrive_folder_id"] = state_gdrive["root_folder_id"]
+
+        if mpath.is_file():
+            loaded = load_json(mpath, default={})
+            if isinstance(loaded, dict):
+                prev_gdrive = dict(existing.get("gdrive") or {})
+                loaded_gdrive = loaded.get("gdrive") if isinstance(loaded.get("gdrive"), dict) else {}
+                merged_folders = dict(prev_gdrive.get("folders") or {})
+                merged_folders.update(dict(loaded_gdrive.get("folders") or {}))
+                merged_gdrive = {
+                    "folder_name": loaded_gdrive.get("folder_name") or prev_gdrive.get("folder_name"),
+                    "root_folder_id": loaded_gdrive.get("root_folder_id") or prev_gdrive.get("root_folder_id"),
+                    "manifest_file_id": loaded_gdrive.get("manifest_file_id") or prev_gdrive.get("manifest_file_id"),
+                    "manifest_sha256_synced": (
+                        loaded_gdrive.get("manifest_sha256_synced")
+                        or prev_gdrive.get("manifest_sha256_synced")
+                    ),
+                    "folders": merged_folders,
+                }
+                existing = dict(loaded)
+                existing["gdrive"] = merged_gdrive
+                for item in loaded.get("shards", []):
+                    if isinstance(item, dict) and item.get("rel_path"):
+                        rp = str(item["rel_path"])
+                        cached_item = existing_by_path.get(rp, {})
+                        merged_item = dict(cached_item)
+                        merged_item.update(item)
+                        if not merged_item.get("gdrive_file_id") and cached_item.get("gdrive_file_id"):
+                            merged_item["gdrive_file_id"] = cached_item["gdrive_file_id"]
+                        if not merged_item.get("gdrive_sha256") and cached_item.get("gdrive_sha256"):
+                            merged_item["gdrive_sha256"] = cached_item["gdrive_sha256"]
+                        if not merged_item.get("gdrive_updated_at") and cached_item.get("gdrive_updated_at"):
+                            merged_item["gdrive_updated_at"] = cached_item["gdrive_updated_at"]
+                        existing_by_path[rp] = merged_item
 
     eff_hot_year = default_hot_year(root) if hot_year is None else int(hot_year)
     files = discover_hub_files(root)
@@ -756,8 +852,10 @@ class GDriveClient:
         gdrive_bin: str | Path | None = None,
         env: Mapping[str, str] | None = None,
         backoff_schedule: Sequence[float] = DEFAULT_RATE_LIMIT_BACKOFF_SEC,
-        jitter_max_sec: float = 3.0,
-        min_interval_sec: float = 0.2,
+        jitter_max_sec: float = 5.0,
+        min_interval_sec: float = DEFAULT_GDRIVE_MIN_INTERVAL_SEC,
+        mutate_interval_sec: float | None = None,
+        adaptive_pacing: bool = True,
         timeout_sec: int = 600,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -767,6 +865,13 @@ class GDriveClient:
         self.backoff_schedule = tuple(float(x) for x in backoff_schedule)
         self.jitter_max_sec = float(jitter_max_sec)
         self.min_interval_sec = float(min_interval_sec)
+        if mutate_interval_sec is not None:
+            self.mutate_interval_sec = float(mutate_interval_sec)
+        elif self.min_interval_sec > 0:
+            self.mutate_interval_sec = max(self.min_interval_sec, DEFAULT_GDRIVE_MUTATE_INTERVAL_SEC)
+        else:
+            self.mutate_interval_sec = 0.0
+        self.adaptive_pacing = bool(adaptive_pacing)
         self.timeout_sec = int(timeout_sec)
         self._explicit_gdrive_bin = gdrive_bin
         self._explicit_env = dict(env) if env is not None else None
@@ -776,6 +881,7 @@ class GDriveClient:
         self._rand = rand_fn
         self._log = log_fn
         self._last_call_monotonic: float = 0.0
+        self._adaptive_interval_sec: float = 0.0
         self.retry_count: int = 0
         self.call_count: int = 0
 
@@ -820,11 +926,14 @@ class GDriveClient:
 
         max_attempts = len(self.backoff_schedule) + 1
         last_err = ""
+        is_mutate = args[0] == "mutate"
+        req_interval = self.mutate_interval_sec if is_mutate else self.min_interval_sec
         for attempt in range(max_attempts):
-            if self.min_interval_sec > 0 and self._last_call_monotonic > 0:
+            eff_interval = max(req_interval, self._adaptive_interval_sec)
+            if eff_interval > 0 and self._last_call_monotonic > 0:
                 elapsed = time.monotonic() - self._last_call_monotonic
-                if elapsed < self.min_interval_sec:
-                    self._sleep(self.min_interval_sec - elapsed)
+                if elapsed < eff_interval:
+                    self._sleep(eff_interval - elapsed)
 
             self.call_count += 1
             self._last_call_monotonic = time.monotonic()
@@ -880,6 +989,11 @@ class GDriveClient:
                 raise GDriveAuthError(f"gdrive authentication error: {last_err}")
 
             if is_rate_limit_or_transient(last_err):
+                if self.adaptive_pacing and req_interval > 0:
+                    self._adaptive_interval_sec = min(
+                        DEFAULT_GDRIVE_ADAPTIVE_MAX_INTERVAL_SEC,
+                        max(self._adaptive_interval_sec * 1.5, req_interval * 1.5, 2.0),
+                    )
                 if attempt < len(self.backoff_schedule):
                     base_wait = self.backoff_schedule[attempt]
                     jitter = self._rand(0.0, self.jitter_max_sec) if self.jitter_max_sec > 0 else 0.0
@@ -1036,6 +1150,7 @@ def push_to_gdrive(
     t0 = time.monotonic()
     root = Path(hub_root).expanduser().resolve()
     mpath = manifest_path_for(root, manifest_path)
+    state_path = cloud_state_path_for(root, mpath)
     drv = client or GDriveClient(log_fn=log_fn)
 
     def _run_locked() -> dict[str, Any]:
@@ -1155,12 +1270,16 @@ def push_to_gdrive(
                     skipped_unchanged.append(str(entry["rel_path"]))
 
         if not pending and not manifest_needs_sync:
+            if not dry_run and not state_path.is_file() and any(e.get("gdrive_file_id") for e in manifest["shards"]):
+                save_cloud_pushed_state(manifest, state_path)
             return {
                 "ok": True,
                 "dry_run": dry_run,
                 "folder_name": folder_name,
                 "root_folder_id": gdrive_meta.get("root_folder_id"),
+                "manifest_file_id": gdrive_meta.get("manifest_file_id"),
                 "manifest_path": str(mpath),
+                "cloud_state_path": str(state_path),
                 "manifest_sha256": manifest.get("manifest_sha256"),
                 "uploaded": uploaded,
                 "updated": updated,
@@ -1173,10 +1292,20 @@ def push_to_gdrive(
                 "elapsed_sec": round(time.monotonic() - t0, 3),
             }
 
-        root_id = _ensure_root_folder()
+        has_any_local_ids = any(e.get("gdrive_file_id") for e in manifest["shards"])
+        needs_root_lookup = (
+            (not dry_run and not has_any_local_ids)
+            or any(not e.get("gdrive_file_id") for e in pending)
+            or ((manifest_needs_sync or bool(pending)) and not gdrive_meta.get("manifest_file_id"))
+        )
+        root_id: str | None = str(gdrive_meta["root_folder_id"]) if gdrive_meta.get("root_folder_id") else None
+        if needs_root_lookup and not root_id:
+            root_id = _ensure_root_folder()
 
         # Bootstrap remote manifest.json once if we have no local gdrive_file_ids yet
-        if not dry_run and not any(e.get("gdrive_file_id") for e in manifest["shards"]):
+        if not dry_run and not has_any_local_ids:
+            if not root_id:
+                root_id = _ensure_root_folder()
             try:
                 root_children = _list_children(root_id)
                 m_folder = root_children.get("manifests")
@@ -1191,6 +1320,11 @@ def push_to_gdrive(
                             tmp_m = Path(td) / "remote_manifest.json"
                             drv.download(str(m_file["id"]), tmp_m)
                             remote_m = load_json(tmp_m, default={})
+                            remote_gdrive = remote_m.get("gdrive") if isinstance(remote_m.get("gdrive"), dict) else {}
+                            if isinstance(remote_gdrive.get("folders"), dict):
+                                for k_f, v_f in remote_gdrive["folders"].items():
+                                    if k_f and v_f:
+                                        folder_cache.setdefault(str(k_f), str(v_f))
                             remote_by_path = {
                                 str(s["rel_path"]): s
                                 for s in remote_m.get("shards", [])
@@ -1202,6 +1336,11 @@ def push_to_gdrive(
                                     entry["gdrive_file_id"] = rem["gdrive_file_id"]
                                     entry["gdrive_sha256"] = rem.get("gdrive_sha256")
                                     entry["gdrive_updated_at"] = rem.get("gdrive_updated_at")
+                            gdrive_meta["folders"] = dict(folder_cache)
+                            if remote_m.get("manifest_sha256") == manifest.get("manifest_sha256"):
+                                gdrive_meta["manifest_sha256_synced"] = manifest.get("manifest_sha256")
+                            save_manifest(manifest, mpath)
+                            save_cloud_pushed_state(manifest, state_path)
                             # Recompute skipped vs pending after adopting remote IDs
                             uploaded.clear()
                             updated.clear()
@@ -1218,6 +1357,12 @@ def push_to_gdrive(
                                         skipped_unchanged.append(str(entry["rel_path"]))
                                 else:
                                     pending.append(entry)
+                            manifest_needs_sync = (
+                                force
+                                or not gdrive_meta.get("manifest_file_id")
+                                or gdrive_meta.get("manifest_sha256_synced") != manifest.get("manifest_sha256")
+                                or bool(pending)
+                            )
             except Exception as exc:
                 if log_fn:
                     log_fn(f"[gdrive] remote manifest bootstrap skipped: {exc}")
@@ -1225,17 +1370,21 @@ def push_to_gdrive(
         for entry in pending:
             rel_path = str(entry["rel_path"])
             local_fp = root / rel_path
-            parent_rel = Path(rel_path).parent.as_posix()
-            if parent_rel == ".":
-                parent_rel = ""
-            parent_id = _ensure_rel_folder(parent_rel, root_id)
-
             existing_file_id = entry.get("gdrive_file_id")
-            if not existing_file_id and not dry_run:
-                children = _list_children(parent_id)
-                match = children.get(local_fp.name)
-                if match and not _is_folder_item(match) and match.get("id"):
-                    existing_file_id = str(match["id"])
+            parent_id: str | None = None
+
+            if not existing_file_id:
+                parent_rel = Path(rel_path).parent.as_posix()
+                if parent_rel == ".":
+                    parent_rel = ""
+                if not root_id:
+                    root_id = _ensure_root_folder()
+                parent_id = _ensure_rel_folder(parent_rel, root_id)
+                if not dry_run:
+                    children = _list_children(parent_id)
+                    match = children.get(local_fp.name)
+                    if match and not _is_folder_item(match) and match.get("id"):
+                        existing_file_id = str(match["id"])
 
             if dry_run:
                 if existing_file_id:
@@ -1253,6 +1402,7 @@ def push_to_gdrive(
                 fid = drv.update(str(existing_file_id), local_fp)
                 updated.append(rel_path)
             else:
+                assert parent_id is not None
                 if log_fn:
                     log_fn(
                         f"[gdrive] upload {rel_path} ({entry['size_bytes'] / 1e6:.2f} MB, {entry['cold_or_hot']})"
@@ -1271,12 +1421,12 @@ def push_to_gdrive(
             )
             bytes_transferred += int(entry["size_bytes"])
             gdrive_meta["folders"] = dict(folder_cache)
-            # Atomic checkpoint after each shard upload/update
+            # Atomic checkpoint after each shard upload/update (manifest + persistent cloud cache)
             save_manifest(manifest, mpath)
+            save_cloud_pushed_state(manifest, state_path)
 
         # Upload/update manifest.json into qlib_hub_v2/manifests/manifest.json
         if manifest_needs_sync or uploaded or updated:
-            manifests_folder_id = _ensure_rel_folder("manifests", root_id)
             if not dry_run:
                 gdrive_meta["folders"] = dict(folder_cache)
                 gdrive_meta["manifest_sha256_synced"] = manifest.get("manifest_sha256")
@@ -1284,21 +1434,32 @@ def push_to_gdrive(
 
                 m_file_id = gdrive_meta.get("manifest_file_id")
                 if not m_file_id:
+                    if not root_id:
+                        root_id = _ensure_root_folder()
+                    manifests_folder_id = _ensure_rel_folder("manifests", root_id)
                     m_children = _list_children(manifests_folder_id)
                     m_hit = m_children.get("manifest.json")
                     if m_hit and not _is_folder_item(m_hit) and m_hit.get("id"):
                         m_file_id = str(m_hit["id"])
-
-                if m_file_id:
+                    if m_file_id:
+                        m_file_id = drv.update(
+                            str(m_file_id), mpath, mime_type="application/json"
+                        )
+                    else:
+                        m_file_id = drv.upload(
+                            mpath, parent_id=manifests_folder_id, mime_type="application/json"
+                        )
+                else:
                     m_file_id = drv.update(
                         str(m_file_id), mpath, mime_type="application/json"
                     )
-                else:
-                    m_file_id = drv.upload(
-                        mpath, parent_id=manifests_folder_id, mime_type="application/json"
-                    )
                 gdrive_meta["manifest_file_id"] = m_file_id
                 save_manifest(manifest, mpath)
+                save_cloud_pushed_state(manifest, state_path)
+            elif not gdrive_meta.get("manifest_file_id"):
+                if not root_id:
+                    root_id = _ensure_root_folder()
+                _ensure_rel_folder("manifests", root_id)
 
         return {
             "ok": True,
@@ -1307,6 +1468,7 @@ def push_to_gdrive(
             "root_folder_id": gdrive_meta.get("root_folder_id"),
             "manifest_file_id": gdrive_meta.get("manifest_file_id"),
             "manifest_path": str(mpath),
+            "cloud_state_path": str(state_path),
             "manifest_sha256": manifest.get("manifest_sha256"),
             "uploaded": uploaded,
             "updated": updated,
@@ -1823,7 +1985,7 @@ except Exception:
 _tok = base64.b64decode({token_b64!r}).decode("utf-8")
 _shards = {json.dumps(slim_shards)}
 _force = {bool(force)!r}
-_backoff = (5.0, 15.0, 35.0, 65.0)
+_backoff = {DEFAULT_RATE_LIMIT_BACKOFF_SEC!r}
 
 def _sha(path):
     h = hashlib.sha256()

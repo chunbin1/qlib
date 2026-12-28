@@ -1889,11 +1889,16 @@ def run_cash_lot_backtest(
         pre_nav = cash + def_val + pre_eq_val
 
         # Helper to execute a stock sell
-        def _exec_sell(j: int, qty_adj: float) -> bool:
+        def _exec_sell(
+            j: int,
+            qty_adj: float,
+            _d_adj: np.ndarray = d_adj,
+            _hold_days: np.ndarray = hold_days,
+        ) -> bool:
             nonlocal cash, day_sell_notional, total_comm_rmb, total_stamp_rmb, total_slip_rmb, sell_trades
             if qty_adj <= 1e-12:
                 return False
-            px_j = float(d_adj[j])
+            px_j = float(_d_adj[j])
             gross_mid = qty_adj * px_j
             fill_notional = gross_mid * (1.0 - slip_oneway)
             comm = max(cfg.min_comm, fill_notional * cfg.sell_comm_rate)
@@ -1902,7 +1907,7 @@ def run_cash_lot_backtest(
             adj_shares[j] -= qty_adj
             if adj_shares[j] <= 1e-12:
                 adj_shares[j] = 0.0
-                hold_days[j] = 0
+                _hold_days[j] = 0
             day_sell_notional += fill_notional
             total_comm_rmb += comm
             total_stamp_rmb += stamp
@@ -1911,13 +1916,19 @@ def run_cash_lot_backtest(
             return True
 
         # Helper to execute a stock buy (with exact integer-lot sizing)
-        def _exec_buy(j: int, slot_budget: float) -> bool:
+        def _exec_buy(
+            j: int,
+            slot_budget: float,
+            _d_raw: np.ndarray = d_raw,
+            _d_adj: np.ndarray = d_adj,
+            _bought_today: np.ndarray = bought_today,
+        ) -> bool:
             nonlocal cash, day_buy_notional, total_comm_rmb, total_slip_rmb, buy_trades, star_lot_skips, main_lot_skips
             bud = min(slot_budget, cash)
             if bud <= 1e-6:
                 return False
-            raw_p = float(d_raw[j])
-            adj_p = float(d_adj[j])
+            raw_p = float(_d_raw[j])
+            adj_p = float(_d_adj[j])
             unit_raw_fill = raw_p * (1.0 + slip_oneway)
             n_raw, notional, comm = calc_buy_lot_order(
                 code=codes[j],
@@ -1936,7 +1947,7 @@ def run_cash_lot_backtest(
             qty_adj = float(n_raw) / eff_factor
             cash -= notional + comm
             if adj_shares[j] <= 1e-12:
-                bought_today[j] = True
+                _bought_today[j] = True
             adj_shares[j] += qty_adj
             day_buy_notional += notional
             total_comm_rmb += comm

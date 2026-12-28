@@ -19,7 +19,6 @@ import pandas as pd
 import qlib
 from qlib.constant import REG_CN
 from qlib.contrib.evaluate import risk_analysis
-from qlib.data import D
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backtest_star_v3 as v3

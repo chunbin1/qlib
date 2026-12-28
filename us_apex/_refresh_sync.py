@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from datetime import date, datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +121,8 @@ def _verify_signal_freshness(
     if trees_p.is_file() and drop_lim < 1.0:
         try:
             t_df = pd.read_parquet(trees_p, columns=["date", "symbol"])
-        except Exception:
+        except Exception as exc:
+            print(f"[us_apex][WARN] failed reading {trees_p.name} for coverage check: {exc}", file=sys.stderr)
             t_df = None
         if t_df is not None and not t_df.empty and "symbol" in t_df.columns:
             d_str = pd.to_datetime(t_df["date"]).dt.strftime("%Y-%m-%d")
@@ -153,7 +154,8 @@ def _verify_signal_freshness(
                     oiv_mx = pd.to_datetime(oiv_dates).max()
                     if not pd.isna(oiv_mx):
                         oiv_latest = oiv_mx.strftime("%Y-%m-%d")
-            except Exception:
+            except Exception as exc:
+                print(f"[us_apex][WARN] failed reading {oiv_p.name} freshness: {exc}", file=sys.stderr)
                 oiv_latest = None
         if oiv_latest is None or oiv_latest < exp_d:
             warn_msg = (
@@ -193,7 +195,7 @@ def _sync_recent_news(months_back: int = 2) -> None:
     if not CBQ_PYTHON.is_file():
         print(f"[Refresh] Skip news sync: {CBQ_PYTHON} not found", flush=True)
         return
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     y, m = now.year, now.month
     for _ in range(max(0, months_back - 1)):
         m -= 1
@@ -207,7 +209,7 @@ def _sync_recent_news(months_back: int = 2) -> None:
         f"print('news_data.ensure:', news_data.ensure(first='{first_ym}', stale=timedelta(0)))"
     )
     print(f"[Refresh] Syncing Benzinga news since {first_ym}...", flush=True)
-    subprocess.run([str(CBQ_PYTHON), "-c", code], cwd=str(CBQ_ROOT), env=_env(), check=True)
+    subprocess.run([str(CBQ_PYTHON), "-c", code], cwd=str(CBQ_ROOT), env=_env(), check=True, timeout=300)
 
 
 def _cache_ready_for(
@@ -648,23 +650,39 @@ def _sync_recent_daily_bars(expected_date: str, *, allow_stale: bool = False) ->
     )
     print(f"[Refresh] Syncing IB daily bars for expected_date={expected_date}...", flush=True)
     t_sync = time.time()
+    proc_rc = -1
+    summary: dict[str, Any] | None = None
     try:
-        proc = subprocess.run([str(CBQ_PYTHON), "-c", code], cwd=str(CBQ_ROOT), env=_env(), check=False)
-        summary: dict[str, Any] | None = None
+        try:
+            proc = subprocess.run(
+                [str(CBQ_PYTHON), "-c", code],
+                cwd=str(CBQ_ROOT),
+                env=_env(),
+                check=False,
+                timeout=1800,
+            )
+            proc_rc = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            msg = f"[ERROR] daily_bars_sync 子进程超时 (>1800s): {exc}"
+            print(msg, file=sys.stderr, flush=True)
+            if not allow_stale:
+                raise StaleSignalError(msg, transient_ib=True) from exc
+            return None
         if summary_file.is_file():
             try:
                 loaded = json.loads(summary_file.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     summary = loaded
-            except Exception:
+            except (OSError, ValueError) as exc:
+                print(f"[us_apex][WARN] failed parsing daily_bars_sync summary JSON: {exc}", file=sys.stderr)
                 summary = None
     finally:
         summary_file.unlink(missing_ok=True)
 
-    print(f"[Refresh] daily_bars_sync elapsed {time.time() - t_sync:.1f}s (rc={proc.returncode})", flush=True)
-    if proc.returncode != 0 or summary is None:
+    print(f"[Refresh] daily_bars_sync elapsed {time.time() - t_sync:.1f}s (rc={proc_rc})", flush=True)
+    if proc_rc != 0 or summary is None:
         msg = (
-            f"[ERROR] daily_bars_sync 子进程异常（rc={proc.returncode}, has_summary={summary is not None}），"
+            f"[ERROR] daily_bars_sync 子进程异常（rc={proc_rc}, has_summary={summary is not None}），"
             "日线状态未知，拒绝静默继续"
         )
         print(msg, file=sys.stderr, flush=True)

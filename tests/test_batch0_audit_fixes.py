@@ -377,6 +377,34 @@ def test_us_supercore_stage5_trend_features_and_stale_pdyn_fail_closed(tmp_path:
         )
 
 
+def test_us_apex_incremental_infer_blocks_insample_backfill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`us_apex.daily_refresh._incremental_infer` must reject scoring dates <= train_end_date unless allow_overwrite=True."""
+    import us_apex.daily_refresh as dr
+
+    cache_dir = tmp_path / "cache"
+    models_dir = tmp_path / "models"
+    cache_dir.mkdir()
+    models_dir.mkdir()
+    monkeypatch.setattr(dr, "CACHE_DIR", cache_dir)
+    monkeypatch.setattr(dr, "MODELS_DIR", models_dir)
+
+    (models_dir / "trees_meta.json").write_text(
+        json.dumps({"fold_start": "2026-06-01", "train_end_date": "2026-06-15"}),
+        encoding="utf-8",
+    )
+    pd.DataFrame(
+        {"date": [pd.Timestamp("2026-06-10"), pd.Timestamp("2026-06-20")], "symbol": ["AAPL", "AAPL"]}
+    ).to_parquet(cache_dir / "us_apex_panel.parquet", index=False)
+    pd.DataFrame(columns=["date", "symbol", "pred_lgb_mono", "pred_cat_mono"]).to_parquet(
+        cache_dir / "pred_monotone_trees.parquet", index=False
+    )
+
+    with pytest.raises(RuntimeError, match="Anti-backfill guard"):
+        dr._incremental_infer(allow_overwrite=False)
+
+
 def test_us_apex_180_day_auto_retrain_bomb_disarmed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     apex_mod = _load_mod("us_apex_daily_refresh_test", REPO_ROOT / "us_apex" / "daily_refresh.py")
     models_dir = tmp_path / "models"

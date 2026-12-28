@@ -1,6 +1,6 @@
 # 新数据底座（cn_data_hub v2）上的策略复现与收敛报告（Stage 2）
 
-> 审阅人：`@hub-verifier`。上游审计：[AUDIT_REPORT.md](file:///Users/lee/.gemini/antigravity/worktrees/qlib/new_data_base_strategy/cn_data_hub/v2/AUDIT_REPORT.md)（Stage 1：PASS_WITH_NOTES）
+> 审阅人：`@hub-verifier`。上游审计：[AUDIT_REPORT.md](../../cn_data_hub/v2/AUDIT_REPORT.md)（Stage 1：PASS_WITH_NOTES）
 > 目标：让今晚 `@verifier` 已审过的高价值策略**只从 `~/.qlib/hub_v2/` 通过 `cn_data_hub.v2.query.HubStore` 读取输入**，并在 `25w/50w` 整手、`1x/2x` 滑点下验证与 legacy 数据跑出的回测是否一致。
 > 每个作者只在自己的目录新增 `hub_v2_loader.py` + `verify_hub_v2_parity.py`，没有改动 `cn_data_hub/`，也没有改动 legacy 数据目录（审阅人快照复核：0 改动）。
 

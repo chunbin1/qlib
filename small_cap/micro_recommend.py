@@ -67,10 +67,9 @@ def load_stock_names(
             elif raw.startswith(("0", "3")):
                 mapping[f"SZ{raw}"] = nm
         if mapping:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-            tmp.write_text(json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, path)
+            from cn_data_hub import io as hub_io
+
+            hub_io.write_text_atomic(path, json.dumps(mapping, ensure_ascii=False, indent=2) + "\n")
             return mapping
     except Exception as exc:
         print(f"[WARN] failed to fetch stock names from akshare: {exc}", file=sys.stderr)
@@ -395,9 +394,11 @@ def generate_micro_picks(
             }
         )
 
+    from cn_data_hub import io as hub_io
+
     df_out = pd.DataFrame(rows)
     csv_path = out_dir / f"picks_{date_str}.csv"
-    df_out.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    hub_io.write_csv_atomic(csv_path, df_out, index=False, encoding="utf-8-sig")
 
     model_meta: dict[str, Any] = {}
     meta_file = mdir / "model_meta.json"
@@ -421,7 +422,7 @@ def generate_micro_picks(
         "update_info": update_info,
     }
     meta_path = out_dir / f"picks_{date_str}.meta.json"
-    meta_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    hub_io.write_text_atomic(meta_path, json.dumps(meta_payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
 
     ma60_txt = f"{ma60_val:.3f}" if np.isfinite(ma60_val) else "N/A"
     ma120_txt = f"{ma120_val:.3f}" if np.isfinite(ma120_val) else "N/A"
@@ -432,7 +433,7 @@ def generate_micro_picks(
         f"- 安全底400池数量：{len(df_out)} 只",
     ]
     md_path = out_dir / f"picks_{date_str}.md"
-    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    hub_io.write_text_atomic(md_path, "\n".join(md_lines) + "\n")
     print(f"[micro_recommend] Saved {csv_path}, {meta_path}, {md_path}", flush=True)
 
     if mirror_main:

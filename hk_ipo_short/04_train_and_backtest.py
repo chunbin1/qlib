@@ -60,7 +60,9 @@ LIVE_SHORT_EXPORT_N = 30       # Export Top-30 short candidates for IB SLB inven
 
 
 def load_from_qlib(as_of: str | None = None):
-    end_dt = as_of or datetime.date.today().isoformat()
+    from zoneinfo import ZoneInfo
+
+    end_dt = as_of or datetime.datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat()
     qlib.init(provider_uri=QLIB_URI, kernels=1)
     instruments = D.instruments("hk_ipo_all")
     raw_fields = [f"${c}" for c in FEATURES + ["close", "high", "turnover_20d_hkd", "is_food18", "is_traded"]]
@@ -811,8 +813,14 @@ def generate_live_signals(df):
 
 
 def main():
+    from zoneinfo import ZoneInfo
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("--as-of", default=datetime.date.today().isoformat(), help="As-of date YYYY-MM-DD")
+    parser.add_argument(
+        "--as-of",
+        default=datetime.datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat(),
+        help="As-of date YYYY-MM-DD",
+    )
     args = parser.parse_args()
 
     print("Loading Qlib binary dataset from:", QLIB_URI)
@@ -832,7 +840,7 @@ def main():
         ("pred_tab_v2", "V2 Tabular Dual-Target"),
     ]:
         daily_ic = oos.groupby("date").apply(
-            lambda g: spearmanr(g[col], g["fwd_excess_20d"])[0] if g[col].notna().sum() >= 10 else np.nan
+            lambda g, _c=col: spearmanr(g[_c], g["fwd_excess_20d"])[0] if g[_c].notna().sum() >= 10 else np.nan
         ).dropna()
         ic_summary[label] = {
             "mean_ic": round(daily_ic.mean(), 4),

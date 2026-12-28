@@ -39,20 +39,29 @@ from typing import Any
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
+import importlib.machinery
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if (
     "qlib" not in sys.modules
     and (REPO_ROOT / "qlib" / "data" / "_libs").is_dir()
-    and not list((REPO_ROOT / "qlib" / "data" / "_libs").glob("*.so"))
+    and not any(
+        (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+        for ext in importlib.machinery.EXTENSION_SUFFIXES
+    )
 ):
+    _wt_resolved = str(REPO_ROOT.resolve())
     _orig_sys_path = list(sys.path)
-    sys.path = [p for p in sys.path if p not in ("", ".", str(REPO_ROOT))]
+    sys.path[:] = [
+        p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+    ]
     try:
         import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
     except ImportError:
         pass
     finally:
-        sys.path = _orig_sys_path
+        sys.path[:] = _orig_sys_path
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
@@ -64,6 +73,8 @@ from cn_limit_lab._live_signals_common import (
     DEFAULT_M1_MODEL_DIR,
     DEFAULT_M1_OOF_PQ,
     DEFAULT_OUT_ROOT,
+    DEFAULT_STAGE6_AP_DIR,
+    DEFAULT_STAGE6_EXP_DIR,
     DEFAULT_STAR_MODELS_DIR,
     DEFAULT_STAR_OOF_DIR,
     ETF_CN_NAMES,
@@ -91,11 +102,14 @@ from cn_limit_lab._live_signals_io import (
     build_trades_from_daily_targets,
 )
 from cn_limit_lab._live_signals_macro_star import (
+    DEFAULT_C4_DUAL20_CFG,
     STAR_CUSTOM_FEATURES,
     _fill_star_oof_missing_dates,
     _persist_live_star_c3_preds,
     _score_live_star_boosters_from_hub,
+    build_pure_ranked_daily_signals_dual20_c4,
     build_pure_ranked_daily_signals_star,
+    export_dual20_c4_k12_supercat_etf,
     export_macro_core5_t0_etf,
     export_star_c3_k6_catalyst_etf,
 )
@@ -116,8 +130,11 @@ __all__ = [
     "DEFAULT_M1_MODEL_DIR",
     "DEFAULT_M1_OOF_PQ",
     "DEFAULT_OUT_ROOT",
+    "DEFAULT_STAGE6_AP_DIR",
+    "DEFAULT_STAGE6_EXP_DIR",
     "DEFAULT_STAR_MODELS_DIR",
     "DEFAULT_STAR_OOF_DIR",
+    "DEFAULT_C4_DUAL20_CFG",
     "ETF_CN_NAMES",
     "MICRO_DIR",
     "PICKS_CSV_COLUMNS",
@@ -139,10 +156,12 @@ __all__ = [
     "_write_strategy_outputs",
     "blend_m2_microsoft_signal",
     "build_m2_zero_ml_5m_composite",
+    "build_pure_ranked_daily_signals_dual20_c4",
     "build_pure_ranked_daily_signals_micro",
     "build_pure_ranked_daily_signals_star",
     "build_trades_from_daily_targets",
     "classify_regime_code",
+    "export_dual20_c4_k12_supercat_etf",
     "export_macro_core5_t0_etf",
     "export_micro_m1_or_r1",
     "export_star_c3_k6_catalyst_etf",
@@ -210,6 +229,11 @@ def export_strategy_signals(
             )
         elif k == "star_c3_k6_catalyst_etf":
             res = export_star_c3_k6_catalyst_etf(
+                hub_root=h_root, out_root=o_root, target_date=target_date,
+                history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
+            )
+        elif k == "dual20_c4_k12_supercat_etf":
+            res = export_dual20_c4_k12_supercat_etf(
                 hub_root=h_root, out_root=o_root, target_date=target_date,
                 history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
             )

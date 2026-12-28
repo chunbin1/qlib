@@ -271,10 +271,10 @@ def build_three_factor_target_weights(
         totals = {c: 0.3 * bz[c] + 0.3 * sz[c] + 0.4 * ez[c] for c in elig}
         ranked = sorted(elig, key=lambda c: (-totals[c], c))
 
-        def _prem_val(code_k: str) -> float:
+        def _prem_val(code_k: str, ts_cur: pd.Timestamp = ts) -> float:
             if prem_aligned is None or code_k not in prem_aligned.columns:
                 return float("nan")
-            return float(prem_aligned.at[ts, code_k])
+            return float(prem_aligned.at[ts_cur, code_k])
 
         def _buy_allowed(code_k: str) -> bool:
             pv = _prem_val(code_k)

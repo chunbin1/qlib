@@ -19,6 +19,9 @@ import sys
 import threading
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -41,7 +44,7 @@ YJBB_DIR = CACHE_DIR / "yjbb"
 PANELS_DIR = CACHE_DIR / "panels"
 
 START_DATE = "2019-01-01"
-END_DATE = os.getenv("SMALL_CAP_END_DATE") or datetime.now().strftime("%Y-%m-%d")
+END_DATE = os.getenv("SMALL_CAP_END_DATE") or datetime.now(CN_TZ).strftime("%Y-%m-%d")
 
 TX_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 TX_WINDOWS = [
@@ -237,8 +240,9 @@ def step_yjbb() -> None:
     import akshare as ak
 
     YJBB_DIR.mkdir(parents=True, exist_ok=True)
-    today_ymd = datetime.now().strftime("%Y%m%d")
-    end_yr = max(int(END_DATE[:4]), datetime.now().year)
+    now_cn = datetime.now(CN_TZ)
+    today_ymd = now_cn.strftime("%Y%m%d")
+    end_yr = max(int(END_DATE[:4]), now_cn.year)
     quarters: list[str] = []
     for yr in range(2019, end_yr + 1):
         for mmdd in ["0331", "0630", "0930", "1231"]:

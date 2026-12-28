@@ -89,11 +89,17 @@ class StaleSignalError(RuntimeError):
 
 
 def _atomic_to_parquet(df: pd.DataFrame, path: Path, *, index: bool = False) -> None:
+    import threading
+
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    df.to_parquet(tmp, index=index)
-    tmp.replace(target)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        df.to_parquet(tmp, index=index)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_write_bytes(data: bytes, path: Path) -> None:
@@ -178,7 +184,14 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _run_py(py: Path, script: Path, args: Sequence[str] = (), *, cwd: Path | None = None) -> None:
+def _run_py(
+    py: Path,
+    script: Path,
+    args: Sequence[str] = (),
+    *,
+    cwd: Path | None = None,
+    timeout: float | None = 1800.0,
+) -> None:
     cmd = [str(py), str(script), *args]
     print(f"[Refresh] Running: {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=_env(), check=True)
+    subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=_env(), check=True, timeout=timeout)

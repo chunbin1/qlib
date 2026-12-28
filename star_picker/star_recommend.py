@@ -30,6 +30,26 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 warnings.filterwarnings("ignore")
 
+import importlib.machinery
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if "qlib" not in sys.modules and not any(
+    (REPO_ROOT / "qlib" / "data" / "_libs" / f"rolling{ext}").is_file()
+    for ext in importlib.machinery.EXTENSION_SUFFIXES
+):
+    _wt_resolved = str(REPO_ROOT.resolve())
+    _saved_sys_path = list(sys.path)
+    try:
+        sys.path[:] = [
+            p for p in sys.path if p not in ("", ".") and str(Path(p).resolve()) != _wt_resolved
+        ]
+        import qlib as _preloaded_qlib  # noqa: F401
+        import qlib.data._libs.rolling as _preloaded_rolling  # noqa: F401
+    except ImportError:
+        pass
+    finally:
+        sys.path[:] = _saved_sys_path
+
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
@@ -38,7 +58,6 @@ from qlib.constant import REG_CN
 from qlib.data import D
 from qlib.utils import init_instance_by_config
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "daily_picker"))
@@ -313,7 +332,8 @@ def extend_star_rolling_preds(
     if meta_path.is_file():
         try:
             ext_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError) as exc:
+            print(f"[STAR Picks][WARN] failed reading {meta_path}: {exc}", file=sys.stderr)
             ext_meta = {}
 
     model_specs = (
@@ -803,8 +823,10 @@ def generate_picks(
         "liq50_safe_count": int(len(safe_liq50)),
         "update_info": update_info,
     }
+    from cn_data_hub import io as hub_io
+
     meta_path = out_dir / f"picks_{target_date}.meta.json"
-    meta_path.write_text(json.dumps(meta_out, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    hub_io.write_text_atomic(meta_path, json.dumps(meta_out, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
     # Brief readable Markdown report
     top20 = safe_liq30.head(20)
@@ -828,7 +850,7 @@ def generate_picks(
             f"| {idx} | {r.code} | {r.name} | {r.close:.2f} | {r.change_pct:+.2f}% | {r.amount_20d_wan:,.0f} | {r.mine_rank_pct*100:.1f}% | {r.mom60_sharpe:.3f} | {r.roc60_pct:+.1f}% |"
         )
     md_path = out_dir / f"picks_{target_date}.md"
-    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    hub_io.write_text_atomic(md_path, "\n".join(md_lines) + "\n")
 
     _out_str = str(out_dir.resolve())
     _is_tmp_out = _out_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
@@ -857,10 +879,17 @@ def generate_picks(
 
     if mirror_main:
         main_out = Path("~/code/qlib/outputs/star_picks").expanduser()
-        if main_out.parent.is_dir():
+        if main_out.parent.is_dir() and main_out.resolve() != out_dir.resolve():
             main_out.mkdir(parents=True, exist_ok=True)
             for p in (csv_path, meta_path, md_path):
-                (main_out / p.name).write_bytes(p.read_bytes())
+                dst = main_out / p.name
+                tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+                try:
+                    tmp_dst.write_bytes(p.read_bytes())
+                    os.replace(tmp_dst, dst)
+                except BaseException:
+                    tmp_dst.unlink(missing_ok=True)
+                    raise
 
     print(f"[STAR Picks] Saved {csv_path} (regime={regime}, exp={int(target_exp*100)}%, safe_liq30={len(safe_liq30)})", flush=True)
     return csv_path

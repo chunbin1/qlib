@@ -662,10 +662,10 @@ def archive_post_close_intraday_signals(
 
         ev_done = ev_df[ev_df["sym"].isin(m5_metrics)].copy().reset_index(drop=True)
         for col_k in ("raw_0940", "sh_0940_15", "sh_0940_20", "lg_0940_20", "ret_sh_exec", "ret_lg_exec"):
-            ev_done[col_k] = ev_done["sym"].map(lambda s, k=col_k: m5_metrics[s][k]).astype(np.float64)
-        ev_done["open_0940"] = ev_done["sym"].map(lambda s: m5_metrics[s]["open_0940_m5"]).astype(np.float64)
-        ev_done["entry_status"] = ev_done["sym"].map(lambda s: str(m5_metrics[s]["entry_status"]))
-        ev_done["is_unfilled"] = ev_done["sym"].map(lambda s: bool(m5_metrics[s]["is_unfilled"]))
+            ev_done[col_k] = ev_done["sym"].map(lambda s, k=col_k, m5=m5_metrics: m5[s][k]).astype(np.float64)
+        ev_done["open_0940"] = ev_done["sym"].map(lambda s, m5=m5_metrics: m5[s]["open_0940_m5"]).astype(np.float64)
+        ev_done["entry_status"] = ev_done["sym"].map(lambda s, m5=m5_metrics: str(m5[s]["entry_status"]))
+        ev_done["is_unfilled"] = ev_done["sym"].map(lambda s, m5=m5_metrics: bool(m5[s]["is_unfilled"]))
 
         # 1) 增量追加 centurion_intraday_signals.parquet (Append-Only + 严禁重训回写样本内日期)
         from us_centurion._post_close_helpers import require_columns
@@ -1116,7 +1116,7 @@ def run_post_close(
             "intraday_archive": intraday_archive,
             "error": msg,
             "elapsed_sec": round(time.time() - t0, 2),
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "updated_at": datetime.now(ZoneInfo("America/New_York")).isoformat(timespec="seconds"),
         }
         _atomic_write_text(CACHE_DIR / "live_post_close_status.json", json.dumps(stale_res, indent=2, ensure_ascii=False))
         print(msg, file=sys.stderr, flush=True)
@@ -1129,7 +1129,7 @@ def run_post_close(
         "appended_rows": appended_rows,
         "intraday_archive": intraday_archive,
         "elapsed_sec": round(time.time() - t0, 2),
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "updated_at": datetime.now(ZoneInfo("America/New_York")).isoformat(timespec="seconds"),
     }
     _atomic_write_text(CACHE_DIR / "live_post_close_status.json", json.dumps(res, indent=2, ensure_ascii=False))
     return res
@@ -1336,7 +1336,7 @@ def run_morning_0935(
             # 兼容尚未执行过新版 us_hub_v1 sync 的历史环境：仅当当前 CACHE_DIR 位于默认 us_hub_v1 内时回退读旧缓存
             try:
                 in_default_hub = CACHE_DIR.resolve().is_relative_to(DEFAULT_US_HUB_V1_DIR.resolve())
-            except Exception:
+            except OSError:
                 in_default_hub = False
             legacy_vp = DEFAULT_LEGACY_CACHE_DIR / "vanguard_preds_wf.parquet"
             if in_default_hub and legacy_vp.is_file():
@@ -1364,7 +1364,7 @@ def run_morning_0935(
                 "model_source": model_source,
                 "candidates": [],
                 "elapsed_sec": round(time.time() - t0, 2),
-                "generated_at": datetime.now().isoformat(timespec="seconds"),
+                "generated_at": datetime.now(ZoneInfo("America/New_York")).isoformat(timespec="seconds"),
             }
             payload_s = json.dumps(out, indent=2, ensure_ascii=False)
             _atomic_write_text(CACHE_DIR / mode_fn, payload_s)
@@ -1708,7 +1708,7 @@ def run_morning_0935(
         "model_source": model_source,
         "candidates": candidates,
         "elapsed_sec": round(time.time() - t0, 2),
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": datetime.now(ZoneInfo("America/New_York")).isoformat(timespec="seconds"),
     }
     payload_s = json.dumps(out, indent=2, ensure_ascii=False)
     _atomic_write_text(CACHE_DIR / mode_fn, payload_s)
@@ -1738,7 +1738,7 @@ def main() -> None:
                 res = run_post_close(as_of=args.as_of, skip_apex_refresh=bool(args.skip_apex_refresh))
                 post_close_ok = True
             except StaleSignalError:
-                raise SystemExit(2)
+                raise SystemExit(2) from None
         else:
             res = run_morning_0935(
                 as_of=args.as_of,

@@ -776,8 +776,12 @@ def evaluate_signal_table(
             if s_sub.empty:
                 continue
             by_d = s_sub.groupby(level=0, sort=False)
-            ic_ser = by_d.apply(lambda g: g["score"].corr(g[tgt], method="pearson") if len(g) >= 10 else np.nan).dropna()
-            ric_ser = by_d.apply(lambda g: g["score"].corr(g[tgt], method="spearman") if len(g) >= 10 else np.nan).dropna()
+            ic_ser = by_d.apply(
+                lambda g, _t=tgt: g["score"].corr(g[_t], method="pearson") if len(g) >= 10 else np.nan
+            ).dropna()
+            ric_ser = by_d.apply(
+                lambda g, _t=tgt: g["score"].corr(g[_t], method="spearman") if len(g) >= 10 else np.nan
+            ).dropna()
 
             ic_mean = float(ic_ser.mean()) if len(ic_ser) else float("nan")
             ric_mean = float(ric_ser.mean()) if len(ric_ser) else float("nan")
@@ -1107,7 +1111,7 @@ def main() -> None:
                 corr_matrix[m1][m2] = 1.0
             else:
                 cs_corrs = pred_oof[[m1, m2]].groupby(level=0, sort=False).apply(
-                    lambda g: g[m1].corr(g[m2], method="spearman")
+                    lambda g, _m1=m1, _m2=m2: g[_m1].corr(g[_m2], method="spearman")
                 )
                 corr_matrix[m1][m2] = round(float(cs_corrs.mean()), 4)
 

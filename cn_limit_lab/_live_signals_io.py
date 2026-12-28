@@ -203,6 +203,8 @@ def build_trades_from_daily_targets(
         stock_buy_prefix = "Bot400 低关注度纯规则安全池调入"
     elif strategy_key == "star_c3_k6_catalyst_etf":
         stock_buy_prefix = "科创C3 PIT催化模型调入"
+    elif strategy_key == "dual20_c4_k12_supercat_etf":
+        stock_buy_prefix = "双创C4 Stage6 CleanFlow+炸板否决调入"
     else:
         stock_buy_prefix = "策略信号调入"
 
@@ -597,58 +599,65 @@ def _write_strategy_outputs(
                 sc_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "stock"), 6))
                 df_e = min(1.0, round(sum(float(rows_sorted[i]["target_weight"]) for i in pos_idx if rows_sorted[i]["asset_type"] == "etf"), 6))
 
-        csv_path = out_dir / f"picks_{dt_str}.csv"
-        tmp_csv = out_dir / f".picks_{dt_str}.csv.tmp"
-        with tmp_csv.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(PICKS_CSV_COLUMNS))
-            writer.writeheader()
-            for r in rows_sorted:
-                qc = to_qlib_code(r["code"])
-                raw_score = r.get("score")
-                score_str = (
-                    f"{float(raw_score):.6f}"
-                    if (raw_score is not None and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)))
-                    else ""
-                )
-                board_lbl = str(r.get("board") or infer_cn_board_label(qc, r["asset_type"]))
-                b_elig = 1 if bool(r.get("buy_eligible", True)) else 0
-                h_safe = 1 if bool(r.get("hold_safe", True)) else 0
-                ind_id = int(r.get("industry_id", -1))
-                def_w_rel = float(r.get("def_etf_weight", 0.0))
-                def _fmt_opt_num(val: Any, digits: int) -> str:
-                    if val is None or not isinstance(val, (int, float)):
-                        return ""
-                    f = float(val)
-                    return f"{f:.{digits}f}" if math.isfinite(f) else ""
+        import threading
 
-                writer.writerow(
-                    {
-                        "code": qc,
-                        "name": names_map.get(qc, qc),
-                        "asset_type": r["asset_type"],
-                        "sleeve": r["sleeve"],
-                        "target_weight": f"{float(r['target_weight']):.6f}",
-                        "score": score_str,
-                        "rank": int(r["rank"]),
-                        "close": r["close"],
-                        "lot_size": lot_size_for_code(qc),
-                        "regime": reg_code,
-                        "stock_exposure": f"{sc_e:.4f}",
-                        "def_exposure": f"{df_e:.4f}",
-                        "board": board_lbl,
-                        "buy_eligible": b_elig,
-                        "hold_safe": h_safe,
-                        "industry_id": ind_id,
-                        "def_etf_weight": f"{def_w_rel:.6f}",
-                        "circ_mv_yi": _fmt_opt_num(r.get("circ_mv_yi"), 2),
-                        "ret_1d": _fmt_opt_num(r.get("ret_1d"), 2),
-                        "ret_5d": _fmt_opt_num(r.get("ret_5d"), 2),
-                        "amt_med20_wan": _fmt_opt_num(r.get("amt_med20_wan"), 1),
-                        "turn_20d": _fmt_opt_num(r.get("turn_20d"), 2),
-                        "mine_rank_pct": _fmt_opt_num(r.get("mine_rank_pct"), 4),
-                    }
-                )
-        os.replace(tmp_csv, csv_path)
+        csv_path = out_dir / f"picks_{dt_str}.csv"
+        tmp_csv = out_dir / f".picks_{dt_str}.{os.getpid()}.{threading.get_ident()}.csv.tmp"
+        try:
+            with tmp_csv.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(PICKS_CSV_COLUMNS))
+                writer.writeheader()
+                for r in rows_sorted:
+                    qc = to_qlib_code(r["code"])
+                    raw_score = r.get("score")
+                    score_str = (
+                        f"{float(raw_score):.6f}"
+                        if (raw_score is not None and isinstance(raw_score, (int, float)) and math.isfinite(float(raw_score)))
+                        else ""
+                    )
+                    board_lbl = str(r.get("board") or infer_cn_board_label(qc, r["asset_type"]))
+                    b_elig = 1 if bool(r.get("buy_eligible", True)) else 0
+                    h_safe = 1 if bool(r.get("hold_safe", True)) else 0
+                    ind_id = int(r.get("industry_id", -1))
+                    def_w_rel = float(r.get("def_etf_weight", 0.0))
+
+                    def _fmt_opt_num(val: Any, digits: int) -> str:
+                        if val is None or not isinstance(val, (int, float)):
+                            return ""
+                        fv = float(val)
+                        return f"{fv:.{digits}f}" if math.isfinite(fv) else ""
+
+                    writer.writerow(
+                        {
+                            "code": qc,
+                            "name": names_map.get(qc, qc),
+                            "asset_type": r["asset_type"],
+                            "sleeve": r["sleeve"],
+                            "target_weight": f"{float(r['target_weight']):.6f}",
+                            "score": score_str,
+                            "rank": int(r["rank"]),
+                            "close": r["close"],
+                            "lot_size": lot_size_for_code(qc),
+                            "regime": reg_code,
+                            "stock_exposure": f"{sc_e:.4f}",
+                            "def_exposure": f"{df_e:.4f}",
+                            "board": board_lbl,
+                            "buy_eligible": b_elig,
+                            "hold_safe": h_safe,
+                            "industry_id": ind_id,
+                            "def_etf_weight": f"{def_w_rel:.6f}",
+                            "circ_mv_yi": _fmt_opt_num(r.get("circ_mv_yi"), 2),
+                            "ret_1d": _fmt_opt_num(r.get("ret_1d"), 2),
+                            "ret_5d": _fmt_opt_num(r.get("ret_5d"), 2),
+                            "amt_med20_wan": _fmt_opt_num(r.get("amt_med20_wan"), 1),
+                            "turn_20d": _fmt_opt_num(r.get("turn_20d"), 2),
+                            "mine_rank_pct": _fmt_opt_num(r.get("mine_rank_pct"), 4),
+                        }
+                    )
+            os.replace(tmp_csv, csv_path)
+        except BaseException:
+            tmp_csv.unlink(missing_ok=True)
+            raise
 
         if is_pure_signal:
             active_holdings: list[dict[str, Any]] = []

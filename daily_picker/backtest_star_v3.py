@@ -77,7 +77,7 @@ def load_market_matrices() -> dict[str, Any]:
     raw.columns = ["close", "change", "amount", "volume"]
 
     close_mat = raw["close"].unstack("instrument").sort_index()
-    ret_mat = raw["change"].unstack("instrument").sort_index()
+    _ret_mat = raw["change"].unstack("instrument").sort_index()
     amt_mat = raw["amount"].unstack("instrument").sort_index()
     vol_mat = raw["volume"].unstack("instrument").sort_index()
 
@@ -131,7 +131,7 @@ def build_exposure_series(mkt: dict[str, Any], dates: pd.DatetimeIndex, mode: st
     ew_ma20 = mkt["ew_ma20"].shift(1).reindex(dates)
     ew_ma60 = mkt["ew_ma60"].shift(1).reindex(dates)
     ew_vol20 = mkt["ew_vol20"].shift(1).reindex(dates)
-    breadth20 = mkt["breadth20"].shift(1).reindex(dates)
+    _breadth20 = mkt["breadth20"].shift(1).reindex(dates)
     s50_nav = mkt["s50_nav"].shift(1).reindex(dates)
     s50_ma20 = mkt["s50_ma20"].shift(1).reindex(dates)
     s50_ma60 = mkt["s50_ma60"].shift(1).reindex(dates)

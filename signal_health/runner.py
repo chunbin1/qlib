@@ -11,13 +11,35 @@ import argparse
 import json
 import os
 import pickle
+import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+class _NumpyCompatUnpickler(pickle.Unpickler):
+    """Unpickler bridging NumPy 2.x `numpy._core.*` pickles into NumPy 1.x `numpy.core.*` runtimes."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "numpy._core" or module.startswith("numpy._core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                mapped = "numpy.core" + module[len("numpy._core") :]
+                return super().find_class(mapped, name)
+        return super().find_class(module, name)
+
+
+def _load_pickle_compat(path: Path) -> Any:
+    with path.open("rb") as fh:
+        return _NumpyCompatUnpickler(fh).load()
 
 from .live_scores import DEFAULT_LIVE_SCORES_DIR, load_live_scores
 from .metrics import (
@@ -33,6 +55,11 @@ DEFAULT_OUTPUT_PATH = Path(
 )
 DEFAULT_CN_BARS_DIR = Path.home() / ".qlib" / "hub_v2" / "silver" / "bars_1d" / "equities"
 DEFAULT_US_WIDE_OPEN = Path.home() / ".qlib" / "us_apex_cache" / "wide_open.parquet"
+DEFAULT_US_WIDE_OPEN_FALLBACKS: tuple[Path, ...] = (
+    Path.home() / ".qlib" / "us_hub_v1" / "views" / "us_apex_cache" / "wide_open.parquet",
+    Path.home() / ".qlib" / "us_hub_v1" / "gold" / "us_apex" / "wide_open.parquet",
+    Path.home() / ".qlib" / "us_hub_v1" / "silver" / "wide_open.parquet",
+)
 STALE_CALENDAR_DAYS = 5
 
 
@@ -41,7 +68,7 @@ def _expand(p: str | Path) -> Path:
 
 
 def _now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def _parse_date_col(series: pd.Series) -> pd.Series:
@@ -72,8 +99,8 @@ def _latest_json_date(path: Path, keys: tuple[str, ...] = ("as_of", "signal_date
                 if len(s) == 8 and s.isdigit():
                     return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
                 return s[:10]
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        print(f"[signal_health][WARN] failed parsing JSON date from {path}: {exc}", file=sys.stderr)
     return None
 
 
@@ -96,8 +123,8 @@ def _latest_picks_date(picks_dir: str | Path | None) -> str | None:
             payload = json.loads(latest_json.read_text(encoding="utf-8"))
             if payload.get("latest_date"):
                 return str(payload["latest_date"])[:10]
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"[signal_health][WARN] failed parsing latest.json in {d}: {exc}", file=sys.stderr)
     csvs = sorted(d.glob("picks_????-??-??.csv"))
     if csvs:
         return csvs[-1].name[6:-4]
@@ -110,7 +137,7 @@ def _build_freshness(
     *,
     now_dt: pd.Timestamp | None = None,
 ) -> dict[str, Any]:
-    ref = (now_dt or pd.Timestamp.now()).normalize()
+    ref = (now_dt if now_dt is not None else pd.Timestamp.now(tz=CN_TZ).tz_localize(None)).normalize()
     lag_days: int | None = None
     stale = False
     if latest_signal_date:
@@ -118,7 +145,8 @@ def _build_freshness(
             sig_ts = pd.Timestamp(latest_signal_date).normalize()
             lag_days = max(0, int((ref - sig_ts).days))
             stale = lag_days > STALE_CALENDAR_DAYS
-        except Exception:
+        except (ValueError, TypeError) as exc:
+            print(f"[signal_health][WARN] invalid latest_signal_date {latest_signal_date!r}: {exc}", file=sys.stderr)
             lag_days = None
     else:
         stale = True
@@ -197,7 +225,7 @@ class _PriceCache:
             lu = raw.pivot_table(index="date", columns="code", values="limit_up_open", aggfunc="last").reindex(
                 index=wide.index, columns=wide.columns
             )
-            self._cn_limit_up_open_wide = lu.fillna(False).astype(bool)
+            self._cn_limit_up_open_wide = lu.where(lu.notna(), False).astype(bool)
         else:
             self._cn_limit_up_open_wide = None
         return wide
@@ -217,7 +245,7 @@ class _PriceCache:
         fwd = (sell_open / buy_open - 1.0).replace([np.inf, -np.inf], np.nan)
         # Filter out T+1 one-word limit-up unbuyable stocks so Signal Health IC/TopK reflects tradable fills
         if self._cn_limit_up_open_wide is not None:
-            lu_next = self._cn_limit_up_open_wide.shift(-1).fillna(False).astype(bool)
+            lu_next = self._cn_limit_up_open_wide.shift(-1, fill_value=False).astype(bool)
             fwd = fwd.mask(lu_next)
         # Clip extreme tails instead of dropping (preserves real delisting/crash losses <= -90%)
         fwd = fwd.clip(lower=-0.99, upper=5.0)
@@ -233,10 +261,16 @@ class _PriceCache:
         if h in self._us_fwd_cache:
             return self._us_fwd_cache[h]
         if self._us_open_wide is None:
-            if not self.us_wide_open.exists():
+            resolved_open = self.us_wide_open
+            if not resolved_open.exists() and self.us_wide_open == DEFAULT_US_WIDE_OPEN:
+                for cand in DEFAULT_US_WIDE_OPEN_FALLBACKS:
+                    if cand.exists():
+                        resolved_open = cand
+                        break
+            if not resolved_open.exists():
                 self._us_open_wide = pd.DataFrame()
             else:
-                w = pd.read_parquet(self.us_wide_open)
+                w = pd.read_parquet(resolved_open)
                 w.index = pd.to_datetime(w.index).normalize()
                 self._us_open_wide = w.sort_index()
         wide = self._us_open_wide
@@ -312,8 +346,7 @@ def _load_star_c3_v4(
         fp = models_dir / fname
         if not fp.exists():
             return pd.DataFrame(columns=["date", "symbol", col_name])
-        with fp.open("rb") as fh:
-            obj = pickle.load(fh)
+        obj = _load_pickle_compat(fp)
         if isinstance(obj, pd.Series):
             s = obj
         elif isinstance(obj, pd.DataFrame):
@@ -670,6 +703,184 @@ def _load_generic_event_intraday(spec: StrategyHealthSpec) -> dict[str, Any]:
     )
 
 
+def _resolve_first_existing_path(params: dict[str, Any], key_list: str = "signal_paths", key_single: str = "signal_path") -> Path | None:
+    raw_list = params.get(key_list)
+    candidates: list[str | Path] = []
+    if isinstance(raw_list, (list, tuple)):
+        candidates.extend(raw_list)
+    if params.get(key_single):
+        candidates.append(params[key_single])
+    for item in candidates:
+        p = _expand(item)
+        if p.exists():
+            return p
+    return None
+
+
+def _load_us_supercore_overnight(spec: StrategyHealthSpec, prices: _PriceCache) -> dict[str, Any]:
+    """第 4 代美股超核 100 隔夜多头（优先 Stage5 / 回退 Overnight 信号表 + us_hub_v1 宽表）。"""
+    p = spec.params
+    horizon = int(p.get("horizon_days", 20))
+    top_k = int(p.get("top_k", 20))
+    min_cs = int(p.get("min_cross_section", 50))
+    sig_path = _resolve_first_existing_path(p)
+    if sig_path is None:
+        res = evaluate_cross_section_signal(
+            pd.DataFrame(columns=["date", "score", "fwd_ret"]),
+            score_col="score",
+            ret_col="fwd_ret",
+            horizon_days=horizon,
+            top_k=top_k,
+            min_cross_section=min_cs,
+        )
+        res["status_reason"] = "磁盘缓存缺失（unavailable）：未找到 us_supercore 隔夜信号文件"
+        res["unavailable"] = True
+        return res
+
+    df = pd.read_parquet(sig_path)
+    if "date" not in df.columns and "datetime" not in df.columns:
+        df = df.reset_index()
+    rename_map: dict[str, str] = {}
+    if "datetime" in df.columns and "date" not in df.columns:
+        rename_map["datetime"] = "date"
+    if "code" in df.columns and "symbol" not in df.columns:
+        rename_map["code"] = "symbol"
+    if rename_map:
+        df = df.rename(columns=rename_map)
+
+    if not {"date", "symbol"}.issubset(df.columns):
+        res = evaluate_cross_section_signal(
+            pd.DataFrame(columns=["date", "score", "fwd_ret"]),
+            score_col="score",
+            ret_col="fwd_ret",
+            horizon_days=horizon,
+            top_k=top_k,
+            min_cross_section=min_cs,
+        )
+        res["status_reason"] = f"信号文件缺少 date/symbol 列（unavailable）：{sig_path.name}"
+        res["unavailable"] = True
+        return res
+
+    score_candidates = (
+        "score_stage5",
+        "score_supercore",
+        "score_supercore_ov",
+        "score_stage5_raw_pre_veto",
+        "score_raw_pre_veto",
+        "score",
+    )
+    score_col = next((c for c in score_candidates if c in df.columns), None)
+    if score_col is None:
+        res = evaluate_cross_section_signal(
+            pd.DataFrame(columns=["date", "score", "fwd_ret"]),
+            score_col="score",
+            ret_col="fwd_ret",
+            horizon_days=horizon,
+            top_k=top_k,
+            min_cross_section=min_cs,
+        )
+        res["status_reason"] = f"信号文件缺少有效打分列（unavailable）：{sig_path.name}"
+        res["unavailable"] = True
+        return res
+
+    df = df.copy()
+    df["date"] = _parse_date_col(df["date"])
+    df["symbol"] = df["symbol"].astype(str).str.strip().str.upper()
+    df[score_col] = pd.to_numeric(df[score_col], errors="coerce")
+
+    valid_dates = df.loc[df[score_col].notna(), "date"]
+    latest_signal_date = valid_dates.max().strftime("%Y-%m-%d") if not valid_dates.empty else None
+
+    fwd = prices.us_forward_open_returns(horizon)
+    if fwd.empty:
+        res = evaluate_cross_section_signal(
+            pd.DataFrame(columns=["date", "score", "fwd_ret"]),
+            score_col="score",
+            ret_col="fwd_ret",
+            horizon_days=horizon,
+            top_k=top_k,
+            min_cross_section=min_cs,
+            latest_signal_date=latest_signal_date,
+        )
+        res["status_reason"] = "美股 wide_open 行情宽表缺失（unavailable），无法计算前向收益与滚动 IC"
+        res["unavailable"] = True
+        return res
+
+    branch_catalog: tuple[tuple[str, str, str], ...] = (
+        ("s4_base", "Stage4 隔夜锚", "z_s4_base"),
+        ("s5_het_a", "Stage5 异构主干", "z_s5_het_a"),
+        ("s5_rule", "Stage5 规则锚", "z_s5_rule"),
+        ("s5_flow_mh", "资金流多头树", "z_s5_flow_mh"),
+        ("s5_dynsh_mh", "动态簇多头树", "z_s5_dynsh_mh"),
+        ("s5_mg20", "MasterGate 20d", "z_s5_mg20"),
+        ("rule_35", "规则锚 (35%)", "z_rule_35"),
+        ("tree_mh_35", "多头树 (35%)", "z_tree_mh_35"),
+        ("mg20_ap_30", "MasterGate 20d (30%)", "z_mg20_ap_30"),
+        ("base_35", "规则基础 (35%)", "z_base_35"),
+        ("tree_orth", "正交树分支", "z_tree_orth"),
+        ("mg_h40", "MasterGate H40", "z_mg_h40"),
+        ("mg_h20", "MasterGate H20", "z_mg_h20"),
+    )
+    sub_branches = [(bid, bname, bcol) for bid, bname, bcol in branch_catalog if bcol in df.columns]
+    merged = df.merge(fwd, on=["date", "symbol"], how="inner")
+    return evaluate_cross_section_signal(
+        merged,
+        score_col=score_col,
+        ret_col="fwd_ret",
+        horizon_days=horizon,
+        top_k=top_k,
+        min_cross_section=min_cs,
+        sub_branches=sub_branches,
+        latest_signal_date=latest_signal_date,
+    )
+
+
+def _load_us_supercore_short(spec: StrategyHealthSpec) -> dict[str, Any]:
+    """第 4 代美股超核 100 日内做空腿（supercore_intraday_be / supercore_v25_short）。"""
+    p = spec.params
+    sig_path = _resolve_first_existing_path(p)
+    if sig_path is None:
+        res = evaluate_event_intraday_signal(pd.DataFrame(columns=["date", "ret_exec"]))
+        res["status_reason"] = "磁盘缓存缺失（unavailable）：未找到 us_supercore 日内做空信号文件"
+        res["unavailable"] = True
+        return res
+
+    df = pd.read_parquet(sig_path)
+    if df.empty:
+        res = evaluate_event_intraday_signal(pd.DataFrame(columns=["date", "ret_exec"]))
+        res["status_reason"] = f"超核日内做空信号文件为空（unavailable）：{sig_path.name}"
+        res["unavailable"] = True
+        return res
+
+    date_col = "d" if "d" in df.columns else ("date" if "date" in df.columns else None)
+    ret_candidates = tuple(p.get("ret_cols") or ("ret_exec", "ret_sh_ib_be_a50_f10", "ret_sh_exec"))
+    ret_col = next((c for c in ret_candidates if c in df.columns), None)
+    leg_candidates = tuple(p.get("leg_cols") or ("trigger", "leg_tag", "side"))
+    leg_col = next((c for c in leg_candidates if c in df.columns), None)
+
+    if date_col is None or ret_col is None:
+        res = evaluate_event_intraday_signal(pd.DataFrame(columns=["date", "ret_exec"]))
+        res["status_reason"] = f"超核日内做空信号缺少日期或收益列（unavailable）：{sig_path.name}"
+        res["unavailable"] = True
+        return res
+
+    work = df.copy()
+    work["_parsed_date"] = _parse_date_col(work[date_col])
+    latest_date = work["_parsed_date"].max().strftime("%Y-%m-%d") if work["_parsed_date"].notna().any() else None
+    sd = _latest_json_date(sig_path.parent / "supercore_refresh_status.json", keys=("intraday_as_of", "as_of", "date"))
+    if sd and latest_date and sd > latest_date:
+        latest_date = sd
+
+    return evaluate_event_intraday_signal(
+        work,
+        date_col="_parsed_date",
+        ret_col=ret_col,
+        leg_col=leg_col,
+        slip_buffer=float(p.get("slip_buffer", 0.0015)),
+        latest_signal_date=latest_date,
+    )
+
+
 def _load_hub_v2_nav(spec: StrategyHealthSpec) -> dict[str, Any]:
     p = spec.params
     summary_path = _expand(p["summary_path"])
@@ -678,10 +889,13 @@ def _load_hub_v2_nav(spec: StrategyHealthSpec) -> dict[str, Any]:
     latest_signal_date = _latest_picks_date(p.get("freshness_picks_dir"))
 
     if not summary_path.exists():
-        return evaluate_rule_nav_series(
+        res = evaluate_rule_nav_series(
             pd.DataFrame(columns=["date", "nav"]),
             latest_signal_date=latest_signal_date,
         )
+        res["status_reason"] = f"回测净值摘要缺失（unavailable）：未找到 {summary_path.name}"
+        res["unavailable"] = True
+        return res
 
     payload = json.loads(summary_path.read_text(encoding="utf-8"))
     windows = payload.get("windows") or {}
@@ -758,6 +972,10 @@ def build_signal_health_report(
                 ev = _load_generic_cross_section(spec, prices, score_dir=score_dir)
             elif spec.loader == "us_apex_prod":
                 ev = _load_us_apex_prod(spec, prices)
+            elif spec.loader == "us_supercore_overnight":
+                ev = _load_us_supercore_overnight(spec, prices)
+            elif spec.loader == "us_supercore_short":
+                ev = _load_us_supercore_short(spec)
             elif spec.loader == "us_centurion_ultra":
                 ev = _load_us_centurion_ultra(spec, prices)
             elif spec.loader == "us_centurion_intraday":
@@ -770,6 +988,9 @@ def build_signal_health_report(
                 raise ValueError(f"Unknown health loader: {spec.loader}")
 
             freshness = _build_freshness(ev.get("latest_signal_date"), ev.get("latest_eval_date"))
+            if ev.get("unavailable"):
+                freshness["unavailable"] = True
+                freshness["stale"] = True
             results.append(
                 {
                     "id": spec.id,

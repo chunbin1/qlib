@@ -1,4 +1,4 @@
-"""cn_data_hub — unified A-share data layer (see ``docs/cn_data_hub_design.md``)."""
+"""cn_data_hub — unified A-share data layer (see ``docs/AGENT_MAP.md`` and ``docs/cn_data_hub_architecture.md``)."""
 
 __version__ = "1.0.0"
 

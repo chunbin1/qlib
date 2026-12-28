@@ -713,7 +713,7 @@ def run_remote_stage6_training(
                 huber = nn.HuberLoss(delta=0.8)
                 best_vl = float("inf")
                 best_sd = None
-                for ep in range(14):
+                for _ep in range(14):
                     net.train()
                     perm = torch.randperm(n_tr, device=device)
                     for i0 in range(0, n_tr, bs):
@@ -907,7 +907,7 @@ def run_remote_stage6_training(
                     best_vl = float("inf")
                     best_sd = None
                     bs_d = 32
-                    for ep in range(18):
+                    for _ep in range(18):
                         net.train()
                         perm = tr_t[torch.randperm(len(tr_t), device=device)]
                         for i0 in range(0, len(perm), bs_d):
@@ -1166,7 +1166,14 @@ def prepare_and_dispatch_colab_l4(
     if end_date:
         eff_data_end = str(end_date)
     else:
-        eq_dt_tbl = hs.load_bars("equities", columns=["raw_close"], start=f"{datetime.now().year - 1}-01-01", as_arrow=True)
+        from zoneinfo import ZoneInfo
+
+        eq_dt_tbl = hs.load_bars(
+            "equities",
+            columns=["raw_close"],
+            start=f"{datetime.now(ZoneInfo('Asia/Shanghai')).year - 1}-01-01",
+            as_arrow=True,
+        )
         if eq_dt_tbl.num_rows == 0:
             eq_dt_tbl = hs.load_bars("equities", columns=["raw_close"], as_arrow=True)
         eff_data_end = pd.to_datetime(eq_dt_tbl.column("date").to_pandas()).max().strftime("%Y-%m-%d")

@@ -443,7 +443,7 @@ def main() -> None:
     md.append("## 2. Headline Backtest Comparison (OOS 2023–2026 & Full 2020–2026, 0bp Slip)")
     md.append("")
     h_rows = []
-    for k, item in results.items():
+    for _k, item in results.items():
         m23 = item["windows"]["2023-2026"]
         m20 = item["windows"]["2020-2026"]
         m25 = item["windows"]["2025"]
@@ -506,7 +506,7 @@ def main() -> None:
         ("lot_50w_open_5bp", "50万 Open+5bp"),
         ("lot_100w_open_5bp", "100万 Open+5bp"),
     ]
-    for cid, cdata in stress_out.items():
+    for _cid, cdata in stress_out.items():
         md.append(f"### {cdata['label']}")
         md.append("")
         srows = []
