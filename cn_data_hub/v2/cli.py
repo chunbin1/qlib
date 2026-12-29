@@ -28,6 +28,7 @@ from cn_data_hub.v2.contract import (
     DEFAULT_BRONZE_ETF_5M_DIR,
     SILVER_DOMAIN_RELPATHS,
     default_hot_year,
+    list_shards_for_range,
     seal_year_shards,
 )
 
@@ -184,6 +185,35 @@ def _fmt_sync_daily(res: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _list_silver_equity_dates_between(
+    silver_dir: Path,
+    start_excl: str | None,
+    end_incl: str,
+) -> list[str]:
+    """Read distinct Silver equity trading dates in ``(start_excl, end_incl]`` for multi-day lag healing."""
+    eq_dir = silver_dir / SILVER_DOMAIN_RELPATHS["equities"]
+    shards = list_shards_for_range(eq_dir, start=start_excl, end=end_incl)
+    if not shards:
+        return []
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    found: set[str] = set()
+    for p in shards:
+        try:
+            tbl = pq.read_table(p, columns=["date"])
+        except (OSError, ValueError, KeyError, pa.ArrowInvalid):
+            continue
+        if tbl.num_rows == 0:
+            continue
+        dts = pd.to_datetime(tbl.column("date").to_pandas()).dt.strftime("%Y-%m-%d").unique().tolist()
+        for d_str in dts:
+            if d_str <= end_incl and (start_excl is None or d_str > start_excl):
+                found.add(str(d_str))
+    return sorted(found)
+
+
 def run_sync_daily(
     hub_root: Path | str = DEFAULT_HUB_ROOT,
     *,
@@ -257,9 +287,9 @@ def run_sync_daily(
     eff_date: str | None = str(target_date) if target_date else None
     dates_to_update: list[str] = []
     if eff_date is not None:
-        dates_to_update = [eff_date]
+        dates_to_update = [eff_date[:10]]
     elif isinstance(silver_res, dict):
-        appended = [str(d) for d in (silver_res.get("appended_dates") or []) if d]
+        appended = [str(d)[:10] for d in (silver_res.get("appended_dates") or []) if d]
         if appended:
             dates_to_update = sorted(set(appended))
             eff_date = dates_to_update[-1]
@@ -269,29 +299,38 @@ def run_sync_daily(
                 or silver_res.get("target_date")
                 or silver_res.get("latest_date")
             )
-            eff_date = str(raw_last) if raw_last else None
+            eff_date = str(raw_last)[:10] if raw_last else None
 
+    if eff_date is None:
+        raise ValueError(
+            "Cannot determine target_date for features update: silver update returned "
+            "neither appended_dates nor last_date"
+        )
+
+    feat_meta_path = features_dir / "features_meta.json"
+    feat_max_date: str | None = None
+    if feat_meta_path.is_file():
+        try:
+            fmeta = json.loads(feat_meta_path.read_text(encoding="utf-8"))
+            dr = fmeta.get("date_range") if isinstance(fmeta, dict) else None
+            if isinstance(dr, list) and len(dr) >= 2 and dr[1]:
+                feat_max_date = str(dr[1])[:10]
+        except Exception:
+            feat_max_date = None
+
+    eff_iso = eff_date[:10]
     feat_res: Any
-    if not dates_to_update:
-        if eff_date is None:
-            raise ValueError(
-                "Cannot determine target_date for features update: silver update returned "
-                "neither appended_dates nor last_date"
-            )
-        feat_meta_path = features_dir / "features_meta.json"
-        feat_max_date: str | None = None
-        if feat_meta_path.is_file():
-            try:
-                fmeta = json.loads(feat_meta_path.read_text(encoding="utf-8"))
-                dr = fmeta.get("date_range") if isinstance(fmeta, dict) else None
-                if isinstance(dr, list) and len(dr) >= 2 and dr[1]:
-                    feat_max_date = str(dr[1])[:10]
-            except Exception:
-                feat_max_date = None
-        if feat_max_date is not None and feat_max_date >= eff_date[:10]:
+    if feat_max_date is not None and feat_max_date < eff_iso:
+        missing_silver_dates = _list_silver_equity_dates_between(
+            silver_dir, feat_max_date, eff_iso
+        )
+        merged_dates = sorted(set(dates_to_update) | set(missing_silver_dates))
+        dates_to_update = merged_dates or [eff_iso]
+    elif not dates_to_update:
+        if feat_max_date is not None and feat_max_date >= eff_iso:
             feat_res = {"status": "up_to_date", "target_date": eff_date, "skipped": True}
         else:
-            dates_to_update = [eff_date]
+            dates_to_update = [eff_iso]
 
     if dates_to_update:
         per_day_results: list[Any] = []

@@ -995,6 +995,34 @@ def test_sync_daily_default_target_date_multiday_and_noop_skip(tmp_path: Path) -
     assert res_heal["ok"] is True
     assert feat_calls == ["2026-12-18"]
 
+    # 4) Multi-day lag healing: when real Silver equity parquet already contains 2026-12-18 & 2026-12-21
+    #    while features_meta.json is still at 2026-12-17, run_sync_daily heals EVERY intermediate date!
+    import pandas as pd
+
+    feat_calls.clear()
+    eq_shard = hub / "silver" / "bars_1d" / "equities" / "year=2026_ytd.parquet"
+    pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2026-12-17", "2026-12-18", "2026-12-21"]),
+            "code": ["SH600519", "SH600519", "SH600519"],
+        }
+    ).to_parquet(eq_shard, index=False)
+    res_multi_heal = v2_cli.run_sync_daily(
+        hub,
+        target_date=None,
+        no_cloud=True,
+        silver_update_fn=lambda **kw: {
+            "status": "up_to_date",
+            "last_date": "2026-12-21",
+            "appended_dates": [],
+        },
+        features_update_fn=lambda **kw: (
+            feat_calls.append(str(kw["target_date"])) or {"status": "ok", "target_date": kw["target_date"]}
+        ),
+    )
+    assert res_multi_heal["ok"] is True
+    assert feat_calls == ["2026-12-18", "2026-12-21"]
+
 
 def test_gdrive_auth_preflight_env_bridging_custom_bin_and_sync_daily_decoupling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1196,6 +1224,53 @@ def test_push_to_gdrive_persisted_cloud_cache_zero_rpc_after_manifest_rebuild(tm
     assert len(res_boot["skipped_cold"]) == 3
     assert len(res_boot["skipped_unchanged"]) == 4
     assert state_path.is_file()
+
+
+def test_run_sync_daily_heals_multi_day_feature_gap_even_when_appended_nonempty(tmp_path: Path) -> None:
+    """P0-3: 当 features_meta 停在 T-3 且本次 Silver 仅新追加 T 时，仍须补齐中间 T-2、T-1 与 T 全部特征日。"""
+    from cn_data_hub.v2.cli import run_sync_daily
+
+    hub = tmp_path / "hub_v2"
+    silver_eq = hub / "silver" / "bars_1d" / "equities"
+    feat_dir = hub / "features"
+    silver_eq.mkdir(parents=True, exist_ok=True)
+    feat_dir.mkdir(parents=True, exist_ok=True)
+
+    _write_parquet(
+        silver_eq / "year=2026_ytd.parquet",
+        pd.DataFrame(
+            {
+                "date": ["2026-12-23", "2026-12-24", "2026-12-25", "2026-12-28"],
+                "code": ["000001.SZ"] * 4,
+                "raw_close": [10.0, 10.1, 10.2, 10.3],
+            }
+        ),
+    )
+    (feat_dir / "features_meta.json").write_text(
+        json.dumps({"date_range": ["2026-01-05", "2026-12-23"]}),
+        encoding="utf-8",
+    )
+
+    updated_days: list[str] = []
+
+    def _fake_silver(**_kwargs: Any) -> dict[str, Any]:
+        # 模拟 Silver 此前已到 12-25，今日仅新追加 12-28
+        return {"appended_dates": ["2026-12-28"], "last_date": "2026-12-28"}
+
+    def _fake_features(*, target_date: str, **_kwargs: Any) -> dict[str, Any]:
+        updated_days.append(target_date)
+        return {"status": "ok", "target_date": target_date}
+
+    res = run_sync_daily(
+        hub_root=hub,
+        target_date=None,
+        no_cloud=True,
+        silver_update_fn=_fake_silver,
+        features_update_fn=_fake_features,
+    )
+    assert res["ok"] is True
+    assert updated_days == ["2026-12-24", "2026-12-25", "2026-12-28"]
+
 
 
 

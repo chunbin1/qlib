@@ -25,6 +25,7 @@ import io
 import json
 import os
 import sys
+import threading
 import warnings
 from pathlib import Path
 from typing import Any
@@ -1044,6 +1045,63 @@ def format_markdown_report(
     return "\n".join(lines)
 
 
+def _picks_csv_has_valid_v3(csv_path: Path) -> bool:
+    """检查指定 picks CSV 是否已包含非空的 v3_v1_open50_rank 与 v3_v1_open50_score。"""
+    if not csv_path.is_file():
+        return False
+    try:
+        df_chk = pd.read_csv(csv_path, encoding="utf-8-sig", usecols=["v3_v1_open50_rank", "v3_v1_open50_score"])
+    except (OSError, ValueError, KeyError):
+        return False
+    return (
+        not df_chk.empty
+        and int(df_chk["v3_v1_open50_rank"].notna().sum()) > 0
+        and int(df_chk["v3_v1_open50_score"].notna().sum()) > 0
+    )
+
+
+def _plan_backfill_dates(
+    cal_dates: list[str],
+    *,
+    eval_date: str,
+    out_dir: Path,
+    backfill_missing_days: int = 0,
+    backfill_from: str | None = None,
+    require_v3: bool = False,
+) -> list[str]:
+    """筛选窗口内 `< eval_date` 且缺失 CSV（或缺失 V3 回填列）的历史交易日。"""
+    eligible = [d for d in cal_dates if d <= eval_date]
+    if not eligible:
+        return []
+    cand_set: set[str] = set()
+    if backfill_missing_days > 0:
+        cand_set.update(eligible[-int(backfill_missing_days) :])
+    if backfill_from:
+        bf_start = str(backfill_from).strip()[:10]
+        cand_set.update(d for d in eligible if d >= bf_start)
+    if not cand_set:
+        return []
+
+    missing: list[str] = []
+    for d in sorted(cand_set):
+        if d >= eval_date:
+            continue
+        p = out_dir / f"picks_{d}.csv"
+        if not p.is_file() or (require_v3 and not _picks_csv_has_valid_v3(p)):
+            missing.append(d)
+    return missing
+
+
+def _write_csv_atomic_local(df: pd.DataFrame, dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        df.to_csv(tmp, index=False, encoding="utf-8-sig")
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def main() -> None:
     picker_dir = Path(__file__).resolve().parent
     repo_root = picker_dir.parent
@@ -1073,6 +1131,17 @@ def main() -> None:
     parser.add_argument("--out-dir", default="outputs/daily_picks")
     parser.add_argument("--skip-extend-rolling", action="store_true", help="跳过自动增量续接 rolling_2020_2026 / rolling_2023_2026 预测")
     parser.add_argument("--extend-rolling-only", action="store_true", help="仅增量续接本地滚动预测文件并退出")
+    parser.add_argument(
+        "--backfill-missing-days",
+        type=int,
+        default=0,
+        help="可选：顺带补导出最近 N 个交易日中缺失的 picks_YYYY-MM-DD.csv（用于多日离线补跑）",
+    )
+    parser.add_argument(
+        "--backfill-from",
+        default=None,
+        help="可选：从指定日期 YYYY-MM-DD 起补导出至目标日缺失的 picks_YYYY-MM-DD.csv",
+    )
     args = parser.parse_args()
 
     csv_dir = Path(args.csv_dir).expanduser()
@@ -1155,17 +1224,61 @@ def main() -> None:
             )
         return
 
-    print(f"[2/3] 正在运行 Qlib 模型推理（{args.model}，信号日={eval_date}，模型={model_meta.get('version')}）...", file=sys.stderr)
-    preds = run_models(
-        qlib_dir=qlib_dir,
-        eval_date=eval_date,
-        prev_date=prev_date,
-        models_root=models_dir,
-        model_mode=args.model,
-        model_meta=model_meta,
-    )
+    _out_str = str(out_dir.resolve())
+    _is_tmp_out = _out_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
+    _require_v3 = args.blend == "v3_v1_open50"
 
+    backfill_dates = _plan_backfill_dates(
+        cal_dates,
+        eval_date=eval_date,
+        out_dir=out_dir,
+        backfill_missing_days=max(0, int(args.backfill_missing_days or 0)),
+        backfill_from=args.backfill_from,
+        require_v3=_require_v3,
+    )
     names = json.loads((qlib_dir / "stock_names.json").read_text(encoding="utf-8"))
+
+    if backfill_dates:
+        first_idx = cal_dates.index(backfill_dates[0])
+        range_start = cal_dates[max(0, first_idx - 1)]
+        print(
+            f"[2/3] 正在批量运行 Qlib 模型推理（{args.model}，补齐 {len(backfill_dates)} 个缺失日 + {eval_date}，"
+            f"区间={range_start}..{eval_date}，模型={model_meta.get('version')}）...",
+            file=sys.stderr,
+        )
+        preds = run_models_range(
+            qlib_dir=qlib_dir,
+            start_date=range_start,
+            end_date=eval_date,
+            models_root=models_dir,
+            model_mode=args.model,
+            model_meta=model_meta,
+        )
+        for bf_date in backfill_dates:
+            bf_idx = cal_dates.index(bf_date)
+            bf_prev = cal_dates[max(0, bf_idx - 1)]
+            bf_codes = sorted(
+                {
+                    c
+                    for s in preds.values()
+                    if bf_date in s.index.get_level_values(0)
+                    for c in s.loc[bf_date].index.tolist()
+                }
+            )
+            bf_stats = compute_market_stats(csv_dir, ["SH000300"] + bf_codes, bf_date, {})
+            bf_df, _, _, _ = build_ranking_table(preds, bf_date, bf_prev, names, bf_stats, blend=args.blend)
+            _write_csv_atomic_local(bf_df, out_dir / f"picks_{bf_date}.csv")
+    else:
+        print(f"[2/3] 正在运行 Qlib 模型推理（{args.model}，信号日={eval_date}，模型={model_meta.get('version')}）...", file=sys.stderr)
+        preds = run_models(
+            qlib_dir=qlib_dir,
+            eval_date=eval_date,
+            prev_date=prev_date,
+            models_root=models_dir,
+            model_mode=args.model,
+            model_meta=model_meta,
+        )
+
     all_pred_codes = sorted({c for s in preds.values() for c in s.loc[eval_date].index.tolist()})
     mkt_stats = compute_market_stats(csv_dir, ["SH000300"] + all_pred_codes, eval_date, fetch_info.get("latest_quotes", {}))
     idx_stat = mkt_stats.get("SH000300", {})
@@ -1177,18 +1290,9 @@ def main() -> None:
 
     md_path = out_dir / f"picks_{eval_date}.md"
     csv_path = out_dir / f"picks_{eval_date}.csv"
-    tmp_csv = csv_path.with_name(f".{csv_path.name}.tmp.{os.getpid()}")
-    try:
-        df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
-        os.replace(tmp_csv, csv_path)
-    except BaseException:
-        tmp_csv.unlink(missing_ok=True)
-        raise
+    _write_csv_atomic_local(df, csv_path)
 
     # Refresh V3+V1 Open50/50 live signals & enrich picks CSV when V3 live-fold models are installed
-    _out_str = str(out_dir.resolve())
-    _is_tmp_out = _out_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
-    _require_v3 = args.blend == "v3_v1_open50"
 
     if not args.skip_extend_rolling and not _is_tmp_out:
         try:
@@ -1235,6 +1339,23 @@ def main() -> None:
             print(f"[警告] V3+V1 Open50/50 实时信号同步失败（不影响 V1 推荐）：{exc}", file=sys.stderr)
 
     if _require_v3:
+        from cn_data_hub import io as hub_io
+
+        for bf_date in backfill_dates:
+            bf_csv = out_dir / f"picks_{bf_date}.csv"
+            bf_enriched = pd.read_csv(bf_csv, encoding="utf-8-sig")
+            if (
+                "v3_v1_open50_rank" not in bf_enriched.columns
+                or "v3_v1_open50_score" not in bf_enriched.columns
+                or bf_enriched["v3_v1_open50_rank"].notna().sum() == 0
+            ):
+                raise RuntimeError(
+                    f"--blend v3_v1_open50 补导出后 {bf_csv.name} 仍缺少有效 v3_v1_open50_rank/score，禁止静默降级！"
+                    "（请检查 --backfill-from / --date 是否落在 v3_live_signals live 覆盖区间内）"
+                )
+            bf_sorted = bf_enriched.sort_values(["v3_v1_open50_rank", "avg_rank"]).reset_index(drop=True)
+            hub_io.write_csv_atomic(bf_csv, bf_sorted, index=False, encoding="utf-8-sig")
+
         enriched_df = pd.read_csv(csv_path, encoding="utf-8-sig")
         if (
             "v3_v1_open50_rank" not in enriched_df.columns
@@ -1248,8 +1369,6 @@ def main() -> None:
         primary_col = "v3_v1_open50_rank"
         primary_score_col = "v3_v1_open50_score"
         # Persist the final --blend re-sorted table atomically back to picks_{eval_date}.csv!
-        from cn_data_hub import io as hub_io
-
         hub_io.write_csv_atomic(csv_path, df, index=False, encoding="utf-8-sig")
 
     report_md = format_markdown_report(
@@ -1264,7 +1383,7 @@ def main() -> None:
         primary_score_col=primary_score_col,
         model_meta=model_meta,
     )
-    tmp_md = md_path.with_name(f".{md_path.name}.tmp.{os.getpid()}")
+    tmp_md = md_path.with_name(f".{md_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         tmp_md.write_text(report_md, encoding="utf-8")
         os.replace(tmp_md, md_path)
