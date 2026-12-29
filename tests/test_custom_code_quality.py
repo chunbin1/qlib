@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 from pathlib import Path
 import sys
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -74,6 +76,13 @@ PRODUCTION_SHARED_INFRA_GLOBS: tuple[str, ...] = (
 )
 
 MAX_PRODUCTION_SCRIPT_LINES = 1800
+NEW_PRODUCTION_MODULE_MAX_LINES = 1000
+NEW_EXPERIMENT_MODULE_MAX_LINES = 1800
+NEW_FUNCTION_MAX_LINES = 150
+NEW_FUNCTION_MAX_COMPLEXITY = 25
+LINE_RATCHET_BUCKET = 25
+COMPLEXITY_RATCHET_BUCKET = 5
+RATCHET_PATH = QLIB_ROOT / "tests" / "code_quality_ratchet.json"
 
 
 def _iter_custom_python_files() -> list[Path]:
@@ -117,6 +126,21 @@ def _is_broad_exception(exc_node: ast.expr | None) -> bool:
     return False
 
 
+def _is_empty_or_falsy_return_expr(expr: ast.expr | None) -> bool:
+    """判断 return 表达式是否为静默空值/假值字面量（None/False/0/''/[]/{}/()/set()）。"""
+    if expr is None:
+        return True
+    if isinstance(expr, ast.Constant):
+        return expr.value in (None, False, 0, 0.0, "")
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return len(expr.elts) == 0
+    if isinstance(expr, ast.Dict):
+        return len(expr.keys) == 0
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        return expr.func.id in {"list", "dict", "set", "tuple"} and not expr.args and not expr.keywords
+    return False
+
+
 def _scan_silent_broad_excepts(tree: ast.AST, rel: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
@@ -125,12 +149,15 @@ def _scan_silent_broad_excepts(tree: ast.AST, rel: str) -> list[str]:
         if not _is_broad_exception(node.type):
             continue
         if len(node.body) == 1 and isinstance(node.body[0], (ast.Pass, ast.Continue, ast.Return)):
-            if isinstance(node.body[0], ast.Pass):
+            stmt = node.body[0]
+            if isinstance(stmt, ast.Pass):
                 action = "pass"
-            elif isinstance(node.body[0], ast.Continue):
+            elif isinstance(stmt, ast.Continue):
                 action = "continue"
             else:
-                action = f"return ({ast.unparse(node.body[0])})"
+                if not _is_empty_or_falsy_return_expr(stmt.value):
+                    continue
+                action = f"return ({ast.unparse(stmt)})"
             violations.append(f"{rel}:{node.lineno}: silent broad except -> {action}")
     return violations
 
@@ -222,11 +249,11 @@ def test_production_scripts_have_no_silent_broad_except() -> None:
 
 
 def test_production_scripts_enforce_subprocess_timeouts_and_future_hygiene() -> None:
-    """Production scripts & split modules must set subprocess `timeout=` and avoid duplicate `__future__` imports."""
+    """All 13 custom non-test modules must set subprocess `timeout=` and avoid duplicate `__future__` imports."""
     missing_timeouts: list[str] = []
     dup_futures: list[str] = []
 
-    for path in _iter_production_script_files(include_shared_infra=False):
+    for path in _iter_non_test_custom_python_files():
         rel = path.relative_to(QLIB_ROOT).as_posix()
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=rel)
@@ -239,7 +266,7 @@ def test_production_scripts_enforce_subprocess_timeouts_and_future_hygiene() -> 
         if future_count > 1:
             dup_futures.append(f"{rel}: {future_count} `from __future__ import ...` statements")
 
-    assert not missing_timeouts, "Production subprocess calls missing explicit timeout:\n" + "\n".join(missing_timeouts)
+    assert not missing_timeouts, "Subprocess calls missing explicit timeout:\n" + "\n".join(missing_timeouts)
     assert not dup_futures, "Duplicate __future__ imports:\n" + "\n".join(dup_futures)
 
 
@@ -448,3 +475,199 @@ def test_agent_docs_map_and_custom_doc_links_valid() -> None:
             if not resolved.exists():
                 dead_links.append(f"{rel_doc} -> {target}")
     assert not dead_links, "Dead links in custom docs:\n" + "\n".join(dead_links)
+
+
+# ---------------------------------------------------------------------------
+# 全 13 自研目录分层棘轮守卫（文件行数、单函数行数、McCabe C901 与静默宽泛异常）
+# ---------------------------------------------------------------------------
+
+
+def _iter_non_test_custom_python_files() -> list[Path]:
+    files: list[Path] = []
+    for path in _iter_custom_python_files():
+        rel_parts = path.relative_to(QLIB_ROOT).parts
+        if "tests" in rel_parts or path.name.startswith("test_"):
+            continue
+        files.append(path)
+    return files
+
+
+def _is_experiment_rel_path(rel: str) -> bool:
+    parts = Path(rel).parts
+    return "experiments" in parts or "audit" in parts
+
+
+def _round_up_bucket(value: int, bucket: int) -> int:
+    return int(math.ceil(value / bucket) * bucket)
+
+
+def _compute_mccabe_complexity(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    complexity = 1
+    for node in ast.walk(fn_node):
+        if node is fn_node:
+            continue
+        if isinstance(node, (ast.If, ast.IfExp, ast.ExceptHandler)):
+            complexity += 1
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            complexity += 1
+            if node.orelse:
+                complexity += 1
+        elif isinstance(node, ast.Try):
+            if node.orelse:
+                complexity += 1
+        elif isinstance(node, ast.comprehension):
+            complexity += 1 + len(node.ifs)
+        elif isinstance(node, ast.match_case):
+            is_wildcard = isinstance(node.pattern, ast.MatchAs) and node.pattern.pattern is None and node.guard is None
+            if not is_wildcard:
+                complexity += 1
+    return complexity
+
+
+def _collect_function_metrics(path: Path, *, root: Path = QLIB_ROOT) -> list[dict[str, Any]]:
+    rel = path.relative_to(root).as_posix()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+    out: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+
+    def _record(qual: str, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        idx = seen.get(qual, 0) + 1
+        seen[qual] = idx
+        uniq = qual if idx == 1 else f"{qual}#{idx}"
+        end_line = fn.end_lineno or fn.lineno
+        out.append(
+            {
+                "key": f"{rel}::{uniq}",
+                "file": rel,
+                "lineno": fn.lineno,
+                "lines": end_line - fn.lineno + 1,
+                "complexity": _compute_mccabe_complexity(fn),
+            }
+        )
+
+    def _visit(stmts: list[ast.stmt], prefix: str = "") -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _record(f"{prefix}{stmt.name}", stmt)
+            elif isinstance(stmt, ast.ClassDef):
+                _visit(stmt.body, prefix=f"{prefix}{stmt.name}.")
+            elif isinstance(stmt, ast.If):
+                _visit(stmt.body, prefix=prefix)
+                _visit(stmt.orelse, prefix=prefix)
+            elif isinstance(stmt, ast.Try):
+                _visit(stmt.body, prefix=prefix)
+                for h in stmt.handlers:
+                    _visit(h.body, prefix=prefix)
+                _visit(stmt.orelse, prefix=prefix)
+                _visit(stmt.finalbody, prefix=prefix)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                _visit(stmt.body, prefix=prefix)
+
+    _visit(tree.body)
+    return out
+
+
+def _check_qlib_ratchets(
+    paths: list[Path],
+    ratchet: dict[str, Any],
+    *,
+    root: Path = QLIB_ROOT,
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    file_ratchet: dict[str, int] = dict(ratchet.get("file_lines") or {})
+    fn_line_ratchet: dict[str, int] = dict(ratchet.get("function_lines") or {})
+    fn_comp_ratchet: dict[str, int] = dict(ratchet.get("function_complexity") or {})
+    silent_ratchet: dict[str, int] = dict(ratchet.get("silent_broad_excepts") or {})
+
+    file_v: list[str] = []
+    fn_line_v: list[str] = []
+    fn_comp_v: list[str] = []
+    silent_v: list[str] = []
+    all_rels: set[str] = set()
+    all_fn_keys: set[str] = set()
+
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        all_rels.add(rel)
+        src = path.read_text(encoding="utf-8")
+        line_cnt = len(src.splitlines())
+        default_cap = NEW_EXPERIMENT_MODULE_MAX_LINES if _is_experiment_rel_path(rel) else NEW_PRODUCTION_MODULE_MAX_LINES
+        f_cap = file_ratchet.get(rel, default_cap)
+        if line_cnt > f_cap:
+            kind = "存量棘轮" if rel in file_ratchet else "新文件上限"
+            file_v.append(f"{rel}: {line_cnt} lines > {f_cap} ({kind})")
+
+        for m in _collect_function_metrics(path, root=root):
+            key = str(m["key"])
+            all_fn_keys.add(key)
+            l_cap = fn_line_ratchet.get(key, NEW_FUNCTION_MAX_LINES)
+            if int(m["lines"]) > l_cap:
+                kind = "存量棘轮" if key in fn_line_ratchet else "新函数上限"
+                fn_line_v.append(f"{key} (L{m['lineno']}): {m['lines']} lines > {l_cap} ({kind})")
+            c_cap = fn_comp_ratchet.get(key, NEW_FUNCTION_MAX_COMPLEXITY)
+            if int(m["complexity"]) > c_cap:
+                kind = "存量棘轮" if key in fn_comp_ratchet else "新函数上限"
+                fn_comp_v.append(f"{key} (L{m['lineno']}): C901={m['complexity']} > {c_cap} ({kind})")
+
+        tree = ast.parse(src, filename=rel)
+        sb_hits = _scan_silent_broad_excepts(tree, rel)
+        sb_cap = silent_ratchet.get(rel, 0)
+        if len(sb_hits) > sb_cap:
+            silent_v.append(f"{rel}: {len(sb_hits)} silent broad excepts > {sb_cap}: {'; '.join(sb_hits)}")
+
+    stale = (
+        [f"[file_lines] {k}" for k in sorted(file_ratchet) if k not in all_rels]
+        + [f"[function_lines] {k}" for k in sorted(fn_line_ratchet) if k not in all_fn_keys]
+        + [f"[function_complexity] {k}" for k in sorted(fn_comp_ratchet) if k not in all_fn_keys]
+        + [f"[silent_broad_excepts] {k}" for k in sorted(silent_ratchet) if k not in all_rels]
+    )
+    return file_v, fn_line_v, fn_comp_v, silent_v, stale
+
+
+def test_all_custom_modules_respect_quality_ratchet() -> None:
+    """全 13 自研目录（含 cn_data_hub/v2、us_supercore、cn_limit_lab 等核心底座）文件行数、函数复杂度与静默异常棘轮守卫。"""
+    assert RATCHET_PATH.is_file(), f"Missing qlib quality ratchet baseline: {RATCHET_PATH}"
+    ratchet = json.loads(RATCHET_PATH.read_text(encoding="utf-8"))
+    paths = _iter_non_test_custom_python_files()
+    assert len(paths) >= 150, f"Expected broad coverage across 13 custom dirs, got {len(paths)}"
+
+    file_v, fn_line_v, fn_comp_v, silent_v, stale = _check_qlib_ratchets(paths, ratchet)
+    assert not file_v, "Files exceeding qlib line ratchet:\n  " + "\n  ".join(file_v)
+    assert not fn_line_v, "Functions exceeding qlib line ratchet:\n  " + "\n  ".join(fn_line_v)
+    assert not fn_comp_v, "Functions exceeding qlib C901 complexity ratchet:\n  " + "\n  ".join(fn_comp_v)
+    assert not silent_v, "Files adding silent broad excepts above ratchet:\n  " + "\n  ".join(silent_v)
+    assert not stale, "Stale entries in tests/code_quality_ratchet.json:\n  " + "\n  ".join(stale)
+
+
+def test_qlib_ratchet_scanner_catches_synthetic_regressions(tmp_path: Path) -> None:
+    p = tmp_path / "cn_data_hub" / "v2" / "new_mod.py"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    branches = "\n".join(f"    if x == {i}:\n        return {i}" for i in range(28))
+    p.write_text(
+        f"def too_complex(x: int) -> int:\n{branches}\n    return 0\n\n"
+        "def bad_swallow() -> None:\n"
+        "    try:\n"
+        "        1 / 0\n"
+        "    except Exception:\n"
+        "        return None\n\n"
+        "def ok_error_tuple() -> tuple[None, str]:\n"
+        "    try:\n"
+        "        1 / 0\n"
+        "    except Exception as exc:\n"
+        "        return None, str(exc)\n"
+        + "\n".join(["y = 1"] * 1010)
+        + "\n",
+        encoding="utf-8",
+    )
+    fv, flv, fcv, sv, stale = _check_qlib_ratchets([p], {}, root=tmp_path)
+    assert len(fv) == 1 and len(fcv) == 1 and len(sv) == 1 and stale == []
+    assert flv == []  # 60-line function is <= 150L
+    fv2, _, fcv2, sv2, _ = _check_qlib_ratchets(
+        [p],
+        {
+            "file_lines": {"cn_data_hub/v2/new_mod.py": 1100},
+            "function_complexity": {"cn_data_hub/v2/new_mod.py::too_complex": 35},
+            "silent_broad_excepts": {"cn_data_hub/v2/new_mod.py": 1},
+        },
+        root=tmp_path,
+    )
+    assert fv2 == [] and fcv2 == [] and sv2 == []
