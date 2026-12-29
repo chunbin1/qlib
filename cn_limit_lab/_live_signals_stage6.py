@@ -38,6 +38,7 @@ from cn_limit_lab._live_signals_io import (
     _write_strategy_outputs,
     build_trades_from_daily_targets,
 )
+from signal_health._cn_hub_loaders import maybe_append_c4_live_health_scores
 
 # Frozen Stage 6 IS-selected champion parameters for C4_Dual20_SuperCat (K=12, surgical blowoff_only veto)
 DEFAULT_C4_DUAL20_CFG: dict[str, Any] = {
@@ -303,6 +304,7 @@ def build_c4_dual20_signal_matrices(
 
     return {
         "score": score,
+        "expert_z": expert_z,
         "buy_elig": buy_elig,
         "hold_safe": hold_safe,
         "pool": pool,
@@ -687,6 +689,7 @@ def export_dual20_c4_k12_supercat_etf(
     )
 
     score_np = sig_pkg["score"]
+    expert_z_np = sig_pkg["expert_z"]
     buy_elig_np = sig_pkg["buy_elig"]
     hold_safe_np = sig_pkg["hold_safe"]
     pool_np = sig_pkg["pool"]
@@ -750,6 +753,10 @@ def export_dual20_c4_k12_supercat_etf(
         export_dates = [target_date] if target_date in stateful_picks else [all_dts[-1]]
     else:
         export_dates = all_dts[-max(1, int(history_days)) :]
+    maybe_append_c4_live_health_scores(
+        cal=cal, codes=codes, hold_safe=hold_safe_np, expert_z_np=expert_z_np,
+        c4_mats=c4_mats, export_dates=export_dates, hub_root=Path(hub_root), default_hub_root=DEFAULT_HUB_ROOT,
+    )
 
     out_dir = o_root / strategy_key
     dt_row = {d.strftime("%Y-%m-%d"): idx for idx, d in enumerate(cal)}

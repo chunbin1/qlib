@@ -41,6 +41,7 @@ from cn_limit_lab._live_signals_io import (
     _write_strategy_outputs,
     build_trades_from_daily_targets,
 )
+from signal_health._cn_hub_loaders import maybe_append_m2_live_health_scores
 
 
 def score_live_m1_dates_from_hub(
@@ -749,25 +750,20 @@ def export_micro_m1_or_r1(
                         fg_5m_df = loaded_5m
                         micro_5m_max_date = pd.to_datetime(fg_5m_df["date"]).max().strftime("%Y-%m-%d")
             except Exception as exc:
-                print(
-                    f"[M2 MicroSoft][WARN] Failed loading fg_micro_5m ({exc}); falling back to 100% FocalMS.",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                print(f"[M2 MicroSoft][WARN] Failed loading fg_micro_5m ({exc}); falling back to 100% FocalMS.", file=sys.stderr, flush=True)
             score_5m = build_m2_zero_ml_5m_composite(fg_5m_df, store.cal, store.codes, pools_20m["bot400"])
-            sig_for_sweep, diag_5m = blend_m2_microsoft_signal(
-                fms, score_5m, pools_20m["bot400"], w_daily=0.85, w_5m=0.15, min_coverage=0.80
+            sig_for_sweep, diag_5m = blend_m2_microsoft_signal(fms, score_5m, pools_20m["bot400"], w_daily=0.85, w_5m=0.15, min_coverage=0.80)
+            maybe_append_m2_live_health_scores(
+                cal=store.cal, codes=store.codes, pool_bot400=pools_20m["bot400"], sig_for_sweep=sig_for_sweep,
+                fms=fms, score_5m=score_5m, fallback_mask=diag_5m["fallback_mask"],
+                export_dates=[d.strftime("%Y-%m-%d") for d in store.cal[-5:]], hub_root=Path(hub_root), default_hub_root=DEFAULT_HUB_ROOT,
             )
             last_idx = len(store.cal) - 1
             last_cal_str = store.cal[last_idx].strftime("%Y-%m-%d") if last_idx >= 0 else eff_end
             latest_fb = bool(diag_5m["fallback_mask"][last_idx]) if last_idx >= 0 else True
             latest_cov = float(diag_5m["coverage_by_day"][last_idx]) if last_idx >= 0 else 0.0
             recent_start = max(0, len(store.cal) - max(1, history_days))
-            recent_fb_dates = [
-                store.cal[i].strftime("%Y-%m-%d")
-                for i in range(recent_start, len(store.cal))
-                if bool(diag_5m["fallback_mask"][i])
-            ]
+            recent_fb_dates = [store.cal[i].strftime("%Y-%m-%d") for i in range(recent_start, len(store.cal)) if bool(diag_5m["fallback_mask"][i])]
             day_extra_regime_by_date = {
                 store.cal[i].strftime("%Y-%m-%d"): {
                     "micro_5m_fallback": bool(diag_5m["fallback_mask"][i]),

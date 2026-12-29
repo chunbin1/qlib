@@ -33,10 +33,12 @@ def append_live_scores(
     score_col: str = "score",
     sub_cols: Iterable[str] | None = None,
     score_dir: Path = DEFAULT_LIVE_SCORES_DIR,
+    allow_overwrite: bool = False,
 ) -> Path | None:
-    """将单日全截面打分幂等追加至 `~/.qlib/health_scores/<strategy_id>.parquet`。
+    """将单日全截面打分追加至 `~/.qlib/health_scores/<strategy_id>.parquet`。
 
-    同一 `(date, symbol)` 重复写入时以最新写入为准（覆盖去重）；使用临时文件原子替换。
+    默认遵循 Append-Only（`allow_overwrite=False`，`keep="first"`），绝不覆写已有 `(date, symbol)` 历史记录；
+    仅当显式传入 `allow_overwrite=True` 时，才按日替换已有同日记录（`keep="last"`）。
     """
     if scores_df is None or len(scores_df) == 0:
         return None
@@ -49,7 +51,7 @@ def append_live_scores(
     part = pd.DataFrame(
         {
             "date": dt,
-            "symbol": scores_df[symbol_col].astype(str).str.strip(),
+            "symbol": scores_df[symbol_col].astype(str).str.strip().str.upper(),
             "score": pd.to_numeric(scores_df[score_col], errors="coerce").astype("float32"),
         }
     )
@@ -72,14 +74,29 @@ def append_live_scores(
             old = pd.read_parquet(out_path)
             if "date" in old.columns:
                 old["date"] = pd.to_datetime(old["date"]).dt.normalize()
-                old = old[old["date"] != dt]
-            combined = pd.concat([old, part], ignore_index=True) if not old.empty else part
+            if "symbol" in old.columns:
+                old["symbol"] = old["symbol"].astype(str).str.strip().str.upper()
+            if allow_overwrite:
+                if "date" in old.columns:
+                    old = old[old["date"] != dt]
+                combined = pd.concat([old, part], ignore_index=True) if not old.empty else part
+                combined = combined.sort_values(["date", "symbol"]).drop_duplicates(
+                    subset=["date", "symbol"], keep="last"
+                ).reset_index(drop=True)
+            else:
+                if not old.empty and {"date", "symbol"}.issubset(old.columns):
+                    existing_syms = set(old.loc[old["date"] == dt, "symbol"].tolist())
+                    new_part = part[~part["symbol"].isin(existing_syms)]
+                    if new_part.empty:
+                        return out_path
+                    combined = pd.concat([old, new_part], ignore_index=True)
+                else:
+                    combined = pd.concat([old, part], ignore_index=True) if not old.empty else part
+                combined = combined.sort_values(["date", "symbol"]).drop_duplicates(
+                    subset=["date", "symbol"], keep="first"
+                ).reset_index(drop=True)
         else:
-            combined = part
-
-        combined = combined.sort_values(["date", "symbol"]).drop_duplicates(
-            subset=["date", "symbol"], keep="last"
-        ).reset_index(drop=True)
+            combined = part.sort_values(["date", "symbol"]).reset_index(drop=True)
 
         hub_io.write_parquet_atomic(combined, out_path, index=False)
     return out_path
