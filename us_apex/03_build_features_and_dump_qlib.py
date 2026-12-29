@@ -12,6 +12,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+_QLIB_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_QLIB_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_QLIB_REPO_ROOT))
+
 CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 QLIB_DIR = Path("~/.qlib/qlib_data/us_apex").expanduser()
 HORIZONS = [1, 5, 10, 20, 40]

@@ -24,6 +24,9 @@ import torch
 from catboost import CatBoostRegressor
 
 US_CENTURION_DIR = Path(__file__).resolve().parent
+QLIB_REPO_ROOT = US_CENTURION_DIR.parent
+if str(QLIB_REPO_ROOT) not in sys.path:
+    sys.path.append(str(QLIB_REPO_ROOT))
 DEFAULT_LEGACY_CACHE_DIR = Path("~/.qlib/us_centurion_cache").expanduser()
 DEFAULT_US_HUB_V1_DIR = Path("~/.qlib/us_hub_v1").expanduser()
 _REQUIRED_VIEW_FILES: tuple[str, ...] = (
@@ -973,6 +976,10 @@ def run_post_close(
             env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
             env["OMP_NUM_THREADS"] = "1"
             env["QLIB_SKIP_SIGNAL_HEALTH"] = "1"
+            qlib_root = str(QLIB_REPO_ROOT)
+            pp_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+            if qlib_root not in pp_parts:
+                env["PYTHONPATH"] = os.pathsep.join([qlib_root, *pp_parts]) if pp_parts else qlib_root
             apex_timeout = max(60, int(os.environ.get("CBQ_US_APEX_REFRESH_TIMEOUT_SEC", "1200")))
             subprocess.run(
                 [sys.executable, str(apex_refresh), "--expected-date", expected_d],

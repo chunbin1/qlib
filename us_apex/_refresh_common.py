@@ -181,6 +181,10 @@ def _env() -> dict[str, str]:
     env = dict(os.environ)
     env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
     env["OMP_NUM_THREADS"] = "1"
+    qlib_root = str(QLIB_REPO_ROOT)
+    pp_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if qlib_root not in pp_parts:
+        env["PYTHONPATH"] = os.pathsep.join([qlib_root, *pp_parts]) if pp_parts else qlib_root
     return env
 
 

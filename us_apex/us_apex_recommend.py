@@ -10,6 +10,10 @@ import sys
 import numpy as np
 import pandas as pd
 
+_QLIB_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_QLIB_REPO_ROOT) not in sys.path:
+    sys.path.append(str(_QLIB_REPO_ROOT))
+
 CACHE_DIR = Path(os.environ.get("CBQ_US_APEX_CACHE_DIR", "~/.qlib/us_apex_cache")).expanduser()
 OUT_DIR = Path(__file__).resolve().parent
 RULE_COLS: tuple[str, ...] = ("m5_amihud_20d_fill", "idio_mom_120d", "fip_cont_60d", "anal_fb_60d", "fb_sent_20d")
