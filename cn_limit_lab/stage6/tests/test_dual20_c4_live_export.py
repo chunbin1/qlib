@@ -321,33 +321,62 @@ def test_dual20_c4_end_to_end_export_schema_and_signal_health_compat(
     assert trades["total"] > 0
     assert any("双创C4 Stage6" in tr["reason"] for tr in trades["trades"] if tr["action"] == "BUY")
 
-    # End-to-end handshake with signal_health `cn_dual20_c4` loader
+    # End-to-end handshake with signal_health `cn_dual20_c4` ml_cross_section loader
     from signal_health.registry import StrategyHealthSpec
     from signal_health.runner import build_signal_health_report
+
+    eq_dir = hub_root / "silver" / "bars_1d" / "equities"
+    eq_dir.mkdir(parents=True, exist_ok=True)
+    st = bundle.store
+    eq_rows = [
+        {
+            "date": d,
+            "code": c,
+            "raw_close": float(st.raw_close[di, ci]),
+            "adj_open": float(st.raw_open[di, ci]),
+            "adj_close": float(st.adj_close[di, ci]),
+            "amount_yuan": float(st.amount_yuan[di, ci]),
+            "circ_mv": float(st.circ_mv[di, ci]),
+            "listed_days": float(st.listed_days[di, ci]),
+            "is_st": bool(st.is_st[di, ci]),
+            "exact_pit_fin_risk": bool(st.pit_fin_risk[di, ci]),
+            "limit_up_open": bool(st.limit_up_open[di, ci]),
+        }
+        for di, d in enumerate(cal)
+        for ci, c in enumerate(codes)
+    ]
+    eq_df = pd.DataFrame(eq_rows)
+    for yr, grp in eq_df.groupby(eq_df["date"].dt.year):
+        grp.to_parquet(eq_dir / f"year={int(yr)}.parquet", index=False)
 
     c4_spec = StrategyHealthSpec(
         id="cn_dual20_c4",
         name="A股 · 双创 Stage 6 冠军 (C4 SuperCat)",
         market="cn",
-        kind="rule_nav",
+        kind="ml_cross_section",
         monitor_level="watch",
         page_link="qlib-star",
-        loader="hub_v2_nav",
+        loader="dual20_c4_supercat",
         params={
-            "summary_path": str(strat_dir / "backtest_summary.json"),
-            "strategy_key": "dual20_c4_k12_supercat_etf",
-            "bench_field": "ew_nav",
-            "freshness_picks_dir": str(strat_dir),
+            "oof_path": str(exp_dir / "c4_stage6_oof.parquet"),
+            "frozen_config_path": str(exp_dir / "frozen_cn_stage6_is_config.json"),
+            "hub_root": str(hub_root),
+            "horizon_days": 5,
+            "top_k": 10,
+            "min_cross_section": 10,
         },
     )
     sh_rep = build_signal_health_report(
         registry=(c4_spec,),
         output_path=tmp_path / "signal_health.json",
         score_dir=tmp_path / "live_scores",
-        cn_bars_dir=tmp_path / "missing_cn_bars",
+        cn_bars_dir=eq_dir,
         us_wide_open=tmp_path / "missing_us.parquet",
     )
     c4_health = sh_rep["strategies"][0]
     assert c4_health["id"] == "cn_dual20_c4"
+    assert c4_health["kind"] == "ml_cross_section"
+    assert c4_health["thresholds"]["unit"] == "ic"
     assert c4_health["status"] in {"green", "yellow", "red"}
     assert c4_health["freshness"]["latest_signal_date"] == last_dt
+    assert len(c4_health["sub_branches"]) == 2

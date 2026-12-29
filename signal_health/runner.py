@@ -12,6 +12,7 @@ import json
 import os
 import pickle
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,15 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+from ._cn_hub_loaders import load_dual20_c4_supercat, load_micro_m2_microsoft
+from .live_scores import DEFAULT_LIVE_SCORES_DIR, load_live_scores
+from .metrics import (
+    evaluate_cross_section_signal,
+    evaluate_event_intraday_signal,
+    evaluate_rule_nav_series,
+)
+from .registry import DEFAULT_REGISTRY, StrategyHealthSpec
 
 CN_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -40,14 +50,6 @@ class _NumpyCompatUnpickler(pickle.Unpickler):
 def _load_pickle_compat(path: Path) -> Any:
     with path.open("rb") as fh:
         return _NumpyCompatUnpickler(fh).load()
-
-from .live_scores import DEFAULT_LIVE_SCORES_DIR, load_live_scores
-from .metrics import (
-    evaluate_cross_section_signal,
-    evaluate_event_intraday_signal,
-    evaluate_rule_nav_series,
-)
-from .registry import DEFAULT_REGISTRY, StrategyHealthSpec
 
 QLIB_REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_PATH = Path(
@@ -960,32 +962,29 @@ def build_signal_health_report(
     prices = _PriceCache(cn_bars_dir=cn_bars_dir, us_wide_open=us_wide_open)
     results: list[dict[str, Any]] = []
 
+    loader_map = {
+        "csi300_v3v1": lambda s: _load_csi300_v3v1(s, prices),
+        "star_c3_v4": lambda s: _load_star_c3_v4(s, prices, score_dir=score_dir),
+        "micro_m2_microsoft": lambda s: load_micro_m2_microsoft(s, prices, score_dir=score_dir),
+        "dual20_c4_supercat": lambda s: load_dual20_c4_supercat(s, prices, score_dir=score_dir),
+        "generic_cross_section": lambda s: _load_generic_cross_section(s, prices, score_dir=score_dir),
+        "us_apex_prod": lambda s: _load_us_apex_prod(s, prices),
+        "us_supercore_overnight": lambda s: _load_us_supercore_overnight(s, prices),
+        "us_supercore_short": _load_us_supercore_short,
+        "us_centurion_ultra": lambda s: _load_us_centurion_ultra(s, prices),
+        "us_centurion_intraday": _load_us_centurion_intraday,
+        "generic_event_intraday": _load_generic_event_intraday,
+        "hub_v2_nav": _load_hub_v2_nav,
+    }
+
     for spec in registry:
         if not spec.enabled:
             continue
         try:
-            if spec.loader == "csi300_v3v1":
-                ev = _load_csi300_v3v1(spec, prices)
-            elif spec.loader == "star_c3_v4":
-                ev = _load_star_c3_v4(spec, prices, score_dir=score_dir)
-            elif spec.loader == "generic_cross_section":
-                ev = _load_generic_cross_section(spec, prices, score_dir=score_dir)
-            elif spec.loader == "us_apex_prod":
-                ev = _load_us_apex_prod(spec, prices)
-            elif spec.loader == "us_supercore_overnight":
-                ev = _load_us_supercore_overnight(spec, prices)
-            elif spec.loader == "us_supercore_short":
-                ev = _load_us_supercore_short(spec)
-            elif spec.loader == "us_centurion_ultra":
-                ev = _load_us_centurion_ultra(spec, prices)
-            elif spec.loader == "us_centurion_intraday":
-                ev = _load_us_centurion_intraday(spec)
-            elif spec.loader == "generic_event_intraday":
-                ev = _load_generic_event_intraday(spec)
-            elif spec.loader == "hub_v2_nav":
-                ev = _load_hub_v2_nav(spec)
-            else:
+            loader_fn = loader_map.get(spec.loader)
+            if loader_fn is None:
                 raise ValueError(f"Unknown health loader: {spec.loader}")
+            ev = loader_fn(spec)
 
             freshness = _build_freshness(ev.get("latest_signal_date"), ev.get("latest_eval_date"))
             if ev.get("unavailable"):
@@ -1042,9 +1041,13 @@ def build_signal_health_report(
     if output_path is not None:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.parent / f".{out.name}.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, out)
+        tmp = out.parent / f".{out.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(report, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return report
 
 
