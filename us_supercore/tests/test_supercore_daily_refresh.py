@@ -828,3 +828,88 @@ def test_infer_fundamental_models_fails_closed_on_missing_feature_col(tmp_path: 
             models_dir=models_root,
         )
 
+
+def test_mode_all_preserves_overnight_degraded_status_after_post_close_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`daily_refresh.py --mode all` must NOT let `post_close` status='ok' overwrite `overnight` status='degraded'."""
+    import us_supercore.daily_refresh as dr
+
+    cache_dir = tmp_path / "cache"
+    models_dir = tmp_path / "models"
+    hub_dir = tmp_path / "hub"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    def _fake_ov(**kwargs):
+        dr._record_status(
+            cache_dir=kwargs["cache_dir"],
+            hub_root=kwargs["hub_root"],
+            mode="overnight",
+            status="degraded",
+            latest_signal_date="2026-12-29",
+            latest_macro_date="2026-12-29",
+            error="stage5:SuperCoreRefreshError: missing cols",
+        )
+        return {
+            "ok": False,
+            "status": "degraded",
+            "degraded": True,
+            "error": "stage5:SuperCoreRefreshError: missing cols",
+            "latest_signal_date": "2026-12-29",
+            "latest_macro_date": "2026-12-29",
+        }
+
+    def _fake_pc(**kwargs):
+        dr._record_status(
+            cache_dir=kwargs["cache_dir"],
+            hub_root=kwargs["hub_root"],
+            mode="post_close",
+            status="ok",
+            latest_intraday_date="2026-12-28",
+            error=None,
+        )
+        return {
+            "ok": True,
+            "mode": "post_close",
+            "latest_intraday_date": "2026-12-28",
+        }
+
+    monkeypatch.setattr(dr, "run_overnight_refresh", _fake_ov)
+    monkeypatch.setattr(dr, "run_post_close_refresh", _fake_pc)
+
+    rc = dr.main(
+        [
+            "--mode",
+            "all",
+            "--cache-dir",
+            str(cache_dir),
+            "--models-dir",
+            str(models_dir),
+            "--hub-root",
+            str(hub_dir),
+            "--skip-hub-sync",
+        ]
+    )
+    assert rc == 0
+    persisted = json.loads((cache_dir / "supercore_refresh_status.json").read_text(encoding="utf-8"))
+    assert persisted["status"] == "degraded"
+    assert "stage5:SuperCoreRefreshError" in str(persisted["error"])
+    assert persisted["latest_signal_date"] == "2026-12-29"
+    assert persisted["latest_intraday_date"] == "2026-12-28"
+
+    # Even a subsequent standalone `post_close` _record_status(status='ok') must preserve unresolved overnight degraded status
+    after_pc = dr._record_status(
+        cache_dir=cache_dir,
+        hub_root=None,
+        mode="post_close",
+        status="ok",
+        latest_intraday_date="2026-12-29",
+        error=None,
+    )
+    assert after_pc["status"] == "degraded"
+    assert "stage5:SuperCoreRefreshError" in str(after_pc["error"])
+    assert after_pc["latest_intraday_date"] == "2026-12-29"
+
+
+

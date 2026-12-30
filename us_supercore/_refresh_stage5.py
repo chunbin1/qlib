@@ -1,20 +1,11 @@
 """US SuperCore Stage 5 (`S5_AnchorBlendA_V1Blow`) fault-isolated bundle builder, installer & incremental refresher.
 
 Architecture & Safety Guarantees:
-1. Strict Physical Isolation:
-   - Default `--mode export` writes ONLY inside `~/.qlib/us_opt_roadmap/stage5_100cagr/`
-     (NEVER touches `~/.qlib/us_supercore_cache/`, `~/.qlib/us_hub_v1/`, `us_apex_cache/`, or `cb_quant.db`).
-   - Production installation (`--mode install`) is explicit opt-in for when the operator promotes Stage 5.
-   - All file writes are atomic (`tmp` + `os.replace`).
-
-2. Exact OOF Fidelity & Zero-Lookahead Guardrails:
-   - Historical walk-forward dates (`2018-01-02 .. 2026-12-22`) are composed strictly from the audited
-     18-fold OOF `stage5_supercore_preds_wf.parquet` with exact `S5_AnchorBlendA_V1Blow` math
-     (`max_abs_diff == 0.0` vs `stage5_supercore_100_eval.py`).
-   - Incremental inference (`infer_stage5_oos_dates` / `run_stage5_incremental_refresh`) ONLY runs on
-     dates strictly `> last_fold_train_end` (refusing in-sample overwrites unless `allow_insample=True`),
-     uses strictly single-day cross-sectional ranks + expanding `<= D` D-1 market stats, and validates
-     100% finite checkpoint weights & outputs before replacing any artifact.
+1. Default `--mode export` writes ONLY inside `~/.qlib/us_opt_roadmap/stage5_100cagr/` (atomic `.tmp` + `os.replace`);
+   production `--mode install` is explicit opt-in, and `--mode refresh --sync-hub` refuses split-brain target dirs.
+2. Historical walk-forward dates (`2018-01-02 .. 2026-12-22`) compose audited 18-fold OOF `stage5_supercore_preds_wf.parquet`.
+   Incremental inference (`infer_stage5_oos_dates`) runs strictly `> last_fold_train_end`, enforces per-day finite
+   cross-sectional completeness, and validates 100% finite checkpoint weights & outputs before replacing artifacts.
 """
 from __future__ import annotations
 
@@ -46,6 +37,7 @@ from us_data_hub.v1.hub import (
     verify_us_manifest,
 )
 from us_supercore._refresh_common import (
+    DEFAULT_STAGE3_ORTH_PATH,
     DEFAULT_SUPERCORE_CACHE_DIR,
     DEFAULT_SUPERCORE_MODELS_DIR,
     MASTERFactorGateNet,
@@ -76,36 +68,15 @@ STAGE5_CHAMPION_TREE_GROUPS: tuple[str, ...] = (
 STAGE5_CHAMPION_MG_GROUP = "s5_g4_s5_mg20_5s"
 
 STAGE5_SIGNAL_COLS: tuple[str, ...] = (
-    "date",
-    "symbol",
-    "score_stage5",
-    "score_stage5_raw_pre_veto",
-    "z_s4_base",
-    "z_s5_het_a",
-    "z_s5_rule",
-    "z_s5_flow_mh",
-    "z_s5_dynsh_mh",
-    "z_s5_mg20",
-    "is_quality_vetoed",
-    "pit_quality_veto_v2",
-    "is_blowoff_reversal",
-    "is_stage5_vetoed",
+    "date", "symbol", "score_stage5", "score_stage5_raw_pre_veto", "z_s4_base", "z_s5_het_a",
+    "z_s5_rule", "z_s5_flow_mh", "z_s5_dynsh_mh", "z_s5_mg20",
+    "is_quality_vetoed", "pit_quality_veto_v2", "is_blowoff_reversal", "is_stage5_vetoed",
 )
 
 STAGE5_EXTRA_REGIME_COLS: tuple[str, ...] = (
-    "yc_vol_20d",
-    "move_proxy_20d",
-    "move_proxy_all_20d",
-    "rate_shock_z_252d",
-    "financing_rate_est",
-    "rate_tightening_regime",
-    "real_fed_rate",
-    "macro_claims_4w_chg",
-    "spy_h1_late_early_ats_20d",
-    "spy_h1_rsj_20d",
-    "qqq_h1_rsj_20d",
-    "tlt_h1_vol_20d",
-    "hyg_lqd_ret_20d",
+    "yc_vol_20d", "move_proxy_20d", "move_proxy_all_20d", "rate_shock_z_252d", "financing_rate_est",
+    "rate_tightening_regime", "real_fed_rate", "macro_claims_4w_chg",
+    "spy_h1_late_early_ats_20d", "spy_h1_rsj_20d", "qqq_h1_rsj_20d", "tlt_h1_vol_20d", "hyg_lqd_ret_20d",
 )
 
 
@@ -424,10 +395,17 @@ def infer_stage5_oos_dates(
     p_s5_reg = stage5_root / "alphapilot" / "stage5_regime_macro_d1.parquet"
     p_dyn = supercore_cache_dir / "supercore_dynamic_signals.parquet"
     p_ov = supercore_cache_dir / "supercore_overnight_signals.parquet"
+    p_ap_orth = supercore_cache_dir / "internal" / "alphapilot_stock_orth_d1.parquet"
+    p_oiv_stock = supercore_cache_dir / "internal" / "opt_iv_stock_d1.parquet"
     p_ms = apex_cache_dir / "market_state.parquet"
     p_miv = supercore_cache_dir / "internal" / "market_opt_iv_d1.parquet"
     p_mtm = supercore_cache_dir / "internal" / "market_treasury_macro_d1.parquet"
-    p_s3 = Path("~/.qlib/us_opt_roadmap/stage3/processed/stage3_orthogonal_panel.parquet").expanduser()
+    p_s3_local = apex_cache_dir / "stage3_orthogonal_panel.parquet"
+    p_s3 = (
+        p_s3_local
+        if p_s3_local.is_file()
+        else (DEFAULT_STAGE3_ORTH_PATH if Path(apex_cache_dir).resolve() == Path(LEGACY_APEX_CACHE).resolve() else p_s3_local)
+    )
 
     target_ts = {pd.Timestamp(d) for d in norm_targets}
 
@@ -444,9 +422,13 @@ def infer_stage5_oos_dates(
             df_x = df_x.drop_duplicates(["date", "symbol"], keep="last")
         return df_x
 
-    panel = _read_dates(p_apex)
+    panel = _read_dates(p_apex).reset_index(drop=True)
     if panel.empty:
         raise SuperCoreRefreshError(f"us_apex_panel.parquet has no rows for target dates {norm_targets}")
+    present_isos = {pd.Timestamp(d).strftime("%Y-%m-%d") for d in panel["date"].unique()}
+    missing_panel_dates = sorted(set(norm_targets) - present_isos)
+    if missing_panel_dates:
+        raise SuperCoreRefreshError(f"us_apex_panel.parquet missing target dates (fail-closed): {missing_panel_dates}")
 
     # Collect all feature names needed by trees & MASTER-Gate BEFORE validating upstream completeness
     pt_bundle = torch.load(
@@ -480,7 +462,7 @@ def infer_stage5_oos_dates(
                 f"(latest={dyn_max_iso or 'NONE'} < target={max(norm_targets)}，fail-closed)"
             )
 
-    for aux_p in (p_s5_orth, p_dyn, p_ov, p_s3):
+    for aux_p in (p_s5_orth, p_dyn, p_ov, p_ap_orth, p_oiv_stock, p_s3):
         aux = _read_dates(aux_p)
         if aux.empty or "symbol" not in aux.columns:
             continue
@@ -524,6 +506,17 @@ def infer_stage5_oos_dates(
             f"Stage 5 增量推理缺少模型必需特征列（fail-closed，拒绝填 0.0）：{missing_model_feats}"
         )
 
+    for d_val, grp in panel.groupby("date", sort=True):
+        all_nan_feats = [
+            c for c in sorted(all_feats)
+            if not np.isfinite(pd.to_numeric(grp[c], errors="coerce").to_numpy(dtype=np.float64)).any()
+        ]
+        if all_nan_feats:
+            d_iso = pd.Timestamp(d_val).strftime("%Y-%m-%d")
+            raise SuperCoreRefreshError(
+                f"Stage 5 增量推理在 {d_iso} 存在全截面无有效有限值的必需特征列（上游面板未覆盖该日，fail-closed）：{all_nan_feats}"
+            )
+
     rk_df = pd.DataFrame(index=panel.index)
     for c in sorted(all_feats):
         col_num = pd.to_numeric(panel[c], errors="coerce")
@@ -548,34 +541,7 @@ def infer_stage5_oos_dates(
         out[f"{gname}_cat"] = p_cat
 
     # 2. MASTERFactorGateNet 5-seed expert (g4)
-    # Assemble full historical market state up to max(target_ts) for causal expanding z-score
-    mkt_frames: list[pd.DataFrame] = []
-    for mp in (p_ms, p_miv, p_mtm, p_s5_reg):
-        if not mp.is_file():
-            continue
-        mf = pd.read_parquet(mp)
-        if "date" in mf.columns:
-            mf["date"] = pd.to_datetime(mf["date"]).dt.normalize()
-            mf = mf.set_index("date")
-        else:
-            mf.index = pd.to_datetime(mf.index).normalize()
-        mf = mf[~mf.index.duplicated(keep="last")].sort_index()
-        mkt_frames.append(mf)
-    if not mkt_frames:
-        raise SuperCoreRefreshError("Missing market state tables for Stage 5 MASTER-Gate inference")
-    mkt_full = mkt_frames[0].copy()
-    for mf in mkt_frames[1:]:
-        add_mc = [c for c in mf.columns if c not in mkt_full.columns]
-        if add_mc:
-            mkt_full = mkt_full.join(mf[add_mc], how="outer")
-    mkt_full = mkt_full.sort_index().ffill()
-    max_t = max(target_ts)
-    hist_dates = pd.DatetimeIndex(mkt_full.index[mkt_full.index <= max_t])
-    for t_d in sorted(target_ts):
-        if t_d not in hist_dates:
-            hist_dates = hist_dates.append(pd.DatetimeIndex([t_d])).sort_values()
-    mkt_z_full = _compute_mkt_z_matrix(mkt_full, hist_dates, mkt_cols)
-    d_to_mi = {d: i for i, d in enumerate(hist_dates)}
+    mkt_z_full, d_to_mi = _assemble_stage5_mkt_z((p_ms, p_miv, p_mtm, p_s5_reg), target_ts, mkt_cols)
 
     models: list[MASTERFactorGateNet] = []
     for sd in pt_bundle["state_dicts"]:
@@ -602,6 +568,35 @@ def infer_stage5_oos_dates(
 
     out[f"{STAGE5_CHAMPION_MG_GROUP}_mg5"] = p_mg_out
     return out.reset_index(drop=True)
+
+
+def _assemble_stage5_mkt_z(
+    mkt_paths: Sequence[Path], target_ts: set[pd.Timestamp], mkt_cols: list[str]
+) -> tuple[np.ndarray, dict[pd.Timestamp, int]]:
+    mkt_frames: list[pd.DataFrame] = []
+    for mp in mkt_paths:
+        if not mp.is_file():
+            continue
+        mf = pd.read_parquet(mp)
+        if "date" in mf.columns:
+            mf["date"] = pd.to_datetime(mf["date"]).dt.normalize()
+            mf = mf.set_index("date")
+        else:
+            mf.index = pd.to_datetime(mf.index).normalize()
+        mkt_frames.append(mf[~mf.index.duplicated(keep="last")].sort_index())
+    if not mkt_frames:
+        raise SuperCoreRefreshError("Missing market state tables for Stage 5 MASTER-Gate inference")
+    mkt_full = mkt_frames[0].copy()
+    for mf in mkt_frames[1:]:
+        add_mc = [c for c in mf.columns if c not in mkt_full.columns]
+        if add_mc:
+            mkt_full = mkt_full.join(mf[add_mc], how="outer")
+    mkt_full = mkt_full.sort_index().ffill()
+    hist_dates = pd.DatetimeIndex(mkt_full.index[mkt_full.index <= max(target_ts)])
+    for t_d in sorted(target_ts):
+        if t_d not in hist_dates:
+            hist_dates = hist_dates.append(pd.DatetimeIndex([t_d])).sort_values()
+    return _compute_mkt_z_matrix(mkt_full, hist_dates, mkt_cols), {d: i for i, d in enumerate(hist_dates)}
 
 
 def export_stage5_bundle(
@@ -680,29 +675,19 @@ def export_stage5_bundle(
         frozen_champ = str((f_doc.get("frozen_champion") or {}).get("name") or frozen_champ)
 
     meta_doc: dict[str, Any] = {
-        "schema_version": STAGE5_SCHEMA_VERSION,
-        "generated_at_utc": _utc_now(),
-        "champion_name": frozen_champ,
-        "frozen_config_sha256": frozen_sha,
-        "start_date": str(sig_df["date"].min()),
-        "wf_end_date": wf_end_iso,
-        "latest_signal_date": str(sig_df["date"].max()),
-        "inferred_tail_oos_dates": inferred_tail_dates,
-        "rows": int(len(sig_df)),
-        "trading_days": int(sig_df["date"].nunique()),
-        "universe_size": int(sig_df["symbol"].nunique()),
-        "regime_rows": int(len(reg_df)),
-        "regime_latest_date": str(reg_df["date"].max()),
-        "weight_audit": ckpt_audit,
-        "all_finite": True,
+        "schema_version": STAGE5_SCHEMA_VERSION, "generated_at_utc": _utc_now(),
+        "champion_name": frozen_champ, "frozen_config_sha256": frozen_sha,
+        "start_date": str(sig_df["date"].min()), "wf_end_date": wf_end_iso,
+        "latest_signal_date": str(sig_df["date"].max()), "inferred_tail_oos_dates": inferred_tail_dates,
+        "rows": int(len(sig_df)), "trading_days": int(sig_df["date"].nunique()),
+        "universe_size": int(sig_df["symbol"].nunique()), "regime_rows": int(len(reg_df)),
+        "regime_latest_date": str(reg_df["date"].max()), "weight_audit": ckpt_audit, "all_finite": True,
     }
-
     _atomic_to_parquet(sig_df, dst_dir / STAGE5_SIGNALS_FILENAME)
     _atomic_to_parquet(reg_df, dst_dir / STAGE5_REGIME_FILENAME)
     _atomic_write_json(meta_doc, dst_dir / STAGE5_META_FILENAME)
     return {
-        "ok": True,
-        "target_dir": str(dst_dir),
+        "ok": True, "target_dir": str(dst_dir),
         "signals_path": str(dst_dir / STAGE5_SIGNALS_FILENAME),
         "regime_path": str(dst_dir / STAGE5_REGIME_FILENAME),
         "meta_path": str(dst_dir / STAGE5_META_FILENAME),
@@ -865,9 +850,15 @@ def run_stage5_incremental_refresh(
     checkpoints_dir: Path | None = None,
     allow_insample: bool = False,
     skip_download: bool = False,
+    hub_root: Path | None = DEFAULT_US_HUB_ROOT,
+    sync_hub: bool = False,
 ) -> dict[str, Any]:
     """Fault-isolated incremental daily refresh appending strictly OOS new date(s) to existing Stage 5 bundle."""
     dst = Path(target_dir).expanduser()
+    if sync_hub and hub_root is not None and dst.resolve() != Path(supercore_cache_dir).expanduser().resolve():
+        raise SuperCoreRefreshError(
+            f"Refusing --sync-hub when target_dir ({dst}) != supercore_cache_dir ({supercore_cache_dir}) to prevent hub split-brain"
+        )
     sig_p = dst / STAGE5_SIGNALS_FILENAME
     reg_p = dst / STAGE5_REGIME_FILENAME
     meta_p = dst / STAGE5_META_FILENAME
@@ -895,12 +886,8 @@ def run_stage5_incremental_refresh(
         new_dates = [d for d in all_ov_isos if d > last_d]
 
     if not new_dates:
-        return {
-            "ok": True,
-            "status": "up_to_date",
-            "latest_signal_date": last_d,
-            "new_dates": [],
-        }
+        hub_synced = _sync_stage5_hub_checked(dst, supercore_cache_dir, hub_root, sync_hub)
+        return {"ok": True, "status": "up_to_date", "latest_signal_date": last_d, "new_dates": [], "hub_synced": hub_synced}
 
     # Ensure Stage 5 AlphaPilot panels cover max(new_dates) before OOS inference
     p_s5_orth = Path(stage5_root).expanduser() / "alphapilot" / "stage5_stock_orth_panel.parquet"
@@ -961,13 +948,22 @@ def run_stage5_incremental_refresh(
         }
     )
     _atomic_write_json(meta_doc, meta_p)
+    hub_synced = _sync_stage5_hub_checked(dst, supercore_cache_dir, hub_root, sync_hub)
     return {
-        "ok": True,
-        "status": "refreshed",
-        "latest_signal_date": str(merged["date"].max()),
-        "new_dates": new_dates,
-        "new_rows": int(len(new_sig)),
+        "ok": True, "status": "refreshed", "latest_signal_date": str(merged["date"].max()),
+        "new_dates": new_dates, "new_rows": int(len(new_sig)), "hub_synced": hub_synced,
     }
+
+
+def _sync_stage5_hub_checked(dst: Path, supercore_cache_dir: Path, hub_root: Path | None, sync_hub: bool) -> bool:
+    if not sync_hub or hub_root is None:
+        return False
+    h_root = Path(hub_root).expanduser()
+    build_us_hub(hub_root=h_root, supercore_cache=dst, use_lock=True)
+    ver = verify_us_manifest(hub_root=h_root)
+    if not ver.get("ok"):
+        raise SuperCoreRefreshError(f"us_hub_v1 manifest verification failed after Stage 5 refresh: {ver}")
+    return True
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -977,6 +973,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--target-dir", type=Path, default=None)
     parser.add_argument("--supercore-cache-dir", type=Path, default=DEFAULT_SUPERCORE_CACHE_DIR)
     parser.add_argument("--apex-cache-dir", type=Path, default=LEGACY_APEX_CACHE)
+    parser.add_argument("--hub-root", type=Path, default=DEFAULT_US_HUB_ROOT)
     parser.add_argument("--as-of", type=str, default=None)
     parser.add_argument("--no-tail-oos", action="store_true")
     parser.add_argument("--allow-insample", action="store_true")
@@ -996,6 +993,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = install_stage5_to_production(
             stage5_root=args.stage5_root,
             target_cache_dir=args.target_dir or DEFAULT_SUPERCORE_CACHE_DIR,
+            hub_root=args.hub_root,
             sync_hub=args.sync_hub,
         )
     else:
@@ -1006,6 +1004,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             supercore_cache_dir=args.supercore_cache_dir,
             apex_cache_dir=args.apex_cache_dir,
             allow_insample=args.allow_insample,
+            hub_root=args.hub_root,
+            sync_hub=args.sync_hub,
         )
 
     if args.json:

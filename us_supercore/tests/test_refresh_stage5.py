@@ -267,3 +267,133 @@ def test_export_idempotent_and_insample_guard(tmp_path: Path) -> None:
             apex_cache_dir=ap_dir,
             allow_insample=False,
         )
+
+
+def test_infer_stage5_merges_internal_alphapilot_and_optiv_and_guards_partial_nan(tmp_path: Path) -> None:
+    """Regression: Stage 5 OOS inference must merge `internal/alphapilot_stock_orth_d1` & `internal/opt_iv_stock_d1`
+    and fail closed if any multi-day target has an all-NaN cross-sectional feature column."""
+    import lightgbm as lgb
+    from catboost import CatBoostRegressor
+
+    s5_root = tmp_path / "stage5_root"
+    sc_dir = tmp_path / "sc_cache"
+    ap_dir = tmp_path / "ap_cache"
+    ckpt = s5_root / "overnight" / "checkpoints"
+    for p in (ckpt, s5_root / "alphapilot", sc_dir / "internal", ap_dir):
+        p.mkdir(parents=True, exist_ok=True)
+
+    (s5_root / "overnight" / "stage5_supercore_train_meta.json").write_text(
+        json.dumps({"fold_audit_h40": [{"train_end_date": "2026-06-30"}], "fold_audit_h20": [{"train_end_date": "2026-06-30"}]}),
+        encoding="utf-8",
+    )
+
+    feats = ["idio_mom_120d", "ats_log_20d", "opt_beta_dvix_60"]
+    rng = np.random.default_rng(7)
+    X_tr = rng.normal(size=(40, len(feats))).astype(np.float32)
+    y_tr = (0.3 * X_tr[:, 0] + 0.2 * X_tr[:, 1] - 0.1 * X_tr[:, 2]).astype(np.float32)
+
+    for g in STAGE5_CHAMPION_TREE_GROUPS:
+        gd = ckpt / g
+        gd.mkdir(parents=True, exist_ok=True)
+        dtrain = lgb.Dataset(X_tr, label=y_tr)
+        bst = lgb.train({"objective": "regression", "verbosity": -1, "min_data_in_leaf": 5, "num_threads": 1}, dtrain, num_boost_round=3)
+        bst.save_model(str(gd / "lgb_seed0.txt"))
+        cb = CatBoostRegressor(iterations=3, depth=2, verbose=False, thread_count=1, allow_writing_files=False)
+        cb.fit(X_tr, y_tr)
+        cb.save_model(str(gd / "cat_seed0.cbm"))
+        (gd / "trees_meta.json").write_text(
+            json.dumps({"tree_spec": [[f, 1] for f in feats], "last_fold": 18}),
+            encoding="utf-8",
+        )
+
+    mg_dir = ckpt / STAGE5_CHAMPION_MG_GROUP
+    mg_dir.mkdir(parents=True, exist_ok=True)
+    net = MASTERFactorGateNet(d_feat=len(feats), d_mkt=2)
+    torch.save(
+        {
+            "state_dicts": [net.state_dict()],
+            "mono_spec": [[f, 1] for f in feats],
+            "mkt_cols": ["spy_above_sma200", "ust_2y"],
+        },
+        mg_dir / "master_gate_5s.pt",
+    )
+
+    syms = [f"SYM{i:02d}" for i in range(6)]
+    days = [pd.Timestamp("2026-12-28"), pd.Timestamp("2026-12-29")]
+
+    # Base panel ONLY has `idio_mom_120d`; `ats_log_20d` & `opt_beta_dvix_60` live strictly in `sc_cache/internal/`
+    pd.DataFrame(
+        [{"date": d, "symbol": s, "idio_mom_120d": float(i) * 0.1} for d in days for i, s in enumerate(syms)]
+    ).to_parquet(ap_dir / "us_apex_panel.parquet", index=False)
+    pd.DataFrame(
+        [{"date": d.strftime("%Y-%m-%d"), "symbol": s, "score_supercore": 1.0, "is_quality_vetoed": False} for d in days for s in syms]
+    ).to_parquet(sc_dir / "supercore_overnight_signals.parquet", index=False)
+    pd.DataFrame(
+        [{"date": d, "symbol": s, "pit_quality_veto_v2": False} for d in days for s in syms]
+    ).to_parquet(s5_root / "alphapilot" / "stage5_stock_orth_panel.parquet", index=False)
+    pd.DataFrame({"spy_above_sma200": [0.04, 0.05]}, index=days).to_parquet(ap_dir / "market_state.parquet")
+    pd.DataFrame({"date": days, "ust_2y": [4.1, 4.2]}).to_parquet(
+        sc_dir / "internal" / "market_treasury_macro_d1.parquet", index=False
+    )
+
+    # First: `alphapilot_stock_orth_d1` covers BOTH days, `opt_iv_stock_d1` covers ONLY 2026-12-28 -> must fail closed on 2026-12-29!
+    pd.DataFrame(
+        [{"date": d, "symbol": s, "ats_log_20d": 10.0 + i} for d in days for i, s in enumerate(syms)]
+    ).to_parquet(sc_dir / "internal" / "alphapilot_stock_orth_d1.parquet", index=False)
+    pd.DataFrame(
+        [{"date": days[0], "symbol": s, "opt_beta_dvix_60": -0.2 * i} for i, s in enumerate(syms)]
+    ).to_parquet(sc_dir / "internal" / "opt_iv_stock_d1.parquet", index=False)
+
+    with pytest.raises(SuperCoreRefreshError, match="2026-12-29"):
+        infer_stage5_oos_dates(
+            ["2026-12-28", "2026-12-29"],
+            checkpoints_dir=ckpt,
+            stage5_root=s5_root,
+            supercore_cache_dir=sc_dir,
+            apex_cache_dir=ap_dir,
+        )
+
+    # Second: once `opt_iv_stock_d1` also covers 2026-12-29, OOS inference succeeds with 100% finite outputs
+    pd.DataFrame(
+        [{"date": d, "symbol": s, "opt_beta_dvix_60": -0.2 * i} for d in days for i, s in enumerate(syms)]
+    ).to_parquet(sc_dir / "internal" / "opt_iv_stock_d1.parquet", index=False)
+
+    preds = infer_stage5_oos_dates(
+        ["2026-12-29"],
+        checkpoints_dir=ckpt,
+        stage5_root=s5_root,
+        supercore_cache_dir=sc_dir,
+        apex_cache_dir=ap_dir,
+    )
+    assert len(preds) == len(syms)
+    for g in STAGE5_CHAMPION_TREE_GROUPS:
+        assert np.isfinite(preds[f"{g}_lgb"]).all()
+        assert np.isfinite(preds[f"{g}_cat"]).all()
+    assert np.isfinite(preds[f"{STAGE5_CHAMPION_MG_GROUP}_mg5"]).all()
+
+    # Third: `us_apex_panel` missing a requested target date (2026-12-30) must fail closed
+    with pytest.raises(SuperCoreRefreshError, match="2026-12-30"):
+        infer_stage5_oos_dates(
+            ["2026-12-29", "2026-12-30"],
+            checkpoints_dir=ckpt,
+            stage5_root=s5_root,
+            supercore_cache_dir=sc_dir,
+            apex_cache_dir=ap_dir,
+        )
+
+    # Fourth: `sync_hub=True` refuses split-brain target_dir != supercore_cache_dir
+    (s5_root / STAGE5_SIGNALS_FILENAME).write_bytes(b"")
+    pd.DataFrame([{"date": "2026-12-29", "symbol": "SYM00", "score_stage5": 1.0}]).to_parquet(
+        s5_root / STAGE5_SIGNALS_FILENAME, index=False
+    )
+    with pytest.raises(SuperCoreRefreshError, match="split-brain"):
+        run_stage5_incremental_refresh(
+            target_dir=s5_root,
+            stage5_root=s5_root,
+            supercore_cache_dir=sc_dir,
+            apex_cache_dir=ap_dir,
+            hub_root=tmp_path / "hub",
+            sync_hub=True,
+        )
+
+

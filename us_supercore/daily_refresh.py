@@ -48,6 +48,8 @@ from us_data_hub.v1.hub import (
     LEGACY_CENTURION_CACHE,
     LEGACY_SUPERCORE_CACHE,
     SUPERCORE_FILE_MAP,
+    build_us_hub,
+    verify_us_manifest,
 )
 from us_supercore._refresh_common import (
     BE_ARM_PCT,
@@ -256,9 +258,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cache_dir=args.cache_dir,
                     models_dir=args.models_dir,
                     hub_root=args.hub_root,
-                    sync_hub=sync_hub,
+                    sync_hub=False,
                 )
-                res = {"ok": True, "mode": "all", "overnight": res_ov, "post_close": res_pc}
+                ov_ok = bool(res_ov.get("ok", True)) and str(res_ov.get("status") or "ok").strip().lower() == "ok"
+                pc_ok = bool(res_pc.get("ok", True)) and str(res_pc.get("status") or "ok").strip().lower() == "ok"
+                all_ok = ov_ok and pc_ok
+                if not all_ok:
+                    comb_err_parts = [
+                        str(e)
+                        for e in (res_ov.get("error"), res_pc.get("error"))
+                        if e
+                    ]
+                    _record_status(
+                        cache_dir=args.cache_dir,
+                        hub_root=args.hub_root,
+                        mode="all",
+                        status="degraded",
+                        latest_signal_date=res_ov.get("latest_signal_date"),
+                        latest_macro_date=res_ov.get("latest_macro_date"),
+                        latest_intraday_date=res_pc.get("latest_intraday_date"),
+                        details={"degraded": True, "overnight": res_ov, "post_close": res_pc},
+                        error="; ".join(comb_err_parts) if comb_err_parts else "all_mode_degraded",
+                    )
+                if sync_hub and args.hub_root is not None:
+                    build_us_hub(args.hub_root, supercore_cache=args.cache_dir, use_lock=True)
+                    ver = verify_us_manifest(args.hub_root)
+                    if not ver.get("ok"):
+                        raise SuperCoreRefreshError(f"us_hub_v1 manifest verification failed: {ver}")
+                res = {
+                    "ok": all_ok,
+                    "status": "ok" if all_ok else "degraded",
+                    "mode": "all",
+                    "overnight": res_ov,
+                    "post_close": res_pc,
+                }
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 

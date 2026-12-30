@@ -367,17 +367,28 @@ def _record_status(
             print(f"[us_supercore][WARN] failed reading {prev_p.name}: {exc}", file=sys.stderr)
             prev = {}
 
+    eff_status = status
+    eff_error = error
+    eff_details: dict[str, Any] = dict(details) if isinstance(details, dict) else dict(prev.get("details") or {})
+    prev_status = str(prev.get("status") or "").strip().lower()
+    prev_mode = str(prev.get("mode") or "").strip().lower()
+    prev_preserved = bool((prev.get("details") or {}).get("preserved_overnight_degraded"))
+    if mode == "post_close" and str(status).strip().lower() == "ok" and prev_status == "degraded" and (prev_mode in ("overnight", "all") or prev_preserved):
+        eff_status = "degraded"
+        eff_error = str(prev.get("error") or "overnight_degraded")
+        eff_details["preserved_overnight_degraded"] = True
+
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_STATUS_VERSION,
         "updated_at_utc": _utc_now(),
         "mode": mode,
-        "status": status,
+        "status": eff_status,
         "latest_signal_date": latest_signal_date or prev.get("latest_signal_date"),
         "latest_macro_date": latest_macro_date or prev.get("latest_macro_date"),
         "latest_intraday_date": latest_intraday_date or prev.get("latest_intraday_date"),
         "sources_freshness": sources_freshness if sources_freshness is not None else prev.get("sources_freshness", {}),
-        "details": details if details is not None else prev.get("details", {}),
-        "error": error,
+        "details": eff_details,
+        "error": eff_error,
     }
     _publish_to_cache_and_hub(payload, "supercore_refresh_status.json", cache_dir=cache_dir, hub_root=hub_root)
     return payload
