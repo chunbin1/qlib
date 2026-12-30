@@ -16,6 +16,7 @@
 
 ## 3. Fail-Closed、严格时间因果与原子 I/O 铁律
 - **Fail-Closed**：生产刷新与实时推理严禁裸 `except:` 或 `except Exception: pass/continue/return`；缺失权重/特征列、NaN/Inf 权重或滞后行情必须直接抛错阻断，严禁静默填 `0.0` / 常数 `0.5` 或退回单模型。
+- **硬编码零隐瞒（有写死必主动明示）**：严禁静默写死标的/行业/合约映射表、固定汇率、占位常数或兜底种子表；凡代码中存在写死（hardcoded）项，必须在回复中主动逐项向用户说明白。
 - **严格 PIT 与 Append-Only 账本**：所有实盘预测表默认 `keep="first"` Append-Only，严禁重训回写覆盖 `<= train_end` / `<= valid_end + purge` 的样本内日期；财报/股东/淡仓数据严守真实披露日滞后生效。
 - **显式时区与崩溃安全写盘**：全自研目录禁用无时区 `datetime.now()` / `date.today()` / `pd.Timestamp.now()`（统一显式 `ET` / `CN_TZ` / `HK_TZ` / `UTC`）；所有落盘文件必须采用同目录 `PID+TID` 临时文件 + `os.replace`（异常时 `unlink` 清理残片），所有子进程调用必须带显式 `timeout=`。
 

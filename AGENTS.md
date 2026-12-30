@@ -11,6 +11,7 @@
    - On macOS, always export `KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1` (`n_jobs=0` for PyTorch DataLoader) when running lightweight tests mixing `lightgbm` and `torch`.
 4. **Causality, Fail-Closed & I/O Invariants**:
    - **Fail-Closed**: Zero bare `except:` and zero silent `except Exception: pass/continue/return` in production paths; missing features/weights or stale upstream bars must raise immediately (no silent `0.0` / `0.5` fallback).
+   - **Zero Silent Hardcoding**: Never silently hardcode ticker/sector/contract mappings, FX rates, placeholder constants, or heuristic thresholds; any hardcoded item or fallback seed MUST be explicitly disclosed to the user upfront.
    - **Append-Only & PIT**: Live prediction ledgers must default to `keep="first"` Append-Only and reject `<= train_end` / `<= valid_end + purge` in-sample overwrites.
    - **Explicit Timezones & Atomic Writes**: Zero naive `datetime.now()` / `date.today()` / `pd.Timestamp.now()` across all 13 custom modules (explicit `ET` / `CN_TZ` / `HK_TZ` / `UTC` enforced via AST test); write all disk artifacts via `PID+TID` `.tmp` + `os.replace` with `BaseException` cleanup; set `timeout=` on all `subprocess` calls; keep production scripts `<= 1,800` lines.
 5. **Pre-Commit Gate** (use Simplified Chinese for commit messages and replies):
