@@ -94,6 +94,7 @@ from cn_limit_lab._live_signals_common import (
     to_qlib_code,
     to_qmt_code,
 )
+from cn_limit_lab._live_signals_dividend import export_a1_div
 from cn_limit_lab._live_signals_io import (
     _build_daily_series_payload,
     _format_dual_metrics,
@@ -161,6 +162,7 @@ __all__ = [
     "build_pure_ranked_daily_signals_star",
     "build_trades_from_daily_targets",
     "classify_regime_code",
+    "export_a1_div",
     "export_dual20_c4_k12_supercat_etf",
     "export_macro_core5_t0_etf",
     "export_micro_m1_or_r1",
@@ -234,6 +236,11 @@ def export_strategy_signals(
             )
         elif k == "dual20_c4_k12_supercat_etf":
             res = export_dual20_c4_k12_supercat_etf(
+                hub_root=h_root, out_root=o_root, target_date=target_date,
+                history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
+            )
+        elif k == "a1_div":
+            res = export_a1_div(
                 hub_root=h_root, out_root=o_root, target_date=target_date,
                 history_days=history_days, skip_backtest=skip_backtest, names_map=names_map,
             )

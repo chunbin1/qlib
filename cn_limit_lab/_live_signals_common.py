@@ -214,6 +214,25 @@ STRATEGY_SPECS: dict[str, dict[str, Any]] = {
         "pool_label": "双创上市≥3年池(SZ300*+SH688*·ADV≥2000万·炸板否决)",
         "description": "Stage 6 盲测冠军 C4_Dual20_SuperCat：双创 SZ300*+SH688*(上市≥3年·ADV≥2000万)，CleanFlow+5m微观+外科手术炸板否决(is_blowoff_reversal_cn)+单行业≤2只(K=12·缓冲72)，叠加双创情绪温度计与黄金/纳指/10Y国债ETF防守。",
     },
+    "a1_div": {
+        "key": "a1_div",
+        "version": "hub_v2",
+        "name": "★ 红利底仓 · A1 低波红利与注销回购 · K15大金融限4",
+        "short_label": "A1低波红利回购·K15",
+        "tagline": "零ML长线底仓",
+        "recommended": True,
+        "trainable": False,
+        "default_capital": 500_000.0,
+        "min_comm": 0.0,
+        "topk": 15,
+        "buffer_rank": 35,
+        "rebalance_period": 22,
+        "execution_timing": "next_open",
+        "rebalance_time": "09:37",
+        "defensive_mode": "none",
+        "pool_label": "全A现金牛池(股息>=2.5%·真注销/护盘回购·FCF排雷·大金融<=4)",
+        "description": "零ML纯落袋事实底仓 A1：100%基于已实施分红(TTM>=2.5%)、已买完注销/护盘回购、财报真实缩股与FCF/OCF排雷，Top-15等权、申万二级<=2只且广义大金融<=4只，22交易日月度缓冲换仓。",
+    },
 }
 
 ALL_STRATEGY_KEYS: tuple[str, ...] = tuple(STRATEGY_SPECS.keys())

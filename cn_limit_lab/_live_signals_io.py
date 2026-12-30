@@ -205,6 +205,8 @@ def build_trades_from_daily_targets(
         stock_buy_prefix = "科创C3 PIT催化模型调入"
     elif strategy_key == "dual20_c4_k12_supercat_etf":
         stock_buy_prefix = "双创C4 Stage6 CleanFlow+炸板否决调入"
+    elif strategy_key == "a1_div":
+        stock_buy_prefix = "A1 低波红利与真注销回购现金牛调入"
     else:
         stock_buy_prefix = "策略信号调入"
 
