@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -184,7 +185,7 @@ def test_star_c3_v4_loads_numpy2_core_pickles(tmp_path: Path) -> None:
     assert res.get("latest_signal_date") == dates[-1].strftime("%Y-%m-%d")
 
 
-def test_default_registry_includes_supercore_and_cn_m2_c4_as_ml_cross_section() -> None:
+def test_default_registry_includes_supercore_and_cn_m2_as_ml_cross_section() -> None:
     from signal_health.registry import DEFAULT_REGISTRY
 
     by_id = {s.id: s for s in DEFAULT_REGISTRY}
@@ -206,16 +207,12 @@ def test_default_registry_includes_supercore_and_cn_m2_c4_as_ml_cross_section() 
     assert m2.loader == "micro_m2_microsoft"
     assert m2.page_link == "qlib-micro"
 
-    c4 = by_id["cn_dual20_c4"]
-    assert c4.market == "cn"
-    assert c4.kind == "ml_cross_section"
-    assert c4.loader == "dual20_c4_supercat"
-    assert c4.monitor_level == "watch"
-    assert c4.page_link == "qlib-star"
+    # 未启用的 C4 与已淘汰纯规则对照 R1 默认不纳入信号健康监控
+    assert "cn_dual20_c4" not in by_id
+    assert "cn_micro_r1" not in by_id
 
-    # 仅真正零 ML 的策略保留 rule_nav（纯规则净值）
+    # 仅真正零 ML 的主力策略保留 rule_nav（纯规则净值）
     assert by_id["cn_macro_t2"].kind == "rule_nav"
-    assert by_id["cn_micro_r1"].kind == "rule_nav"
 
 
 def test_us_supercore_and_cn_m2_c4_health_loaders_and_missing_cache_graceful(tmp_path: Path) -> None:
@@ -264,6 +261,17 @@ def test_us_supercore_and_cn_m2_c4_health_loaders_and_missing_cache_graceful(tmp
     )
     short_path = tmp_path / "supercore_intraday_be_signals.parquet"
     short_df.to_parquet(short_path, index=False)
+    # 模拟盘后刷新状态文件（无新触发事件时，latest_intraday_date 仍应推进新鲜度避免误报断更）
+    (tmp_path / "supercore_refresh_status.json").write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "latest_signal_date": "2026-12-30",
+                "latest_intraday_date": "2026-12-29",
+            }
+        ),
+        encoding="utf-8",
+    )
 
     # 3) Synthetic CN bars + Hub-v2 Bot400 & fg_micro_5m + M2 Focal OOF/live + C4 Stage6 OOF
     cn_codes = [f"SZ300{i:03d}" for i in range(40)]
@@ -425,6 +433,7 @@ def test_us_supercore_and_cn_m2_c4_health_loaders_and_missing_cache_graceful(tmp
     assert len(by_id["us_supercore_overnight"]["sub_branches"]) == 3
 
     assert by_id["us_supercore_short"]["status"] == "green"
+    assert by_id["us_supercore_short"]["freshness"]["latest_signal_date"] == "2026-12-29"
     assert len(by_id["us_supercore_short"]["sub_branches"]) == 3
 
     assert by_id["cn_micro_m2"]["kind"] == "ml_cross_section"
@@ -628,4 +637,86 @@ def test_cn_hub_loaders_ddof1_parity_lag_guard_and_c4_hold_safe_seamless(tmp_pat
     cfg_path.write_text(cfg_path.read_text(encoding="utf-8").replace("0.7", "0.9"), encoding="utf-8")
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         _read_c4_weights(cfg_path)
+
+
+def test_supercore_short_refresh_status_fail_closed_and_date_validation(tmp_path: Path) -> None:
+    """回归测试：
+    1) supercore_refresh_status.json 状态非 ok、缺失 status、status=null 或非 JSON 对象时 Fail-Closed；
+    2) 隔夜专属 latest_signal_date 不得在 latest_intraday_date 缺失/为 null 时冒充日内做空腿新鲜度；
+    3) _latest_json_date 严格校验并归一化 YYYY-MM-DD（防斜杠日期、紧凑时间戳、布尔值或占位串污染）；
+    4) _build_freshness 遇到非法 latest_signal_date（含 NaT）时 Fail-Closed 返回 stale=True。
+    """
+    from signal_health.runner import _build_freshness, _latest_json_date, _load_us_supercore_short
+
+    ev_dates = pd.bdate_range("2025-07-01", periods=40)
+    parquet_latest = ev_dates[-1].strftime("%Y-%m-%d")
+    short_df = pd.DataFrame(
+        {
+            "d": [d.strftime("%Y%m%d") for d in ev_dates],
+            "symbol": ["AAPL"] * len(ev_dates),
+            "trigger": ["S1_BadNews"] * len(ev_dates),
+            "ret_exec": [0.005] * len(ev_dates),
+        }
+    )
+    short_path = tmp_path / "supercore_intraday_be_signals.parquet"
+    short_df.to_parquet(short_path, index=False)
+    status_path = tmp_path / "supercore_refresh_status.json"
+    spec = StrategyHealthSpec(
+        id="us_supercore_short",
+        name="SuperCore Short",
+        market="us",
+        kind="event_intraday",
+        loader="us_supercore_short",
+        params={"signal_paths": [str(short_path)]},
+    )
+
+    # 1) 非 ok / 缺失 status / status=null / 非 dict 均不得推进新鲜度
+    for raw_payload in (
+        {"status": "error", "latest_intraday_date": "2026-12-30"},
+        {"status": "degraded", "latest_intraday_date": "2026-12-30"},
+        {"status": None, "latest_intraday_date": "2026-12-30"},
+        {"latest_intraday_date": "2026-12-30"},
+        ["not", "a", "dict"],
+    ):
+        status_path.write_text(json.dumps(raw_payload), encoding="utf-8")
+        assert _load_us_supercore_short(spec)["latest_signal_date"] == parquet_latest
+
+    # 2) 仅隔夜 latest_signal_date 更新而 latest_intraday_date 为 null/空时，不得误推进日内做空腿
+    for intraday_val in (None, ""):
+        status_path.write_text(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "latest_signal_date": "2026-12-30",
+                    "latest_intraday_date": intraday_val,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _load_us_supercore_short(spec)["latest_signal_date"] == parquet_latest
+
+    # 3) _latest_json_date 日期校验与归一化
+    probe_json = tmp_path / "probe.json"
+    probe_json.write_text(
+        json.dumps({"status": "ok", "a": True, "b": "N/A", "c": "today", "d": "2026-13-45", "e": "2026/12/20"}),
+        encoding="utf-8",
+    )
+    assert _latest_json_date(probe_json, keys=("a", "b", "c", "d", "e"), require_ok_status=True) == "2026-12-20"
+
+    probe_json.write_text(json.dumps({"status": "ok", "ts": "20261230T04:47:56Z"}), encoding="utf-8")
+    assert _latest_json_date(probe_json, keys=("ts",), require_ok_status=True) == "2026-12-30"
+
+    probe_json.write_text(json.dumps({"status": "ok", "d": "20261229"}), encoding="utf-8")
+    assert _latest_json_date(probe_json, keys=("d",), require_ok_status=True) == "2026-12-29"
+
+    # 斜杠日期早于 parquet_latest 时归一化为 YYYY-MM-DD，不会因 '/' > '-' 字典序误推进
+    status_path.write_text(json.dumps({"status": "ok", "latest_intraday_date": "2025/07/10"}), encoding="utf-8")
+    assert _load_us_supercore_short(spec)["latest_signal_date"] == parquet_latest
+
+    # 4) _build_freshness 对非法日期（含 NaT）必须 Fail-Closed 设为 stale=True
+    for bad_date in ("not-a-date", "20261230T0", "NaT"):
+        fresh = _build_freshness(bad_date, None, now_dt=pd.Timestamp("2026-12-31"))
+        assert fresh["lag_days"] is None
+        assert fresh["stale"] is True
+
 

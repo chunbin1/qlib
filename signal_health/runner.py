@@ -89,18 +89,22 @@ def _parse_date_col(series: pd.Series) -> pd.Series:
     return dt.dt.normalize()
 
 
-def _latest_json_date(path: Path, keys: tuple[str, ...] = ("as_of", "signal_date", "latest_date", "date")) -> str | None:
+def _latest_json_date(
+    path: Path, keys: tuple[str, ...] = ("as_of", "signal_date", "latest_date", "date"), *, require_ok_status: bool = False
+) -> str | None:
     if not path.exists():
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or (require_ok_status and str(payload.get("status") or "").strip().lower() != "ok"):
+            return None
         for k in keys:
             v = payload.get(k)
-            if v:
-                s = str(v).strip()
-                if len(s) == 8 and s.isdigit():
-                    return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
-                return s[:10]
+            s = str(v).strip() if isinstance(v, (str, int)) and not isinstance(v, bool) else ""
+            if len(s) >= 8 and s[:4].isdigit():
+                ts = pd.to_datetime(f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else s, errors="coerce")
+                if pd.notna(ts):
+                    return ts.strftime("%Y-%m-%d")
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"[signal_health][WARN] failed parsing JSON date from {path}: {exc}", file=sys.stderr)
     return None
@@ -147,9 +151,9 @@ def _build_freshness(
             sig_ts = pd.Timestamp(latest_signal_date).normalize()
             lag_days = max(0, int((ref - sig_ts).days))
             stale = lag_days > STALE_CALENDAR_DAYS
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, AttributeError) as exc:
             print(f"[signal_health][WARN] invalid latest_signal_date {latest_signal_date!r}: {exc}", file=sys.stderr)
-            lag_days = None
+            lag_days, stale = None, True
     else:
         stale = True
     return {
@@ -869,7 +873,8 @@ def _load_us_supercore_short(spec: StrategyHealthSpec) -> dict[str, Any]:
     work = df.copy()
     work["_parsed_date"] = _parse_date_col(work[date_col])
     latest_date = work["_parsed_date"].max().strftime("%Y-%m-%d") if work["_parsed_date"].notna().any() else None
-    sd = _latest_json_date(sig_path.parent / "supercore_refresh_status.json", keys=("intraday_as_of", "as_of", "date"))
+    _sc_keys = ("latest_intraday_date", "intraday_as_of", "as_of", "date")
+    sd = _latest_json_date(sig_path.parent / "supercore_refresh_status.json", keys=_sc_keys, require_ok_status=True)
     if sd and latest_date and sd > latest_date:
         latest_date = sd
 
