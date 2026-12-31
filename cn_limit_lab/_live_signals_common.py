@@ -79,6 +79,7 @@ PICKS_CSV_COLUMNS: tuple[str, ...] = (
     "amt_med20_wan",
     "turn_20d",
     "mine_rank_pct",
+    "is_financial_broad",
 )
 
 ETF_CN_NAMES: dict[str, str] = {

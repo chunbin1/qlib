@@ -64,6 +64,15 @@ DEFAULT_STAGE6_DIR = Path("~/.qlib/cn_opt_roadmap/stage6_alphapilot").expanduser
 DEFAULT_ROADMAP_SEED_DIR = Path("~/.qlib/cn_opt_roadmap/high_div_buyback").expanduser()
 DEFAULT_CACHE_DIR = DEFAULT_HUB_ROOT / "dividend_buyback_cache"
 
+# A1 流通市值、20 日成交额中位数与防追高门槛（2020-2026 四预设全量消融与审计数实证）：
+# 流通市值门槛不变（入池/持有 >=30亿、买入 >=50亿）；成交额门槛下调为入池 >=500万、买入 >=1,000万；
+# 防追高（roc_20 <= 25%）仅拦截新买，不再对老仓综合分扣减 -0.15 以避免误踢出缓冲带触发红利税
+BASE_MIN_CIRC_MV: float = 3e9
+BUY_MIN_CIRC_MV: float = 5e9
+BASE_MIN_AMT_MED20: float = 5e6
+BUY_MIN_AMT_MED20: float = 1e7
+BUY_MAX_ROC_20: float = 0.25
+
 BROAD_FINANCIAL_NAMES: frozenset[str] = frozenset({"银行Ⅱ", "保险Ⅱ", "证券Ⅱ", "多元金融"})
 BENCHMARK_ETFS: tuple[tuple[str, str, str], ...] = (
     ("SH515450", "515450", "南方标普A股大盘红利低波50ETF"),
@@ -170,7 +179,7 @@ def fetch_repurchase_ledger_em(timeout: float = 15.0) -> pd.DataFrame:
         total_pages = int(res0.get("pages") or 0)
         if total_pages < 1:
             raise RuntimeError(f"EastMoney repurchase ledger invalid total_pages={total_pages}")
-        frames = [pd.DataFrame(res0["data"])]
+        all_rows: list[dict[str, Any]] = list(res0["data"])
         for page in range(2, total_pages + 1):
             resp = sess.get(url, params={**base_params, "pageNumber": str(page)}, timeout=timeout)
             resp.raise_for_status()
@@ -179,8 +188,8 @@ def fetch_repurchase_ledger_em(timeout: float = 15.0) -> pd.DataFrame:
                 raise RuntimeError(f"EastMoney repurchase ledger page {page} failed: {jp!r}")
             rows = (jp.get("result") or {}).get("data") if isinstance(jp.get("result"), dict) else None
             if rows:
-                frames.append(pd.DataFrame(rows))
-    raw = frames[0] if len(frames) == 1 else pd.concat([f for f in frames if not f.empty], ignore_index=True)
+                all_rows.extend(rows)
+    raw = pd.DataFrame(all_rows)
 
     df = pd.DataFrame()
     df["repurchase_id"] = raw["REPURCODE"].astype(str)
@@ -417,8 +426,8 @@ def export_dividend_buyback_panel(
     refresh_network: bool = False,
 ) -> dict[str, Any]:
     """Build and atomically write the compact Low-Vol Shareholder Yield 2.0 daily panel + overview JSON."""
-    rep_df, etf_df = _ensure_external_tables(cache_dir, refresh_network=refresh_network, seed_dir=seed_dir)
     m = _load_hub_and_stage6_matrices(hub_root, stage6_dir)
+    rep_df, etf_df = _ensure_external_tables(cache_dir, refresh_network=refresh_network, seed_dir=seed_dir)
     cal: pd.DatetimeIndex = m["cal"]
     codes: list[str] = m["codes"]
     cal_dates = [d.date() for d in cal]
@@ -451,7 +460,10 @@ def export_dividend_buyback_panel(
     not_bj = np.array([not c.startswith("BJ") for c in codes], dtype=bool)[None, :]
     elig_base = (
         not_bj & (~is_st) & (~fin_risk) & (listed_days >= 252)
-        & np.isfinite(adj_close) & (adj_close > 0) & (amt_med20 >= 3e7) & (circ_mv >= 3e9) & np.isfinite(vol_60)
+        & np.isfinite(adj_close) & (adj_close > 0)
+        & (amt_med20 >= BASE_MIN_AMT_MED20)
+        & (circ_mv >= BASE_MIN_CIRC_MV)
+        & np.isfinite(vol_60)
     )
     # 非金融企业考核真实自由/经营现金流率；金融企业因吸收存款/保费计入OCF导致现金流率失真，严格按 ROE>=7.5% & E/P>=6% 考核真实盈利收益率
     nonfin_has_cash = (~is_fin_mat) & (
@@ -475,7 +487,7 @@ def export_dividend_buyback_panel(
     fcf_or_ocf = np.where(is_fin_mat, ep_clean, fcf_nonfin).astype(np.float32)
 
     def _compose(tsy_m: np.ndarray, q_m: np.ndarray) -> np.ndarray:
-        sc = (
+        return (
             0.40 * _cs_rank_pct(tsy_m, q_m)
             + 0.15 * _cs_rank_pct(fcf_or_ocf, q_m)
             + 0.05 * _cs_rank_pct(np.nan_to_num(div_cont3y, nan=0.0), q_m)
@@ -483,13 +495,13 @@ def export_dividend_buyback_panel(
             + 0.10 * _cs_rank_pct(-turn_med20, q_m)
             + 0.05 * np.nan_to_num(_cs_rank_pct(pit_bp, q_m), nan=0.5)
         ).astype(np.float32)
-        return np.where(np.nan_to_num(roc_20, nan=0.0) > 0.25, sc - 0.15, sc).astype(np.float32)
 
     score_fact = _compose(tsy_fact, q_fact)
     score_full = _compose(tsy_full, q_full)
-    liq_50 = (circ_mv >= 5e9) & (amt_med20 >= 5e7)
-    buy_fact = q_fact & liq_50 & (div_clean >= 0.025) & np.isfinite(score_fact)
-    buy_full = q_full & liq_50 & (div_clean >= 0.025) & np.isfinite(score_full)
+    buy_liq_ok = (circ_mv >= BUY_MIN_CIRC_MV) & (amt_med20 >= BUY_MIN_AMT_MED20)
+    not_chasing = np.nan_to_num(roc_20, nan=0.0) <= BUY_MAX_ROC_20
+    buy_fact = q_fact & buy_liq_ok & not_chasing & (div_clean >= 0.025) & np.isfinite(score_fact)
+    buy_full = q_full & buy_liq_ok & not_chasing & (div_clean >= 0.025) & np.isfinite(score_full)
     hold_fact = q_fact & (div_clean >= 0.015)
     hold_full = q_full & (div_clean >= 0.015)
 
@@ -513,7 +525,7 @@ def export_dividend_buyback_panel(
         "name": [names_map.get(str(c), str(c)) for c in sel_codes],
         "industry_id": sel_ind,
         "industry_name": sel_ind_names,
-        "is_financial_broad": [nm in BROAD_FINANCIAL_NAMES for nm in sel_ind_names],
+        "is_financial_broad": is_fin_mat[t_idx, j_idx].astype(bool),
         "raw_close": raw_close[t_idx, j_idx],
         "circ_mv_yi": (circ_mv[t_idx, j_idx] / 1e8).astype(np.float32),
         "amt_med20_wan": (amt_med20[t_idx, j_idx] / 1e4).astype(np.float32),
@@ -669,13 +681,14 @@ def export_a1_div(
             by=["score_fact", "code"],
             ascending=[False, True],
         )
+        has_fin_col = "is_financial_broad" in hold_sub.columns
         rows: list[dict[str, Any]] = []
         buy_cnt = 0
         for rk, rec in enumerate(hold_sub.itertuples(index=False), start=1):
             is_buy = bool(rec.buy_eligible_fact)
             if is_buy:
                 buy_cnt += 1
-            rows.append({
+            row_dict: dict[str, Any] = {
                 "code": str(rec.code),
                 "asset_type": "stock",
                 "sleeve": "dividend_eq",
@@ -689,7 +702,10 @@ def export_a1_div(
                 "circ_mv_yi": float(rec.circ_mv_yi),
                 "amt_med20_wan": float(rec.amt_med20_wan),
                 "turn_20d": float(rec.turn_med20),
-            })
+            }
+            if has_fin_col:
+                row_dict["is_financial_broad"] = bool(rec.is_financial_broad)
+            rows.append(row_dict)
         d_key = str(dt_str)
         picks_by_date[d_key] = rows
         sc_exp_by_date[d_key] = 1.0

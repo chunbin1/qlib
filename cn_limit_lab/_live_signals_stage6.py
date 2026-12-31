@@ -606,7 +606,7 @@ def export_dual20_c4_k12_supercat_etf(
     """Export Stage 6 blind-OOS champion `C4_Dual20_SuperCat` (`dual20_c4_k12_supercat_etf`).
 
     Writes standard Hub-v2 contract files into `<out_root>/dual20_c4_k12_supercat_etf/`:
-      - `picks_YYYY-MM-DD.csv` (23-column `PICKS_CSV_COLUMNS`, `signal_mode="pure_ranked_signal"`)
+      - `picks_YYYY-MM-DD.csv` (24-column `PICKS_CSV_COLUMNS`, `signal_mode="pure_ranked_signal"`)
       - `picks_YYYY-MM-DD.meta.json`
       - `latest.json`
       - `backtest_summary.json`
