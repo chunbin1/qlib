@@ -70,11 +70,11 @@ def _setup_post_close_sandbox(tmp_path: Path, *, complete_5m: bool = True) -> di
     mkt_cols = ["spy_mom_20d", "spy_vol_20d", "mkt_b1"]
 
     rng = np.random.default_rng(42)
-    # 1) H5 模型
+    # 1) H5 模型（macOS 同进程混跑 torch + lightgbm + catboost 时限制单线程防止 C++ 线程池冲突）
     x_h5 = rng.normal(size=(40, len(feats_h5))).astype(np.float32)
     y_h5 = rng.normal(0.0, 0.02, size=40).astype(np.float32)
-    m_lgb5 = lgb.LGBMRegressor(n_estimators=5, num_leaves=4, min_child_samples=5, random_state=1, verbose=-1).fit(x_h5, y_h5)
-    m_cat5 = CatBoostRegressor(iterations=5, depth=2, random_seed=1, verbose=0, allow_writing_files=False).fit(x_h5, y_h5)
+    m_lgb5 = lgb.LGBMRegressor(n_estimators=5, num_leaves=4, min_child_samples=5, n_jobs=1, random_state=1, verbose=-1).fit(x_h5, y_h5)
+    m_cat5 = CatBoostRegressor(iterations=5, depth=2, thread_count=1, random_seed=1, verbose=0, allow_writing_files=False).fit(x_h5, y_h5)
     m_lgb5.booster_.save_model(str(models_dir / "lgb_h5.txt"))
     m_cat5.save_model(str(models_dir / "cat_h5.cbm"))
 
@@ -82,8 +82,8 @@ def _setup_post_close_sandbox(tmp_path: Path, *, complete_5m: bool = True) -> di
     for prefix, fcols in (("0940", feats_0940), ("vanguard_short", feats_short), ("vanguard_long", feats_long)):
         xm = rng.normal(size=(60, len(fcols))).astype(np.float32)
         ym = rng.normal(0.01, 0.01, size=60).astype(np.float32)
-        ml = lgb.LGBMRegressor(n_estimators=5, num_leaves=4, min_child_samples=5, random_state=1, verbose=-1).fit(xm, ym)
-        mc = CatBoostRegressor(iterations=5, depth=2, random_seed=1, verbose=0, allow_writing_files=False).fit(xm, ym)
+        ml = lgb.LGBMRegressor(n_estimators=5, num_leaves=4, min_child_samples=5, n_jobs=1, random_state=1, verbose=-1).fit(xm, ym)
+        mc = CatBoostRegressor(iterations=5, depth=2, thread_count=1, random_seed=1, verbose=0, allow_writing_files=False).fit(xm, ym)
         net = tmod.CenturionEventGateNet(len(fcols), len(mkt_cols), d_model=32, nhead=4)
         if prefix == "0940":
             ml.booster_.save_model(str(models_dir / "lgb_0940.txt"))
@@ -517,5 +517,367 @@ def test_post_close_archive_reconciles_pool_mkt_b1_and_handles_luld_0945_and_unf
     assert pytest.approx(float(vg_day.loc["NVDA", "open_0940"]), abs=1e-6) == 210.0
     assert pytest.approx(float(vg_day.loc["NVDA", "ret_exec"]), abs=1e-5) == (1.0 - 199.5 / 210.0)
     assert float(vg_day.loc["SMCI", "ret_exec"]) == 0.0
+
+
+def test_post_close_legacy_bars_missing_spy_above_sma200_backfills_strict_t1_market_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧格式 live_0935_bars_20261221.json 缺少 spy_above_sma200 等大盘状态列时，
+    必须按严格因果 T-1 (2026-12-18 < 2026-12-21) 从 apex_cache/market_state.parquet 真实回填，绝不偷看当日 T 值或填 0.0。
+    """
+    paths = _setup_post_close_sandbox(tmp_path, complete_5m=True)
+    rmod = _load_mod("daily_refresh_t1_ms_backfill", US_CENTURION_DIR / "daily_refresh.py")
+    monkeypatch.setattr(rmod, "CACHE_DIR", paths["hub_view"])
+    monkeypatch.setattr(rmod, "MODELS_DIR", paths["models_dir"])
+    monkeypatch.setattr(rmod, "APEX_CACHE", paths["apex_dir"])
+    monkeypatch.setenv("CBQ_IB_DIR", str(paths["ib_dir"]))
+    monkeypatch.setenv("CBQ_ALPACA_DIR", str(paths["alp_dir"]))
+
+    # 令 Vanguard Long 也易触发，从而直接检验 feats_long 中的 spy_above_sma200 对预测分的影响
+    v_meta_p = paths["models_dir"] / "vanguard_live_meta.json"
+    v_meta = json.loads(v_meta_p.read_text(encoding="utf-8"))
+    v_meta["ml_thr_long"] = -5.0
+    v_meta_p.write_text(json.dumps(v_meta), encoding="utf-8")
+
+    # 构造 market_state.parquet：周五 2026-12-18 (T-1) 与周一 2026-12-21 (T) 取截然不同的值以严格验证零前瞻
+    ms_df = pd.DataFrame(
+        {
+            "spy_above_sma200": np.array([0.0725, -0.1850, 0.0500], dtype=np.float32),
+            "spy_mom_20d": np.array([0.0310, -0.0920, 0.0200], dtype=np.float32),
+            "spy_vol_20d": np.array([0.0115, 0.0480, 0.0100], dtype=np.float32),
+            "qqq_spy_rel_20d": np.array([0.0140, -0.0550, 0.0100], dtype=np.float32),
+            "spx_breadth_50": np.array([0.6800, 0.2100, 0.6500], dtype=np.float32),
+            "spx_cs_disp_20d": np.array([0.0190, 0.0750, 0.0200], dtype=np.float32),
+        },
+        index=pd.to_datetime(["2026-12-18", "2026-12-21", "2026-12-22"]),
+    )
+    ms_df.to_parquet(paths["apex_dir"] / "market_state.parquet")
+
+    # 准备两只事件股：NVDA (S3_ExtGap SHORT) + AAPL (S_Long_CatRev LONG，直接用 feats_long 含 spy_above_sma200)
+    full_20261221 = [
+        {
+            "d": "20261221", "bar_date": "20261221", "prev_feature_date": "20261218",
+            "sym": "NVDA", "open_1d": 202.0, "open_0940": 201.0, "prev_c": 188.0,
+            "gap": 0.0744, "vol20": 0.02, "dv20": 2e8, "beta60": 1.3,
+            "rvol5": 2.8, "cloc5": 0.15, "b1_ret": -0.005, "gap_z": 3.5, "b1_z": -0.25,
+            "mkt_b1": 0.001, "rel_b1": -0.006, "mom_5d": 0.04, "mom_20d": 0.08, "mom_60d": 0.15,
+            "pos_20d": 0.90, "tug_5d": 0.2, "fb_sent_20d": 0.1, "earn_pead_score": 0.0,
+            "m5_late_early_diff_20d_fill": 0.0, "m5_amihud_20d_fill": 0.0,
+            "pre_cnt": 0.0, "pre_qm": 0.0, "pre_qmin": 0.0, "pre_qmax": 0.0, "pre_fbm": 0.0,
+            "pre_earn": 0.0, "pre_anal": 0.0,
+            "spy_above_sma200": 0.0725, "spy_mom_20d": 0.0310, "spy_vol_20d": 0.0115,
+            "qqq_spy_rel_20d": 0.0140, "spx_breadth_50": 0.6800, "spx_cs_disp_20d": 0.0190,
+            "is_event_0940": True, "news_ok": True,
+        },
+        {
+            "d": "20261221", "bar_date": "20261221", "prev_feature_date": "20261218",
+            "sym": "AAPL", "open_1d": 100.0, "open_0940": 101.2, "prev_c": 99.5,
+            "gap": 0.005, "vol20": 0.02, "dv20": 2e8, "beta60": 1.0,
+            "rvol5": 2.2, "cloc5": 0.85, "b1_ret": 0.012, "gap_z": 0.25, "b1_z": 0.60,
+            "mkt_b1": 0.001, "rel_b1": 0.011, "mom_5d": -0.02, "mom_20d": -0.03, "mom_60d": 0.05,
+            "pos_20d": 0.15, "tug_5d": -0.1, "fb_sent_20d": 0.2, "earn_pead_score": 0.1,
+            "m5_late_early_diff_20d_fill": 0.0, "m5_amihud_20d_fill": 0.0,
+            "pre_cnt": 2.0, "pre_qm": 0.65, "pre_qmin": 0.45, "pre_qmax": 0.85, "pre_fbm": 0.5,
+            "pre_earn": 1.0, "pre_anal": 1.0,
+            "spy_above_sma200": 0.0725, "spy_mom_20d": 0.0310, "spy_vol_20d": 0.0115,
+            "qqq_spy_rel_20d": 0.0140, "spx_breadth_50": 0.6800, "spx_cs_disp_20d": 0.0190,
+            "is_event_0940": True, "news_ok": True,
+        },
+    ]
+    _write_5m_csv(paths["ib_dir"] / "NVDA_5m_raw.csv", "20261221", open_px=201.0, end_time="15:55")
+    _write_5m_csv(paths["ib_dir"] / "AAPL_5m_raw.csv", "20261221", open_px=101.2, end_time="15:55")
+
+    # 1) 先用显式带齐 T-1 大盘列的 JSON 跑出真值基准 ref_vg
+    bars_21_p = paths["hub_view"] / "live_0935_bars_20261221.json"
+    vg_p = paths["hub_gold"] / "vanguard_intraday_signals.parquet"
+    cent_p = paths["hub_gold"] / "centurion_intraday_signals.parquet"
+    vg_seed = pd.read_parquet(vg_p)
+    cent_seed = pd.read_parquet(cent_p)
+
+    bars_21_p.write_text(json.dumps(full_20261221), encoding="utf-8")
+    res_ref = rmod.archive_post_close_intraday_signals(
+        "2026-12-21",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert res_ref["status"] == "ok" and "20261221" in res_ref["archived_dates"]
+    ref_vg_21 = pd.read_parquet(vg_p).query("d == '20261221'").sort_values("sym").reset_index(drop=True)
+    assert set(ref_vg_21["sym"]) == {"AAPL", "NVDA"}
+
+    # 2) 还原基线信号表，并把 live_0935_bars_20261221.json 降级为缺少 spy_above_sma200 / spy_mom_20d 且省略 prev_feature_date 的旧格式
+    vg_seed.to_parquet(vg_p, index=False)
+    cent_seed.to_parquet(cent_p, index=False)
+    legacy_rows = []
+    for row in full_20261221:
+        r_copy = dict(row)
+        for drop_k in ("spy_above_sma200", "spy_mom_20d", "prev_feature_date"):
+            r_copy.pop(drop_k, None)
+        legacy_rows.append(r_copy)
+    bars_21_p.write_text(json.dumps(legacy_rows), encoding="utf-8")
+
+    res_backfill = rmod.archive_post_close_intraday_signals(
+        "2026-12-21",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert res_backfill["status"] == "ok"
+    assert res_backfill["failed_dates"] == []
+    assert "20261221" in res_backfill["archived_dates"]
+
+    got_vg_21 = pd.read_parquet(vg_p).query("d == '20261221'").sort_values("sym").reset_index(drop=True)
+    pd.testing.assert_frame_equal(ref_vg_21, got_vg_21, check_exact=False, atol=1e-6, rtol=1e-6)
+
+
+def test_post_close_market_state_backfill_fail_closed_on_missing_col_date_nan_or_lookahead(
+    tmp_path: Path,
+) -> None:
+    """严格 Fail-Closed 校验：market_state.parquet 缺失文件、缺列、缺严格 T-1 日期、值为 NaN 或 prev_feature_date >= dv 时必须抛 ValueError。"""
+    from us_centurion._post_close_helpers import backfill_lagged_market_state_cols
+
+    apex_dir = tmp_path / "apex_fc"
+    apex_dir.mkdir(parents=True, exist_ok=True)
+    base_df = pd.DataFrame([{"d": "20261221", "prev_feature_date": "20261218", "sym": "NVDA", "gap_z": 3.5}])
+
+    # (a) market_state.parquet 不存在 -> ValueError
+    with pytest.raises(ValueError, match="fail-closed"):
+        backfill_lagged_market_state_cols(
+            base_df, "20261221", ["gap_z", "spy_above_sma200"], apex_cache=apex_dir, context="test_no_ms"
+        )
+
+    # (b) market_state.parquet 存在但缺 spy_above_sma200 真列 -> ValueError
+    pd.DataFrame(
+        {"spy_mom_20d": [0.02]}, index=pd.to_datetime(["2026-12-18"])
+    ).to_parquet(apex_dir / "market_state.parquet")
+    with pytest.raises(ValueError, match="spy_above_sma200"):
+        backfill_lagged_market_state_cols(
+            base_df, "20261221", ["gap_z", "spy_above_sma200"], apex_cache=apex_dir, context="test_missing_col"
+        )
+
+    # (c) market_state.parquet 仅有 T-2 (2026-12-17) 与当日 T (2026-12-21)，缺少 T-1 (2026-12-18) -> 拒绝退回 T-2 或偷看 T
+    pd.DataFrame(
+        {"spy_above_sma200": [0.04, 0.05]}, index=pd.to_datetime(["2026-12-17", "2026-12-21"])
+    ).to_parquet(apex_dir / "market_state.parquet")
+    with pytest.raises(ValueError, match="20261218"):
+        backfill_lagged_market_state_cols(
+            base_df, "20261221", ["gap_z", "spy_above_sma200"], apex_cache=apex_dir, context="test_missing_t1_date"
+        )
+
+    # (d) market_state.parquet 在 T-1 (2026-12-18) 的值为 NaN（即便当日 T=2026-12-21 有值，且 JSON 传全 None）-> 拒绝填 0.0
+    pd.DataFrame(
+        {"spy_above_sma200": [np.nan, 0.05]}, index=pd.to_datetime(["2026-12-18", "2026-12-21"])
+    ).to_parquet(apex_dir / "market_state.parquet")
+    nan_col_df = base_df.assign(spy_above_sma200=np.nan)
+    with pytest.raises(ValueError, match="NaN"):
+        backfill_lagged_market_state_cols(
+            nan_col_df, "20261221", ["gap_z", "spy_above_sma200"], apex_cache=apex_dir, context="test_t1_nan"
+        )
+
+    # (e) prev_feature_date >= target_ymd (前瞻污染) -> ValueError
+    pd.DataFrame(
+        {"spy_above_sma200": [0.04, 0.05]}, index=pd.to_datetime(["2026-12-18", "2026-12-21"])
+    ).to_parquet(apex_dir / "market_state.parquet")
+    bad_pfd_df = pd.DataFrame([{"d": "20261221", "prev_feature_date": "20261221", "sym": "NVDA", "gap_z": 3.5}])
+    with pytest.raises(ValueError, match="违反 T-1 严格因果"):
+        backfill_lagged_market_state_cols(
+            bad_pfd_df, "20261221", ["gap_z", "spy_above_sma200"], apex_cache=apex_dir, context="test_lookahead_pfd"
+        )
+
+    # (f) CR 回归：已存在的个股稀疏列（如 earn_pead_score / fb_sent_20d）在当日事件股全为 NaN 时绝不误杀，
+    #     而同日缺失或全 NaN 的真实大盘状态列（如 spy_above_sma200）仍严格走 T-1 回填与 Fail-Closed
+    sparse_stock_df = pd.DataFrame(
+        [
+            {
+                "d": "20261221",
+                "prev_feature_date": "20261218",
+                "sym": "NVDA",
+                "gap_z": 3.5,
+                "earn_pead_score": np.nan,
+                "fb_sent_20d": np.nan,
+                "spy_above_sma200": np.nan,
+                "mkt_b1": 0.001,
+            }
+        ]
+    )
+    filled_sparse = backfill_lagged_market_state_cols(
+        sparse_stock_df,
+        "20261221",
+        ["gap_z", "earn_pead_score", "fb_sent_20d", "spy_above_sma200", "mkt_b1"],
+        mkt_cols=["spy_above_sma200", "mkt_b1"],
+        apex_cache=apex_dir,
+        context="test_sparse_stock_nan_allowed",
+    )
+    assert pytest.approx(float(filled_sparse["spy_above_sma200"].iloc[0]), abs=1e-6) == 0.04
+    assert pd.isna(filled_sparse["earn_pead_score"].iloc[0])
+
+    # 即使无 market_state.parquet，只要大盘列已有效、仅个股稀疏列全 NaN，也绝不误报
+    no_ms_dir = tmp_path / "no_ms_sparse"
+    no_ms_dir.mkdir(parents=True, exist_ok=True)
+    ok_sparse_no_ms = backfill_lagged_market_state_cols(
+        sparse_stock_df.assign(spy_above_sma200=0.04),
+        "20261221",
+        ["gap_z", "earn_pead_score", "fb_sent_20d", "spy_above_sma200", "mkt_b1"],
+        mkt_cols=["mkt_b1"],
+        apex_cache=no_ms_dir,
+        context="test_sparse_stock_no_ms",
+    )
+    assert pytest.approx(float(ok_sparse_no_ms["spy_above_sma200"].iloc[0]), abs=1e-6) == 0.04
+
+    # 但若大盘列 spy_above_sma200 全 NaN 且无 market_state.parquet，则必须 Fail-Closed 抛 ValueError
+    with pytest.raises(ValueError, match="spy_above_sma200"):
+        backfill_lagged_market_state_cols(
+            sparse_stock_df,
+            "20261221",
+            ["gap_z", "earn_pead_score", "spy_above_sma200", "mkt_b1"],
+            mkt_cols=["mkt_b1"],
+            apex_cache=no_ms_dir,
+            context="test_mkt_nan_no_ms_fails",
+        )
+
+
+def test_post_close_fault_isolation_bad_day_does_not_block_subsequent_healthy_days_and_self_heals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """结构隐患 (a) 回归：20261221 单日缺列/上游未就绪报错时，绝不连坐阻塞后续字段齐全的 20261222 归档；
+    同时必须如实返回 status='partial_error' 与 failed_dates=['20261221']（绝不静默伪造 'ok'），且上游修复后自动自愈。
+    """
+    paths = _setup_post_close_sandbox(tmp_path, complete_5m=True)
+    rmod = _load_mod("daily_refresh_fault_iso", US_CENTURION_DIR / "daily_refresh.py")
+    monkeypatch.setattr(rmod, "CACHE_DIR", paths["hub_view"])
+    monkeypatch.setattr(rmod, "MODELS_DIR", paths["models_dir"])
+    monkeypatch.setattr(rmod, "APEX_CACHE", paths["apex_dir"])
+    monkeypatch.setenv("CBQ_IB_DIR", str(paths["ib_dir"]))
+    monkeypatch.setenv("CBQ_ALPACA_DIR", str(paths["alp_dir"]))
+
+    # 构造缺 spy_above_sma200 的 20261221 JSON（且此时 apex_dir 尚无 market_state.parquet），20261222 则是完整健康的
+    bars_22 = json.loads((paths["hub_view"] / "live_0935_bars_20261222.json").read_text(encoding="utf-8"))
+    bars_21_broken = []
+    for r in bars_22:
+        r21 = {**r, "d": "20261221", "bar_date": "20261221", "prev_feature_date": "20261218"}
+        r21.pop("spy_above_sma200", None)
+        bars_21_broken.append(r21)
+    (paths["hub_view"] / "live_0935_bars_20261221.json").write_text(json.dumps(bars_21_broken), encoding="utf-8")
+    # 将 NVDA 5m CSV 同时写入 20261221 与 20261222 两日完整收盘 K 线
+    _write_5m_csv(paths["ib_dir"] / "NVDA_5m_raw.csv", "20261221", open_px=200.0, end_time="15:55")
+    df_21 = pd.read_csv(paths["ib_dir"] / "NVDA_5m_raw.csv")
+    _write_5m_csv(paths["ib_dir"] / "NVDA_5m_22.csv", "20261222", open_px=202.0, end_time="15:55")
+    df_22 = pd.read_csv(paths["ib_dir"] / "NVDA_5m_22.csv")
+    pd.concat([df_21, df_22], ignore_index=True).to_csv(paths["ib_dir"] / "NVDA_5m_raw.csv", index=False)
+
+    # Run 1：20261221 Vanguard 缺列且无 market_state.parquet -> 失败被隔离；20261222 正常完成归档！
+    res1 = rmod.run_post_close(as_of="2026-12-22", skip_apex_refresh=True)
+    arch1 = res1["intraday_archive"]
+    assert arch1["status"] == "partial_error"
+    assert arch1["failed_dates"] == ["20261221"]
+    assert "20261221" in arch1["errors"]
+    assert any("20261221" in w and "spy_above_sma200" in w for w in arch1["warnings"])
+    assert arch1["archived_dates"] == ["20261222"]
+    assert arch1["vanguard_appended"] >= 1
+
+    vg_after1 = pd.read_parquet(paths["hub_gold"] / "vanguard_intraday_signals.parquet")
+    assert "20261222" in set(vg_after1["d"])
+    assert "20261221" not in set(vg_after1["d"])
+
+    # Run 2（未修复前重跑）：已归档的 20261222 不重复执行，但未修复的 20261221 绝不被静默遗忘成 'ok'
+    arch2 = rmod.archive_post_close_intraday_signals(
+        "2026-12-22",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert arch2["status"] == "error"
+    assert arch2["failed_dates"] == ["20261221"]
+    assert arch2["archived_dates"] == []
+
+    # Run 3（补齐上游 market_state.parquet T-1=2026-12-18 后重跑）：20261221 自动自愈追平，status 恢复 'ok'
+    pd.DataFrame(
+        {
+            "spy_above_sma200": np.array([0.055], dtype=np.float32),
+            "spy_mom_20d": np.array([0.02], dtype=np.float32),
+            "spy_vol_20d": np.array([0.01], dtype=np.float32),
+        },
+        index=pd.to_datetime(["2026-12-18"]),
+    ).to_parquet(paths["apex_dir"] / "market_state.parquet")
+
+    arch3 = rmod.archive_post_close_intraday_signals(
+        "2026-12-22",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert arch3["status"] == "ok"
+    assert arch3["failed_dates"] == []
+    assert arch3["archived_dates"] == ["20261221"]
+    vg_after3 = pd.read_parquet(paths["hub_gold"] / "vanguard_intraday_signals.parquet")
+    assert {"20261221", "20261222"}.issubset(set(vg_after3["d"]))
+
+
+def test_post_close_sparse_zero_hit_vanguard_advances_watermark_without_repeated_rescan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """结构隐患 (b) 回归：Vanguard 稀疏表在 0 命中日不写行（max_vg_d 不变），但隐藏账本记录 0 命中水位后，
+    后续盘后刷新不再反复回扫该历史 0 命中日。
+    """
+    paths = _setup_post_close_sandbox(tmp_path, complete_5m=True)
+    rmod = _load_mod("daily_refresh_sparse_0hit", US_CENTURION_DIR / "daily_refresh.py")
+    monkeypatch.setattr(rmod, "CACHE_DIR", paths["hub_view"])
+    monkeypatch.setattr(rmod, "MODELS_DIR", paths["models_dir"])
+    monkeypatch.setattr(rmod, "APEX_CACHE", paths["apex_dir"])
+    monkeypatch.setenv("CBQ_IB_DIR", str(paths["ib_dir"]))
+    monkeypatch.setenv("CBQ_ALPACA_DIR", str(paths["alp_dir"]))
+
+    # 将 Vanguard 阈值调高至 +99.0 模拟当日有 09:35 事件但 Vanguard 0 命中
+    v_meta_p = paths["models_dir"] / "vanguard_live_meta.json"
+    v_meta = json.loads(v_meta_p.read_text(encoding="utf-8"))
+    v_meta["ml_thr_short"] = 99.0
+    v_meta["ml_thr_long"] = 99.0
+    v_meta_p.write_text(json.dumps(v_meta), encoding="utf-8")
+
+    arch1 = rmod.archive_post_close_intraday_signals(
+        "2026-12-22",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert arch1["status"] == "ok"
+    assert arch1["archived_dates"] == ["20261222"]
+    assert arch1["vanguard_appended"] == 0
+    vg_df = pd.read_parquet(paths["hub_gold"] / "vanguard_intraday_signals.parquet")
+    assert str(vg_df["d"].max()) == "20261122"  # 稀疏表本身零伪造占位行
+
+    # 第二次运行：通过拦截 _predict_day_ensemble 断言 0 命中日 20261222 不会再被重复扫描推理
+    infer_calls: list[str] = []
+    orig_predict = rmod._predict_day_ensemble
+
+    def _spy_predict(day_df: pd.DataFrame, *args: Any, **kwargs: Any) -> Any:
+        infer_calls.append(str(day_df["d"].iloc[0]))
+        return orig_predict(day_df, *args, **kwargs)
+
+    monkeypatch.setattr(rmod, "_predict_day_ensemble", _spy_predict)
+
+    arch2 = rmod.archive_post_close_intraday_signals(
+        "2026-12-22",
+        cache_dir=paths["hub_view"],
+        models_dir=paths["models_dir"],
+        apex_cache=paths["apex_dir"],
+        ib_dir=paths["ib_dir"],
+        alpaca_dir=paths["alp_dir"],
+    )
+    assert arch2["status"] == "skipped"
+    assert arch2["archived_dates"] == []
+    assert arch2["failed_dates"] == []
+    assert infer_calls == []
+
 
 

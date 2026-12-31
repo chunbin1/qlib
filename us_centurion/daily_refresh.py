@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
@@ -146,7 +147,7 @@ def _resolve_atomic_target(path: Path) -> Path:
 def _atomic_write_text(path: Path, text: str) -> None:
     target = _resolve_atomic_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, target)
@@ -158,7 +159,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
     target = _resolve_atomic_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         df.to_parquet(tmp, index=False)
         os.replace(tmp, target)
@@ -468,7 +469,7 @@ def archive_post_close_intraday_signals(
     """
     c_dir = Path(cache_dir).expanduser() if cache_dir is not None else CACHE_DIR
     m_dir = Path(models_dir).expanduser() if models_dir is not None else MODELS_DIR
-    _ = apex_cache
+    eff_apex = Path(apex_cache).expanduser() if apex_cache is not None else APEX_CACHE
     eff_ib, eff_alp = _resolve_5m_dirs(ib_dir=ib_dir, alpaca_dir=alpaca_dir)
     target_ymd = _norm_ymd(target_d)
     assert target_ymd is not None
@@ -493,23 +494,36 @@ def archive_post_close_intraday_signals(
         print(f"[WARN] {msg}", file=sys.stderr, flush=True)
         return {"status": "skipped", "target_d": target_ymd, "warning": msg, "centurion_appended": 0, "vanguard_appended": 0}
 
-    max_cent_d = str(cent_old["d"].astype(str).max()) if (cent_old is not None and not cent_old.empty) else ""
-    max_vg_d = str(vg_old["d"].astype(str).max()) if (vg_old is not None and not vg_old.empty) else ""
-    floor_d = min(d for d in (max_cent_d, max_vg_d) if d) if (max_cent_d or max_vg_d) else ""
+    from us_centurion._post_close_helpers import (
+        archive_centurion_day,
+        archive_vanguard_day,
+        load_intraday_archive_state,
+        resolve_intraday_archive_state_path,
+        save_intraday_archive_state,
+        select_intraday_archive_dates,
+    )
 
-    # 收集需归档的日期：Append-Only 仅处理尚未归档且严格大于各自训练截止日的新增日期
     existing_cent_dates = set(cent_old["d"].astype(str).unique()) if (cent_old is not None and not cent_old.empty) else set()
     existing_vg_dates = set(vg_old["d"].astype(str).unique()) if (vg_old is not None and not vg_old.empty) else set()
-    cand_dates: set[str] = set()
-    if (cent_old is not None and target_ymd not in existing_cent_dates) or (
-        vg_old is not None and target_ymd not in existing_vg_dates
-    ):
-        cand_dates.add(target_ymd)
-    for bp in sorted(c_dir.glob("live_0935_bars_*.json")):
-        stem_d = bp.stem.removeprefix("live_0935_bars_")
-        if len(stem_d) == 8 and stem_d.isdigit() and stem_d <= target_ymd and (not floor_d or stem_d > floor_d):
-            cand_dates.add(stem_d)
-    dates_to_process = sorted(cand_dates)[-10:]
+    state_p = resolve_intraday_archive_state_path(c_dir)
+    arch_state = load_intraday_archive_state(state_p)
+    cent_counts: dict[str, int] = dict(arch_state["centurion_counts"])
+    vg_counts: dict[str, int] = dict(arch_state["vanguard_counts"])
+    persisted_failed: dict[str, str] = {
+        d: err
+        for d, err in (arch_state["failed_dates"] or {}).items()
+        if (c_dir / f"live_0935_bars_{d}.json").is_file()
+    }
+    arch_state["failed_dates"] = dict(persisted_failed)
+    dates_to_process, settled_cent_dates, settled_vg_dates = select_intraday_archive_dates(
+        target_ymd,
+        cache_dir=c_dir,
+        has_centurion=cent_old is not None,
+        existing_cent_dates=existing_cent_dates,
+        has_vanguard=vg_old is not None,
+        existing_vg_dates=existing_vg_dates,
+        state=arch_state,
+    )
 
     b01_mod = _load_module("build_01_archive", US_CENTURION_DIR / "01_build_centurion_dataset.py")
     vmod = _load_module("vanguard_04_archive", US_CENTURION_DIR / "04_build_and_train_vanguard.py")
@@ -518,7 +532,11 @@ def archive_post_close_intraday_signals(
     cent_appended = 0
     vg_appended = 0
     archived_dates: list[str] = []
+    failed_dates: list[str] = []
+    failed_errors: dict[str, str] = {}
     skipped_warnings: list[str] = []
+    mkt_state_cache: dict[str, pd.DataFrame | None] = {}
+    state_dirty = False
 
     for dv in dates_to_process:
         bars_json_p = c_dir / f"live_0935_bars_{dv}.json"
@@ -530,9 +548,13 @@ def archive_post_close_intraday_signals(
         try:
             raw_rows = json.loads(bars_json_p.read_text(encoding="utf-8"))
         except Exception as exc:
-            warn_s = f"日期 {dv} 无法解析 {bars_json_p.name}：{exc}"
-            print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
-            skipped_warnings.append(warn_s)
+            err_s = f"日期 {dv} 无法解析 {bars_json_p.name}：{type(exc).__name__}: {exc}"
+            print(f"[ERROR] {err_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(err_s)
+            failed_dates.append(dv)
+            failed_errors[dv] = f"{type(exc).__name__}: {exc}"
+            persisted_failed[dv] = failed_errors[dv]
+            state_dirty = True
             continue
         if not isinstance(raw_rows, list) or not raw_rows:
             warn_s = f"日期 {dv} {bars_json_p.name} 为空，跳过当日日内信号增量归档"
@@ -540,367 +562,240 @@ def archive_post_close_intraday_signals(
             skipped_warnings.append(warn_s)
             continue
 
-        day_df = pd.DataFrame(raw_rows)
-        day_df["d"] = dv
-        day_df = _reconcile_pool_mkt_b1(
-            day_df, target_ymd=dv, apex_cache=apex_cache, ib_dir=eff_ib, alpaca_dir=eff_alp
-        )
-        day_df = _prepare_morning_derived_features(day_df)
-        if "is_event_0940" in day_df.columns:
-            ev_df = day_df[day_df["is_event_0940"].fillna(False).astype(bool)].copy()
-        else:
-            m940 = (
-                (pd.to_numeric(day_df["gap_z"], errors="coerce").abs() >= 1.1)
-                | (pd.to_numeric(day_df["rvol5"], errors="coerce") >= 1.6)
-                | (pd.to_numeric(day_df.get("pre_cnt", 0), errors="coerce") > 0)
+        try:
+            day_df = pd.DataFrame(raw_rows)
+            day_df["d"] = dv
+            day_df = _reconcile_pool_mkt_b1(
+                day_df, target_ymd=dv, apex_cache=eff_apex, ib_dir=eff_ib, alpaca_dir=eff_alp
             )
-            ev_df = day_df[m940].copy()
-        ev_df = ev_df.sort_values("sym").drop_duplicates("sym", keep="last").reset_index(drop=True)
-        if ev_df.empty:
-            archived_dates.append(dv)
-            continue
-
-        # 加载当日完整 5m K 线，严格验证收盘 bar 覆盖率，避免写入半日残缺脏行
-        min_close_t = "12:55" if _is_nyse_early_close(dv) else "15:50"
-        v_meta_p = m_dir / "vanguard_live_meta.json"
-        v_meta = json.loads(v_meta_p.read_text(encoding="utf-8")) if v_meta_p.is_file() else {}
-        sh_vwap_arm = float(v_meta.get("short_vwap_arm_pct", 0.0))
-        sh_vwap_t = str(v_meta.get("short_vwap_min_time", "09:40"))
-        lg_vwap_arm = float(v_meta.get("long_vwap_arm_pct", 0.0))
-        lg_vwap_t = str(v_meta.get("long_vwap_min_time", "09:40"))
-        sh_trail_arm = float(v_meta.get("short_trail_arm_pct", 0.0))
-        sh_trail_gb = float(v_meta.get("short_trail_giveback", 0.0))
-        lg_trail_arm = float(v_meta.get("long_trail_arm_pct", 0.0))
-        lg_trail_gb = float(v_meta.get("long_trail_giveback", 0.0))
-
-        # 检查当日整体 5m K 线是否已收盘补齐（用于区分“全市场盘中残缺 5m”与“单只标的早盘 LULD 熔断全天停牌”）
-        spy5_chk = _load_symbol_5m_day("SPY", dv, eff_ib, eff_alp)
-        day_session_closed = bool(spy5_chk is not None and not spy5_chk.empty and str(spy5_chk["t"].iloc[-1]) >= min_close_t)
-        sub5_cache: dict[str, pd.DataFrame | None] = {}
-        for _, r in ev_df.iterrows():
-            sym = str(r["sym"])
-            s5 = _load_symbol_5m_day(sym, dv, eff_ib, eff_alp)
-            sub5_cache[sym] = s5
-            if s5 is not None and not s5.empty and str(s5["t"].iloc[-1]) >= min_close_t:
-                day_session_closed = True
-
-        m5_metrics: dict[str, dict[str, Any]] = {}
-        for _, r in ev_df.iterrows():
-            sym = str(r["sym"])
-            sub5 = sub5_cache.get(sym)
-            if sub5 is None or sub5.empty:
+            day_df = _prepare_morning_derived_features(day_df)
+            if "is_event_0940" in day_df.columns:
+                ev_df = day_df[day_df["is_event_0940"].fillna(False).astype(bool)].copy()
+            else:
+                m940 = (
+                    (pd.to_numeric(day_df["gap_z"], errors="coerce").abs() >= 1.1)
+                    | (pd.to_numeric(day_df["rvol5"], errors="coerce") >= 1.6)
+                    | (pd.to_numeric(day_df.get("pre_cnt", 0), errors="coerce") > 0)
+                )
+                ev_df = day_df[m940].copy()
+            ev_df = ev_df.sort_values("sym").drop_duplicates("sym", keep="last").reset_index(drop=True)
+            if ev_df.empty:
+                if cent_old is not None:
+                    cent_counts[dv] = 0
+                    settled_cent_dates.add(dv)
+                if vg_old is not None:
+                    vg_counts[dv] = 0
+                    settled_vg_dates.add(dv)
+                persisted_failed.pop(dv, None)
+                state_dirty = True
+                archived_dates.append(dv)
                 continue
-            ts_arr = sub5["t"].to_numpy()
-            o_a = sub5["open"].to_numpy(dtype=np.float64)
-            h_a = sub5["high"].to_numpy(dtype=np.float64)
-            l_a = sub5["low"].to_numpy(dtype=np.float64)
-            c_a = sub5["close"].to_numpy(dtype=np.float64)
-            v_a = sub5["volume"].to_numpy(dtype=np.float64)
 
-            ent_res = b01_mod.resolve_0935_entry_bar(ts_arr, o_a, c_a)
-            if ent_res is None:
-                continue
-            i_ent, ent_px, ent_status = ent_res
+            # 加载当日完整 5m K 线，严格验证收盘 bar 覆盖率，避免写入半日残缺脏行
+            min_close_t = "12:55" if _is_nyse_early_close(dv) else "15:50"
+            v_meta_p = m_dir / "vanguard_live_meta.json"
+            v_meta = json.loads(v_meta_p.read_text(encoding="utf-8")) if v_meta_p.is_file() else {}
+            sh_vwap_arm = float(v_meta.get("short_vwap_arm_pct", 0.0))
+            sh_vwap_t = str(v_meta.get("short_vwap_min_time", "09:40"))
+            lg_vwap_arm = float(v_meta.get("long_vwap_arm_pct", 0.0))
+            lg_vwap_t = str(v_meta.get("long_vwap_min_time", "09:40"))
+            sh_trail_arm = float(v_meta.get("short_trail_arm_pct", 0.0))
+            sh_trail_gb = float(v_meta.get("short_trail_giveback", 0.0))
+            lg_trail_arm = float(v_meta.get("long_trail_arm_pct", 0.0))
+            lg_trail_gb = float(v_meta.get("long_trail_giveback", 0.0))
 
-            if ent_status == "unfilled" or i_ent < 0:
-                if not day_session_closed or not (np.isfinite(ent_px) and ent_px > 0.0):
+            # 检查当日整体 5m K 线是否已收盘补齐（用于区分“全市场盘中残缺 5m”与“单只标的早盘 LULD 熔断全天停牌”）
+            spy5_chk = _load_symbol_5m_day("SPY", dv, eff_ib, eff_alp)
+            day_session_closed = bool(spy5_chk is not None and not spy5_chk.empty and str(spy5_chk["t"].iloc[-1]) >= min_close_t)
+            sub5_cache: dict[str, pd.DataFrame | None] = {}
+            for _, r in ev_df.iterrows():
+                sym = str(r["sym"])
+                s5 = _load_symbol_5m_day(sym, dv, eff_ib, eff_alp)
+                sub5_cache[sym] = s5
+                if s5 is not None and not s5.empty and str(s5["t"].iloc[-1]) >= min_close_t:
+                    day_session_closed = True
+
+            m5_metrics: dict[str, dict[str, Any]] = {}
+            for _, r in ev_df.iterrows():
+                sym = str(r["sym"])
+                sub5 = sub5_cache.get(sym)
+                if sub5 is None or sub5.empty:
                     continue
+                ts_arr = sub5["t"].to_numpy()
+                o_a = sub5["open"].to_numpy(dtype=np.float64)
+                h_a = sub5["high"].to_numpy(dtype=np.float64)
+                l_a = sub5["low"].to_numpy(dtype=np.float64)
+                c_a = sub5["close"].to_numpy(dtype=np.float64)
+                v_a = sub5["volume"].to_numpy(dtype=np.float64)
+
+                ent_res = b01_mod.resolve_0935_entry_bar(ts_arr, o_a, c_a)
+                if ent_res is None:
+                    continue
+                i_ent, ent_px, ent_status = ent_res
+
+                if ent_status == "unfilled" or i_ent < 0:
+                    if not day_session_closed or not (np.isfinite(ent_px) and ent_px > 0.0):
+                        continue
+                    m5_metrics[sym] = {
+                        "open_0940_m5": float(ent_px),
+                        "entry_status": "unfilled",
+                        "is_unfilled": True,
+                        "raw_0940": 0.0,
+                        "sh_0940_15": 0.0,
+                        "sh_0940_20": 0.0,
+                        "lg_0940_20": 0.0,
+                        "ret_sh_exec": 0.0,
+                        "ret_lg_exec": 0.0,
+                    }
+                    continue
+
+                if len(sub5) < 2 or ts_arr[-1] < min_close_t:
+                    continue
+                if not (np.isfinite(o_a[i_ent]) and o_a[i_ent] > 0.0 and np.isfinite(c_a[-1]) and c_a[-1] > 0.0):
+                    continue
+                v20 = float(r.get("vol20") if pd.notna(r.get("vol20")) else 0.02)
+                stp_15 = max(0.025, 1.5 * v20)
+                stp_20 = max(0.025, 2.0 * v20)
+                raw_0940 = float(c_a[-1] / o_a[i_ent] - 1.0)
+                sh_15 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_15, "short"))
+                sh_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "short"))
+                lg_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "long"))
+                if sh_vwap_arm > 0.0:
+                    ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i_ent, stp_20, sh_vwap_arm, sh_vwap_t, "SHORT"))
+                elif sh_trail_arm > 0.0:
+                    ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i_ent, stp_20, sh_trail_arm, sh_trail_gb, "SHORT"))
+                else:
+                    ret_sh_exec = sh_20
+                if lg_vwap_arm > 0.0:
+                    ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i_ent, stp_20, lg_vwap_arm, lg_vwap_t, "LONG"))
+                elif lg_trail_arm > 0.0:
+                    ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i_ent, stp_20, lg_trail_arm, lg_trail_gb, "LONG"))
+                else:
+                    ret_lg_exec = lg_20
                 m5_metrics[sym] = {
-                    "open_0940_m5": float(ent_px),
-                    "entry_status": "unfilled",
-                    "is_unfilled": True,
-                    "raw_0940": 0.0,
-                    "sh_0940_15": 0.0,
-                    "sh_0940_20": 0.0,
-                    "lg_0940_20": 0.0,
-                    "ret_sh_exec": 0.0,
-                    "ret_lg_exec": 0.0,
+                    "open_0940_m5": float(o_a[i_ent]),
+                    "entry_status": str(ent_status),
+                    "is_unfilled": False,
+                    "raw_0940": raw_0940,
+                    "sh_0940_15": sh_15,
+                    "sh_0940_20": sh_20,
+                    "lg_0940_20": lg_20,
+                    "ret_sh_exec": ret_sh_exec,
+                    "ret_lg_exec": ret_lg_exec,
                 }
+
+            cov = len(m5_metrics) / max(len(ev_df), 1)
+            if not m5_metrics or cov < float(min_5m_coverage):
+                warn_s = (
+                    f"日期 {dv} 上游 5m K 线尚未补齐（完整收盘覆盖 {len(m5_metrics)}/{len(ev_df)} = {cov:.1%} < {min_5m_coverage:.0%}），"
+                    "优雅跳过日内信号增量归档，绝不写残缺脏行"
+                )
+                print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
+                skipped_warnings.append(warn_s)
                 continue
 
-            if len(sub5) < 2 or ts_arr[-1] < min_close_t:
-                continue
-            if not (np.isfinite(o_a[i_ent]) and o_a[i_ent] > 0.0 and np.isfinite(c_a[-1]) and c_a[-1] > 0.0):
-                continue
-            v20 = float(r.get("vol20") if pd.notna(r.get("vol20")) else 0.02)
-            stp_15 = max(0.025, 1.5 * v20)
-            stp_20 = max(0.025, 2.0 * v20)
-            raw_0940 = float(c_a[-1] / o_a[i_ent] - 1.0)
-            sh_15 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_15, "short"))
-            sh_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "short"))
-            lg_20 = float(b01_mod.simulate_bar_by_bar_stop(o_a, h_a, l_a, c_a, i_ent, stp_20, "long"))
-            if sh_vwap_arm > 0.0:
-                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i_ent, stp_20, sh_vwap_arm, sh_vwap_t, "SHORT"))
-            elif sh_trail_arm > 0.0:
-                ret_sh_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i_ent, stp_20, sh_trail_arm, sh_trail_gb, "SHORT"))
-            else:
-                ret_sh_exec = sh_20
-            if lg_vwap_arm > 0.0:
-                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_vwap(o_a, h_a, l_a, c_a, v_a, ts_arr, i_ent, stp_20, lg_vwap_arm, lg_vwap_t, "LONG"))
-            elif lg_trail_arm > 0.0:
-                ret_lg_exec = float(vmod.simulate_bar_by_bar_stop_and_trail(o_a, h_a, l_a, c_a, i_ent, stp_20, lg_trail_arm, lg_trail_gb, "LONG"))
-            else:
-                ret_lg_exec = lg_20
-            m5_metrics[sym] = {
-                "open_0940_m5": float(o_a[i_ent]),
-                "entry_status": str(ent_status),
-                "is_unfilled": False,
-                "raw_0940": raw_0940,
-                "sh_0940_15": sh_15,
-                "sh_0940_20": sh_20,
-                "lg_0940_20": lg_20,
-                "ret_sh_exec": ret_sh_exec,
-                "ret_lg_exec": ret_lg_exec,
-            }
-
-        cov = len(m5_metrics) / max(len(ev_df), 1)
-        if not m5_metrics or cov < float(min_5m_coverage):
-            warn_s = (
-                f"日期 {dv} 上游 5m K 线尚未补齐（完整收盘覆盖 {len(m5_metrics)}/{len(ev_df)} = {cov:.1%} < {min_5m_coverage:.0%}），"
-                "优雅跳过日内信号增量归档，绝不写残缺脏行"
-            )
-            print(f"[WARN] {warn_s}", file=sys.stderr, flush=True)
-            skipped_warnings.append(warn_s)
+            ev_done = ev_df[ev_df["sym"].isin(m5_metrics)].copy().reset_index(drop=True)
+            for col_k in ("raw_0940", "sh_0940_15", "sh_0940_20", "lg_0940_20", "ret_sh_exec", "ret_lg_exec"):
+                ev_done[col_k] = ev_done["sym"].map(lambda s, k=col_k, m5=m5_metrics: m5[s][k]).astype(np.float64)
+            ev_done["open_0940"] = ev_done["sym"].map(lambda s, m5=m5_metrics: m5[s]["open_0940_m5"]).astype(np.float64)
+            ev_done["entry_status"] = ev_done["sym"].map(lambda s, m5=m5_metrics: str(m5[s]["entry_status"]))
+            ev_done["is_unfilled"] = ev_done["sym"].map(lambda s, m5=m5_metrics: bool(m5[s]["is_unfilled"]))
+        except Exception as exc:
+            err_s = f"日期 {dv} 日内特征/5m构建失败（已隔离，继续处理后续日期）：{type(exc).__name__}: {exc}"
+            print(f"[ERROR] {err_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(err_s)
+            failed_dates.append(dv)
+            failed_errors[dv] = f"{type(exc).__name__}: {exc}"
+            persisted_failed[dv] = failed_errors[dv]
+            state_dirty = True
             continue
 
-        ev_done = ev_df[ev_df["sym"].isin(m5_metrics)].copy().reset_index(drop=True)
-        for col_k in ("raw_0940", "sh_0940_15", "sh_0940_20", "lg_0940_20", "ret_sh_exec", "ret_lg_exec"):
-            ev_done[col_k] = ev_done["sym"].map(lambda s, k=col_k, m5=m5_metrics: m5[s][k]).astype(np.float64)
-        ev_done["open_0940"] = ev_done["sym"].map(lambda s, m5=m5_metrics: m5[s]["open_0940_m5"]).astype(np.float64)
-        ev_done["entry_status"] = ev_done["sym"].map(lambda s, m5=m5_metrics: str(m5[s]["entry_status"]))
-        ev_done["is_unfilled"] = ev_done["sym"].map(lambda s, m5=m5_metrics: bool(m5[s]["is_unfilled"]))
-
-        # 1) 增量追加 centurion_intraday_signals.parquet (Append-Only + 严禁重训回写样本内日期)
-        from us_centurion._post_close_helpers import require_columns
-
-        c_meta_p = m_dir / "centurion_live_meta.json"
-        pi_p = c_dir / "preds_intraday_wf.parquet"
-        if (
-            cent_old is not None
-            and dv not in existing_cent_dates
-            and c_meta_p.is_file()
-            and pi_p.is_file()
-            and (m_dir / "lgb_0940.txt").is_file()
-            and (m_dir / "cat_0940.cbm").is_file()
-            and (m_dir / "gate_0940_5s.pt").is_file()
-        ):
-            c_meta = json.loads(c_meta_p.read_text(encoding="utf-8"))
-            c_train_end = _norm_ymd(str(c_meta.get("train_end_intraday") or ""))
-            if c_train_end and dv <= c_train_end:
-                raise ValueError(
-                    f"拒绝用重训后 Centurion 日内权重归档样本内日期 {dv} (<= train_end_intraday={c_train_end})"
-                )
-            feats_0940 = list(c_meta.get("feats_0940") or [])
-            c_mkt_cols = list(c_meta.get("mkt_cols") or [])
-            if feats_0940 and c_mkt_cols:
-                c_df = ev_done.copy()
-                require_columns(c_df, list(dict.fromkeys(feats_0940 + c_mkt_cols)), context=f"Centurion post_close 09:40 ({dv})")
-                for col in dict.fromkeys(feats_0940 + c_mkt_cols):
-                    c_df[col] = pd.to_numeric(c_df[col], errors="coerce").fillna(0.0).astype(np.float32)
-                c_mkt_mat = np.clip(c_df[c_mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
-                p_cat, p_lgb, p_gate = _predict_day_ensemble(
-                    c_df,
-                    feats_0940,
-                    c_mkt_mat,
-                    m_dir / "lgb_0940.txt",
-                    m_dir / "cat_0940.cbm",
-                    m_dir / "gate_0940_5s.pt",
-                    train_mod,
-                )
-                pi_hist = pd.read_parquet(
-                    pi_p,
-                    columns=["d", "gap_z", "rvol5", "pre_cnt", "pred_cat_sh940", "pred_lgb_sh940", "pred_gate_sh940"],
-                )
-                pi_hist = pi_hist[pi_hist["d"].astype(str) < dv]
-                pi_hist = pi_hist[(pi_hist["gap_z"].abs() >= 1.1) | (pi_hist["rvol5"] >= 1.6) | (pi_hist["pre_cnt"] > 0)]
-                c_df["ml_z"] = (
-                    0.45 * _causal_z_from_hist(pi_hist, p_cat, "pred_cat_sh940")
-                    + 0.30 * _causal_z_from_hist(pi_hist, p_lgb, "pred_lgb_sh940")
-                    + 0.25 * _causal_z_from_hist(pi_hist, p_gate, "pred_gate_sh940")
-                ).astype(np.float32)
-                news_ok_s = c_df["news_ok"].fillna(False).astype(bool) if "news_ok" in c_df.columns else pd.Series(True, index=c_df.index)
-                mom5_s = pd.to_numeric(c_df["mom_5d"], errors="coerce").fillna(0.0) if "mom_5d" in c_df.columns else pd.Series(0.0, index=c_df.index)
-                c_df["c_s1"] = (c_df["pre_cnt"] > 0) & (c_df["pre_qm"] < -0.30) & (c_df["gap_z"] < -1.8) & (c_df["gap"] > -0.10) & (c_df["b1_ret"] < 0)
-                c_df["c_s2"] = news_ok_s & (c_df["gap_z"] > 2.2) & (c_df["pre_qmax"] < 0.35) & (mom5_s > 0.02) & (c_df["b1_ret"] < -0.002)
-                c_df["c_s3"] = (c_df["gap_z"] > 3.0) & (c_df["b1_ret"] < -0.003)
-                c_df["prio"] = (
-                    c_df["gap_z"].abs()
-                    * (1.0 + (-c_df["pre_qmin"]).clip(0.0, 1.0))
-                    * (1.0 + 0.4 * c_df["ml_z"].clip(-1.0, 3.0))
-                ).astype(np.float32)
-                keep_c = c_df["c_s1"] | c_df["c_s2"] | c_df["c_s3"] | (c_df["ml_z"].abs() >= 0.5)
-                c_new = c_df.loc[keep_c].copy()
-                cent_old, n_c = _merge_idempotent_parquet(
-                    cent_old, c_new, cent_sig_p, key_cols=["d", "sym"], sort_cols=["d", "sym"]
+        day_errors: list[str] = []
+        # 1) 增量追加 centurion_intraday_signals.parquet (Append-Only + T-1 大盘回填 + 单日容错隔离)
+        if cent_old is not None and dv not in settled_cent_dates:
+            try:
+                cent_old, n_c, c_eval, c_cnt = archive_centurion_day(
+                    dv,
+                    ev_done,
+                    cent_old=cent_old,
+                    cent_sig_p=cent_sig_p,
+                    cache_dir=c_dir,
+                    models_dir=m_dir,
+                    apex_cache=eff_apex,
+                    mkt_state_cache=mkt_state_cache,
+                    train_mod=train_mod,
+                    predict_fn=_predict_day_ensemble,
+                    causal_z_fn=_causal_z_from_hist,
+                    merge_fn=_merge_idempotent_parquet,
                 )
                 cent_appended += n_c
+                if c_eval:
+                    cent_counts[dv] = c_cnt
+                    settled_cent_dates.add(dv)
+                    state_dirty = True
+            except Exception as exc:
+                day_errors.append(f"Centurion: {type(exc).__name__}: {exc}")
 
-        # 2) 增量追加 vanguard_intraday_signals.parquet (Append-Only + 严禁样本内回写 + LONG 异常不静默吞错)
-        vp_p = c_dir / "vanguard_preds_wf.parquet"
-        if (
-            vg_old is not None
-            and dv not in existing_vg_dates
-            and v_meta_p.is_file()
-            and vp_p.is_file()
-            and (m_dir / "vanguard_short_lgb.txt").is_file()
-            and (m_dir / "vanguard_short_cat.cbm").is_file()
-            and (m_dir / "vanguard_short_gate_5s.pt").is_file()
-        ):
-            import pyarrow.parquet as pq
-
-            v_train_end = _norm_ymd(str(v_meta.get("live_train_end") or ""))
-            if v_train_end and dv <= v_train_end:
-                raise ValueError(
-                    f"拒绝用重训后 Vanguard 权重归档样本内日期 {dv} (<= live_train_end={v_train_end})"
+        # 2) 增量追加 vanguard_intraday_signals.parquet (Append-Only + T-1 大盘回填 + 0 命中水位推进 + 单日容错隔离)
+        if vg_old is not None and dv not in settled_vg_dates:
+            try:
+                vg_old, n_v, v_eval, v_cnt = archive_vanguard_day(
+                    dv,
+                    ev_done,
+                    vg_old=vg_old,
+                    vg_sig_p=vg_sig_p,
+                    v_meta=v_meta,
+                    v_meta_exists=v_meta_p.is_file(),
+                    cache_dir=c_dir,
+                    models_dir=m_dir,
+                    apex_cache=eff_apex,
+                    mkt_state_cache=mkt_state_cache,
+                    vmod=vmod,
+                    train_mod=train_mod,
+                    predict_fn=_predict_day_ensemble,
+                    merge_fn=_merge_idempotent_parquet,
                 )
-            feats_sh = list(v_meta.get("feats_short") or [])
-            feats_lg = list(v_meta.get("feats_long") or [])
-            v_mkt_cols = list(v_meta.get("mkt_cols") or [])
-            if feats_sh and v_mkt_cols:
-                v_df = ev_done.copy()
-                long_mode = str(v_meta.get("long_mode") or "s_long_catrev")
-                has_long_models = (
-                    bool(feats_lg)
-                    and (m_dir / "vanguard_long_lgb.txt").is_file()
-                    and (m_dir / "vanguard_long_cat.cbm").is_file()
-                    and (m_dir / "vanguard_long_gate_5s.pt").is_file()
-                )
-                req_v_cols = list(dict.fromkeys(feats_sh + (feats_lg if has_long_models else []) + v_mkt_cols))
-                require_columns(v_df, req_v_cols, context=f"Vanguard post_close ({dv})")
-                for col in req_v_cols:
-                    v_df[col] = pd.to_numeric(v_df[col], errors="coerce").fillna(0.0).astype(np.float32)
-                v_mkt_mat = np.clip(v_df[v_mkt_cols].to_numpy(dtype=np.float32), -5.0, 5.0)
-                p_cat_s, p_lgb_s, p_gate_s = _predict_day_ensemble(
-                    v_df,
-                    feats_sh,
-                    v_mkt_mat,
-                    m_dir / "vanguard_short_lgb.txt",
-                    m_dir / "vanguard_short_cat.cbm",
-                    m_dir / "vanguard_short_gate_5s.pt",
-                    train_mod,
-                )
-                avail_vh_cols = set(pq.read_schema(vp_p).names)
-                want_vh_cols = [
-                    c for c in (
-                        "d", "is_event_0940", "pre_cnt", "pre_qm", "dv20", "gap_z",
-                        "pred_cat_short", "pred_lgb_short", "pred_gate_short",
-                        "pred_cat_long", "pred_lgb_long", "pred_gate_long",
-                    ) if c in avail_vh_cols
-                ]
-                vh = pd.read_parquet(vp_p, columns=want_vh_cols or None)
-                vh = vh[vh["d"].astype(str) < dv]
-                if "is_event_0940" in vh.columns:
-                    vh = vh[vh["is_event_0940"].fillna(True).astype(bool)]
-                v_df["ml_z_short"] = vmod.compute_causal_z_for_day(
-                    vh,
-                    {"pred_cat_short": p_cat_s, "pred_lgb_short": p_lgb_s, "pred_gate_short": p_gate_s},
-                    ("pred_cat_short", "pred_lgb_short", "pred_gate_short"),
-                    min_days=10,
-                )
+                vg_appended += n_v
+                if v_eval:
+                    vg_counts[dv] = v_cnt
+                    settled_vg_dates.add(dv)
+                    state_dirty = True
+            except Exception as exc:
+                day_errors.append(f"Vanguard: {type(exc).__name__}: {exc}")
 
-                if has_long_models:
-                    p_cat_l, p_lgb_l, p_gate_l = _predict_day_ensemble(
-                        v_df,
-                        feats_lg,
-                        v_mkt_mat,
-                        m_dir / "vanguard_long_lgb.txt",
-                        m_dir / "vanguard_long_cat.cbm",
-                        m_dir / "vanguard_long_gate_5s.pt",
-                        train_mod,
-                    )
-                    lg_dom = vmod._long_domain_mask(vh, long_mode=long_mode) if not vh.empty else pd.Series(dtype=bool)
-                    v_df["ml_z_long"] = vmod.compute_causal_z_for_day(
-                        vh,
-                        {"pred_cat_long": p_cat_l, "pred_lgb_long": p_lgb_l, "pred_gate_long": p_gate_l},
-                        ("pred_cat_long", "pred_lgb_long", "pred_gate_long"),
-                        domain_mask=lg_dom,
-                        min_days=10,
-                    )
-                else:
-                    v_df["ml_z_long"] = np.full(len(v_df), -99.0, dtype=np.float32)
+        if day_errors:
+            joined_err = "；".join(day_errors)
+            err_s = f"日期 {dv} 日内信号增量归档失败（已隔离，继续处理后续日期）：{joined_err}"
+            print(f"[ERROR] {err_s}", file=sys.stderr, flush=True)
+            skipped_warnings.append(err_s)
+            failed_dates.append(dv)
+            failed_errors[dv] = joined_err
+            persisted_failed[dv] = joined_err
+            state_dirty = True
+        else:
+            if dv in persisted_failed:
+                persisted_failed.pop(dv, None)
+                state_dirty = True
+            archived_dates.append(dv)
 
-                masks = vmod.compute_vanguard_trigger_masks(v_df)
-                ml_thr_sh = float(v_meta.get("ml_thr_short", -0.20))
-                ml_thr_lg = float(v_meta.get("ml_thr_long", 0.15))
-                stop_pct_arr = np.maximum(0.025, 2.0 * v_df["vol20"].fillna(0.02).to_numpy(dtype=np.float64)).astype(np.float32)
-                v_df["stop_pct"] = stop_pct_arr
+    if state_dirty:
+        save_intraday_archive_state(
+            state_p,
+            centurion_counts=cent_counts,
+            vanguard_counts=vg_counts,
+            failed_dates=persisted_failed,
+        )
 
-                parts_v: list[pd.DataFrame] = []
-                m_sh = masks["c_short"] & (v_df["ml_z_short"] >= ml_thr_sh)
-                if m_sh.any():
-                    sh_sub = v_df.loc[m_sh].copy()
-                    sh_sub["side"] = "SHORT"
-                    sh_sub["ml_z"] = sh_sub["ml_z_short"].astype(np.float32)
-                    sh_sub["ret_exec"] = sh_sub["ret_sh_exec"].astype(np.float32)
-                    pre_qmin_s = sh_sub["pre_qmin"].fillna(0.0) if "pre_qmin" in sh_sub.columns else 0.0
-                    sh_sub["prio"] = (
-                        sh_sub["gap_z"].abs()
-                        * (1.0 + (-pre_qmin_s).clip(0.0, 1.0))
-                        * (1.0 + 0.4 * sh_sub["ml_z"].clip(-1.0, 3.0))
-                    ).astype(np.float32)
-                    sh_sub["leg_tag"] = np.where(
-                        masks["c_s2"].loc[m_sh],
-                        "S2_Overheat",
-                        np.where(masks["c_s3"].loc[m_sh], "S3_ExtGap", "S1_BadNews"),
-                    )
-                    sh_sub["trail_arm_pct"] = np.float32(sh_trail_arm)
-                    sh_sub["trail_giveback"] = np.float32(sh_trail_gb)
-                    sh_sub["vwap_arm_pct"] = np.float32(sh_vwap_arm)
-                    sh_sub["vwap_min_time"] = str(sh_vwap_t)
-                    parts_v.append(sh_sub)
-
-                if has_long_models:
-                    is_catrev = long_mode == "s_long_catrev"
-                    m_lg = masks["c_s_long" if is_catrev else "c_l_dip"] & (v_df["ml_z_long"] >= ml_thr_lg)
-                    if m_lg.any():
-                        lg_sub = v_df.loc[m_lg].copy()
-                        lg_sub["side"] = "LONG"
-                        lg_sub["ml_z"] = lg_sub["ml_z_long"].astype(np.float32)
-                        lg_sub["ret_exec"] = lg_sub["ret_lg_exec"].astype(np.float32)
-                        if is_catrev:
-                            pos20_l = lg_sub["pos_20d"].fillna(0.30)
-                            pre_qm_l = lg_sub["pre_qm"].fillna(0.30)
-                            lg_sub["prio"] = (
-                                (1.5 + 2.0 * pre_qm_l.clip(0.0, 1.0))
-                                * (1.0 + 3.0 * (0.30 - pos20_l).clip(0.0, 0.30))
-                                * (1.0 + 25.0 * lg_sub["b1_ret"].clip(0.0, 0.08))
-                                * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
-                            ).astype(np.float32)
-                            lg_sub["leg_tag"] = "S_Long_CatRev"
-                        else:
-                            pos20_l = lg_sub["pos_20d"].fillna(0.25)
-                            lg_sub["prio"] = (
-                                lg_sub["gap_z"].abs()
-                                * (1.5 + (0.25 - pos20_l).clip(0.0, 0.25) * 4.0)
-                                * (1.0 + 40.0 * lg_sub["b1_ret"].clip(0.0, 0.10))
-                                * (1.0 + 0.4 * lg_sub["ml_z"].clip(-1.0, 3.0))
-                            ).astype(np.float32)
-                            lg_sub["leg_tag"] = "L_DipHammer"
-                        lg_sub["trail_arm_pct"] = np.float32(lg_trail_arm)
-                        lg_sub["trail_giveback"] = np.float32(lg_trail_gb)
-                        lg_sub["vwap_arm_pct"] = np.float32(lg_vwap_arm)
-                        lg_sub["vwap_min_time"] = str(lg_vwap_t)
-                        parts_v.append(lg_sub)
-
-                if parts_v:
-                    v_new = (
-                        pd.concat(parts_v, ignore_index=True)
-                        .sort_values(["d", "prio", "sym"], ascending=[True, False, True])
-                        .drop_duplicates(subset=["d", "sym"], keep="first")
-                        .reset_index(drop=True)
-                    )
-                    vg_old, n_v = _merge_idempotent_parquet(
-                        vg_old, v_new, vg_sig_p, key_cols=["d", "sym"], sort_cols=["d", "sym"]
-                    )
-                    vg_appended += n_v
-
-        archived_dates.append(dv)
-
-    status = "ok" if archived_dates else "skipped"
+    if failed_dates:
+        status = "partial_error" if archived_dates else "error"
+    else:
+        status = "ok" if archived_dates else "skipped"
     return {
         "status": status,
         "target_d": target_ymd,
         "archived_dates": archived_dates,
+        "failed_dates": failed_dates,
+        "errors": failed_errors,
         "centurion_appended": cent_appended,
         "vanguard_appended": vg_appended,
         "warnings": skipped_warnings,
@@ -1009,22 +904,14 @@ def run_post_close(
 
     appended_rows = 0
     if not new_dp.empty:
-        if not allow_insample:
-            train_end_daily_raw = str(meta.get("train_end_daily") or meta.get("live_train_end_daily") or "").strip()
-            if train_end_daily_raw:
-                te_daily_ts = pd.Timestamp(_norm_ymd(train_end_daily_raw))
-                new_dts = pd.to_datetime(new_dp["date_dt"]).dt.normalize()
-                bad_daily = sorted({d.strftime("%Y-%m-%d") for d in new_dts[new_dts <= te_daily_ts]})
-                if bad_daily:
-                    raise ValueError(
-                        f"Anti-backfill hard guard blocked Centurion H=5 inference for in-sample dates "
-                        f"{bad_daily[:5]} (<= train_end_daily={te_daily_ts.strftime('%Y-%m-%d')})"
-                    )
         from us_centurion._post_close_helpers import (
             attach_authentic_h40_h10_5s,
             compute_exact_zero_ml_rule,
+            enforce_daily_train_end_guard,
             require_columns,
         )
+
+        enforce_daily_train_end_guard(new_dp, meta, allow_insample=allow_insample)
 
         trees = pd.read_parquet(trees_p, columns=["date", "symbol", "pred_lgb_mono", "pred_cat_mono"])
         mg = pd.read_parquet(mg_p)
