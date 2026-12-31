@@ -639,6 +639,9 @@ def _write_strategy_outputs(
                         fv = float(val)
                         return f"{fv:.{digits}f}" if math.isfinite(fv) else ""
 
+                    raw_fin_broad = r.get("is_financial_broad")
+                    fin_broad_str = "" if raw_fin_broad is None else ("1" if bool(raw_fin_broad) else "0")
+
                     writer.writerow(
                         {
                             "code": qc,
@@ -664,6 +667,7 @@ def _write_strategy_outputs(
                             "amt_med20_wan": _fmt_opt_num(r.get("amt_med20_wan"), 1),
                             "turn_20d": _fmt_opt_num(r.get("turn_20d"), 2),
                             "mine_rank_pct": _fmt_opt_num(r.get("mine_rank_pct"), 4),
+                            "is_financial_broad": fin_broad_str,
                         }
                     )
             os.replace(tmp_csv, csv_path)
